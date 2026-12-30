@@ -260,3 +260,20 @@ fn many_widgets_are_fast_enough() {
         println!("one frame with 5000 rows took {time:?}");
     });
 }
+
+#[test]
+fn a_window_changes_on_its_own() {
+    let body = "Int n\nfunc begin() { ui.start(() => { scope s { n = s.spawn(() => 41 + 1).join() } }) }\nview { Text(\"n {n}\")\n Button(\"Begin\", begin) }";
+    show(body, |robot| {
+        robot.click("Begin");
+        // Only the program has news now; nobody touches the window.
+        for _ in 0..500 {
+            if all(&robot.app.session.screen.root).iter().any(|n| n.text == "n 42") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            robot.frame(Vec::new());
+        }
+        panic!("the window did not change");
+    });
+}

@@ -304,16 +304,18 @@ store Books version 3 {
 - Every task belongs to a `scope`. A scope waits for its tasks; leaving early cancels them. If a task fails, the
   others are cancelled and the error leaves the scope.
 - A **domain** is a group of tasks that run one at a time. Each entity belongs to the domain that created it.
-  - `s.start(f)` runs in the same domain, so it may use the domain's entities.
+  - `s.start(f)` runs in the same domain, so it may use the domain's entities. Tasks of a domain switch only where one
+    of them waits, so code that does not wait is never interrupted. The new task gets its first turn when this one waits.
   - `s.spawn(f)` runs in parallel in a new domain. Its captures and result must be **sendable**.
 - Sendable: numbers, strings, `data`, enums and collections whose parts are all sendable, closures whose captures are,
   and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
 - `task.join()` waits for a task and gives its result. It fails with the task's own errors, so it needs `try` or `catch`.
-  The scope fails all the same; to go on after an error, handle it inside the task. Joining a cancelled task is a bug
+  In a scope, a failed task also cancels the code that waits for it, so to go on after an error, handle it inside the
+  task. A task from `ui.start` cancels nobody when it fails, so there `catch` is enough. Joining a cancelled task is a bug
   and stops the program.
-- `task.cancel()` stops a task at its next loop, call or wait. Its `defer` blocks still run to their end, and an action
-  is never cut off halfway.
+- `task.cancel()` stops a task at its next loop, call or wait, and it receives nothing more. Its `defer` blocks
+  still run to their end, and an action is never cut off halfway.
 - `var! (sender, receiver) = channel<Int>(capacity: 16)` makes a channel. `sender.send(x)` waits while it is full.
   `receiver.receive()` waits for a value and gives `none` once the channel is closed and empty; `for x in receiver` does
   that until the end. A channel closes with `sender.close()`, or when its last sender is gone. Sending to a closed
@@ -349,7 +351,12 @@ The compiler warns when a field is assigned a value computed from what it held b
 - `ui.run` returns when the window closes. One window can be open at a time. `ui.ask_save_path(name)` and
   `ui.ask_open_path()` show the system's dialogs and give `none` if the user cancels. All of these fail with `UiError`.
 - The UI is one domain. Handlers are tasks in it, so waiting on a file does not freeze the window. Heavy computation
-  does, and belongs in `spawn`. `ui.start(f)` starts a UI task that is cancelled when the window closes.
+  does, and belongs in `spawn`. A user can click again while the handler of the first click still waits.
+- `ui.start(f)` starts a UI task that is cancelled when the window closes. It works only while a window is open. An error
+  that leaves the task is shown in the window, like one from a handler.
+- `ui.run` returns once the handlers that still run are done, so closing the window does not cut off a save. If one of
+  them fails after that, `ui.run` fails with `UiError`.
+- Only the main program and its domain can open windows and dialogs; in a parallel task they fail with `UiError`.
 - After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched
   by position unless they have a `key:`.
 - The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.

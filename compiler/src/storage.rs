@@ -4,7 +4,7 @@
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params_from_iter};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -168,8 +168,13 @@ impl File {
         let shared = Arc::new(Shared::default());
         let (to, from) = channel();
         let theirs = shared.clone();
-        let thread = std::thread::spawn(move || save_all(self.db, &tables, &from, &theirs));
-        Saver { to: Some(to), shared, sent: 0, thread: Some(thread) }
+        let guard = Arc::new(());
+        let alive = Arc::downgrade(&guard);
+        let thread = std::thread::spawn(move || {
+            let _guard = guard;
+            save_all(self.db, &tables, &from, &theirs);
+        });
+        Saver { to: Some(to), shared, sent: 0, thread: Some(thread), alive }
     }
 }
 
@@ -256,6 +261,8 @@ pub(crate) struct Saver {
     shared: Arc<Shared>,
     sent: u64,
     thread: Option<JoinHandle<()>>,
+    /// Empty once the thread has ended.
+    alive: Weak<()>,
 }
 
 impl Saver {
@@ -272,20 +279,28 @@ impl Saver {
         self.shared.lock().problem.clone()
     }
 
-    /// Waits until everything so far is on disk, or a try fails.
-    pub fn wait(&self) -> Result<(), String> {
-        let mut progress = self.shared.lock();
-        while progress.saved < self.sent {
-            if let Some(problem) = &progress.problem {
-                return Err(problem.clone());
+    /// Something that waits until everything so far is on disk, or a try fails. It can run on another thread.
+    pub fn waiter(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let (shared, alive, sent) = (self.shared.clone(), self.alive.clone(), self.sent);
+        move || {
+            let mut progress = shared.lock();
+            while progress.saved < sent {
+                if let Some(problem) = &progress.problem {
+                    return Err(problem.clone());
+                }
+                if alive.strong_count() == 0 {
+                    return Err("saving stopped unexpectedly".into());
+                }
+                let waited = shared.changed.wait_timeout(progress, RETRY_WAIT);
+                progress = waited.unwrap_or_else(|e| e.into_inner()).0;
             }
-            if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
-                return Err("saving stopped unexpectedly".into());
-            }
-            let waited = self.shared.changed.wait_timeout(progress, RETRY_WAIT);
-            progress = waited.unwrap_or_else(|e| e.into_inner()).0;
+            Ok(())
         }
-        Ok(())
+    }
+
+    #[cfg(test)]
+    fn wait(&self) -> Result<(), String> {
+        self.waiter()()
     }
 
     /// Saves what is left and closes the file.

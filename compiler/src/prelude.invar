@@ -35,6 +35,8 @@ trait Env {
 trait Ui {
     @property Date today()
     // Returns when the window closes.
+    // The checker knows that it also carries the result and the errors of its task.
+    @io @called Task start(() => void work)
     @io void run<W>(String title, W shown) fails UiError
     @io String? ask_save_path(String name) fails UiError
     @io String? ask_open_path() fails UiError

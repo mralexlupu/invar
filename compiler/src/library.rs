@@ -21,18 +21,27 @@ impl<'a> Machine<'a, '_> {
             ("Global" | "Env" | "Fs" | "Hash" | "Json", _) => match (name, first, second) {
                 ("print", Value::Str(text), _) => self.write(&text, span),
                 ("args", ..) => Ok(Value::list(self.args.iter().map(|a| Value::text(a.as_str())).collect())),
-                ("read_text", Value::Str(path), _) => match std::fs::read_to_string(&*path) {
+                ("read_text", Value::Str(path), _) => match self.blocking({
+                    let path = path.to_string();
+                    move || std::fs::read_to_string(path)
+                }) {
                     Ok(text) => Ok(Value::text(text)),
                     Err(error) => self.failure("IoError", format!("cannot read {path}: {error}")),
                 },
-                ("read_bytes", Value::Str(path), _) => match std::fs::read(&*path) {
+                ("read_bytes", Value::Str(path), _) => match self.blocking({
+                    let path = path.to_string();
+                    move || std::fs::read(path)
+                }) {
                     Ok(bytes) => Ok(Value::Bytes(bytes.into())),
                     Err(error) => self.failure("IoError", format!("cannot read {path}: {error}")),
                 },
                 ("walk", Value::Str(folder), _) => self.walk(&folder),
                 ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Rc::from(&sha2::Sha256::digest(&*bytes)[..]))),
                 ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
-                ("write_text", Value::Str(path), Value::Str(text)) => match std::fs::write(&*path, text.as_bytes()) {
+                ("write_text", Value::Str(path), Value::Str(text)) => match self.blocking({
+                    let (path, text) = (path.to_string(), text.to_string());
+                    move || std::fs::write(path, text)
+                }) {
                     Ok(()) => Ok(Value::Void),
                     Err(error) => self.failure("IoError", format!("cannot write {path}: {error}")),
                 },

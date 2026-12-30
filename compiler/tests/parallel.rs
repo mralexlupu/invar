@@ -330,3 +330,118 @@ fn tasks_do_run_at_the_same_time() {
         "2 1",
     );
 }
+
+// ---------------------------------------------------------------- Tasks that take turns
+
+#[test]
+fn tasks_on_one_thread_share_entities() {
+    prints(
+        "entity Counter { Int n\n func add(Int by) { n += by } }
+        var! counter = Counter()
+        var! (sender, receiver) = channel<Int>(capacity: 1)
+        func feed(Sender<Int> to) { for n in [1, 2, 3] { to.send(n) }\n to.close() }
+        func take(Receiver<Int> from, Counter into) { for n in from { into.add(n) } }
+        var steps = 0
+        scope s {
+            s.start(() => { take(receiver, counter)\n steps += 1 })
+            s.start(() => { feed(sender)\n steps += 1 })
+        }
+        print(\"{counter.n} {steps}\")",
+        "6 2",
+    );
+    // The result can be an entity too.
+    prints("entity Box { Int n }\nscope s {\n var! made = s.start(() => Box())\n print(\"{made.join().n} {made.join() == made.join()}\")\n}", "0 true");
+}
+
+#[test]
+fn turns_change_only_while_waiting() {
+    prints(
+        "var! (sender, receiver) = channel<Int>(capacity: 1)
+        scope s {
+            s.start(() => { print(\"a\")\n _ = receiver.receive()\n print(\"b\") })
+            s.start(() => { print(\"c\")\n sender.send(1)\n print(\"d\") })
+            print(\"-\")
+        }",
+        "-\na\nc\nd\nb",
+    );
+}
+
+#[test]
+fn started_tasks_fail_crash_and_end_like_others() {
+    let catches = "work() catch e { print(\"caught {e.why}\") }";
+    prints(
+        &format!("{FAILING}func work() {{\n var! (_s, r) = channel<Int>(capacity: 1)\n scope s {{\n s.start(() => {{ _ = r.receive() }})\n s.start(() => try broken(\"first\"))\n _ = r.receive()\n }}\n}}\n{catches}"),
+        "caught first",
+    );
+    // An error may hold an entity here.
+    prints("entity E { Int n }\ndata Bad(E why)\nfunc work() { scope s { s.start(() => { fail Bad(E()) }) } }\nwork() catch e { print(\"{e.why.n}\") }", "0");
+    // The failure cancels the code that waits for the task too.
+    prints(&format!("{FAILING}func f() {{ scope s {{\n var! t = s.start(() => try broken(\"x\"))\n print(\"{{t.join() catch 5}}\")\n }} }}\nf() catch _e {{ print(\"then\") }}"), "then");
+    stops("Int[] few\nscope s { s.start(() => few[2]) }", "there is no element 2");
+    prints("Int f() {\n var! (_s, r) = channel<Int>(capacity: 1)\n scope s {\n s.start(() => { defer print(\"clean\")\n _ = r.receive() })\n _ = s.spawn(() => 1).join()\n return 3 }\n}\nprint(\"{f()}\")", "clean\n3");
+    stops("var! (_s, r) = channel<Int>(capacity: 1)\nscope s { s.start(() => { _ = r.receive() })\n s.start(() => { _ = r.receive() }) }", "every task is waiting for another one");
+    stops("void deep(Int n) { _ = n\n more(n + 1) }\nvoid more(Int n) { deep(n) }\nscope s { s.start(() => more(0)) }", "too deeply");
+}
+
+#[test]
+fn a_cancelled_task_takes_nothing_more() {
+    prints(
+        "var! (sender, receiver) = channel<Int>(capacity: 9)
+        var! (done, finished) = channel<Int>(capacity: 9)
+        var taken = 0
+        scope s {
+            var! task = s.start(() => { for n in receiver { taken += n\n done.send(n) } })
+            sender.send(1)
+            _ = finished.receive()
+            sender.send(10)
+            task.cancel()
+        }
+        print(\"{taken} {receiver.receive() ?? 0}\")",
+        "1 10",
+    );
+}
+
+#[test]
+fn both_kinds_of_tasks_work_together() {
+    prints(
+        "Int square(Int n) { return n * n }
+        Int part(Int from) {
+            var total = 0
+            scope s {
+                for n in [1, 2, 3] {
+                    s.start(() => { total += s.spawn(() => square(from + n)).join() })
+                }
+            }
+            return total
+        }
+        scope all {
+            var! tasks = [0, 10, 20].map(n => all.spawn(() => part(n)))
+            print(\"{tasks.map(t => t.join())}\")
+        }",
+        "[14, 434, 1454]",
+    );
+}
+
+#[test]
+fn many_tasks_take_turns() {
+    let source = "var total = 0
+        var! (sender, receiver) = channel<Int>(capacity: 2)
+        Int[] numbers
+        while numbers.length < 300 { numbers += [numbers.length] }
+        scope s {
+            for n in numbers { s.start(() => sender.send(n)) }
+            for n in numbers { _ = n\n s.start(() => { total += receiver.receive() ?? 0 }) }
+        }
+        print(\"{total}\")";
+    prints(source, "44850");
+}
+
+#[test]
+fn start_takes_one_function() {
+    rejects("scope s { s.start(5) }", "`start` takes one function without parameters");
+    rejects("scope s { s.start(n => 5) }", "takes 1 value");
+    rejects("scope s { s.start() }", "`start` takes one function without parameters");
+    rejects("func f() { ui.start(3) }", "`start` takes one function without parameters");
+    rejects(&format!("{FAILING}void f() {{ scope s {{ s.start(() => try broken(\"a\")) }} }}"), "`Broken` cannot leave this code");
+    stops("ui.start(() => 1)", "`ui.start` works only while a window is open");
+}

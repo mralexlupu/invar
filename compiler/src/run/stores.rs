@@ -234,12 +234,13 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// `books.saved()`
-    pub(super) fn wait_until_saved(&self, store: &Rc<Entity<'a>>) -> Eval<'a> {
+    pub(super) fn wait_until_saved(&mut self, store: &Rc<Entity<'a>>) -> Eval<'a> {
         // A store in memory has nothing to wait for.
         let Some(store) = self.saved.iter().find(|s| Rc::ptr_eq(&s.entity, store)) else { return Ok(Value::Void) };
-        match store.saver.wait() {
+        let (waiter, path) = (store.saver.waiter(), store.path.clone());
+        match self.blocking(waiter) {
             Ok(()) => Ok(Value::Void),
-            Err(problem) => self.failure("IoError", format!("cannot save {}: {problem}", store.path)),
+            Err(problem) => self.failure("IoError", format!("cannot save {path}: {problem}")),
         }
     }
 

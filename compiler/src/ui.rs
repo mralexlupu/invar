@@ -1,9 +1,12 @@
 //! What passes between a running program and whatever draws its window.
 //!
 //! The program runs on its own thread and describes the window as plain data. The other side draws it and
-//! sends back what the user does. They take turns, so what is on the screen always matches the program.
+//! sends back what the user does. The program answers each event with a new screen, and sends more of them when its tasks
+//! change something in between.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use crate::tasks::Hub;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -108,8 +111,11 @@ impl Frontend for NoWindows {
 
 pub(crate) enum Message {
     Open(String, Screen),
-    Show(Screen),
+    /// The second value says whether this answers an event.
+    Show(Screen, bool),
     Ask(Ask),
+    /// The program is done with the window.
+    End,
 }
 
 pub(crate) enum Reply {
@@ -119,54 +125,186 @@ pub(crate) enum Reply {
     Answer(Result<Option<String>, String>),
 }
 
+type Waker = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+fn wake(waker: &Waker) {
+    if let Some(wake) = &*waker.lock().unwrap_or_else(|e| e.into_inner()) {
+        wake();
+    }
+}
+
 /// The program's end of the conversation.
 pub(crate) struct Link {
-    pub to: Sender<Message>,
+    pub hub: Arc<Hub>,
+    /// Empty only while this is dropped.
+    to: Option<Sender<Message>>,
     pub from: Receiver<Reply>,
+    waker: Waker,
+}
+
+impl Link {
+    pub fn send(&self, message: Message) {
+        let is_expected = matches!(message, Message::Show(_, true) | Message::Open(..));
+        if let Some(to) = &self.to {
+            // If nobody listens, `from` has ended too.
+            let _ = to.send(message);
+        }
+        if !is_expected {
+            wake(&self.waker);
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.to = None;
+        wake(&self.waker);
+    }
+}
+
+/// Sends to the program, and lets it look.
+pub(crate) struct ToProgram {
+    hub: Arc<Hub>,
+    to: Option<Sender<Reply>>,
+}
+
+impl ToProgram {
+    fn send(&self, reply: Reply) -> bool {
+        let sent = self.to.as_ref().is_some_and(|to| to.send(reply).is_ok());
+        self.hub.poke();
+        sent
+    }
+}
+
+impl Clone for ToProgram {
+    fn clone(&self) -> Self {
+        ToProgram { hub: self.hub.clone(), to: self.to.clone() }
+    }
+}
+
+impl Drop for ToProgram {
+    fn drop(&mut self) {
+        self.to = None;
+        self.hub.poke();
+    }
 }
 
 /// An open window, as seen by the side that draws it.
 pub struct Session {
     pub screen: Screen,
-    to: Sender<Reply>,
+    to: ToProgram,
     from: Receiver<Message>,
+    waker: Waker,
     ended: bool,
 }
+
+/// What happened since the last look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    None,
+    Screen,
+    /// The program is done with the window.
+    End,
+}
+
+type Asked<'a> = &'a mut dyn FnMut(Ask) -> Result<Option<String>, String>;
 
 impl Session {
     /// Passes on an event and waits for the new screen. Returns false once the program is done with the window.
     /// `ask` answers questions that come up on the way.
-    pub fn send(&mut self, event: Event, ask: &mut dyn FnMut(Ask) -> Result<Option<String>, String>) -> bool {
-        self.ended |= event == Event::Close || self.to.send(Reply::Event(event)).is_err();
+    pub fn send(&mut self, event: Event, ask: Asked) -> bool {
+        self.ended |= event == Event::Close || !self.to.send(Reply::Event(event));
         while !self.ended {
             match self.from.recv() {
-                Ok(Message::Show(screen)) => {
-                    self.screen = screen;
-                    return true;
+                Ok(message) => {
+                    let is_answer = matches!(message, Message::Show(_, true));
+                    self.take(message, ask);
+                    if is_answer {
+                        return true;
+                    }
                 }
-                Ok(Message::Ask(question)) => self.ended = self.to.send(Reply::Answer(ask(question))).is_err(),
-                // The program stopped, or it never opens a second window.
-                Ok(Message::Open(..)) | Err(_) => self.ended = true,
+                Err(_) => self.ended = true,
             }
         }
         false
     }
+
+    fn take(&mut self, message: Message, ask: Asked) -> News {
+        match message {
+            Message::Show(screen, _) => {
+                self.screen = screen;
+                return News::Screen;
+            }
+            Message::Ask(question) => {
+                self.ended |= !self.to.send(Reply::Answer(ask(question)));
+            }
+            // It never opens a second window.
+            Message::Open(..) | Message::End => self.ended = true,
+        }
+        if self.ended { News::End } else { News::None }
+    }
+
+    /// Takes what the program sent on its own, without waiting.
+    pub fn poll(&mut self, ask: Asked) -> News {
+        let mut news = News::None;
+        while !self.ended {
+            match self.from.try_recv() {
+                Ok(message) => {
+                    if self.take(message, ask) == News::Screen {
+                        news = News::Screen;
+                    }
+                }
+                Err(TryRecvError::Empty) => return news,
+                Err(TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        News::End
+    }
+
+    /// Waits for the next thing that the program sends on its own.
+    pub fn wait(&mut self, ask: Asked) -> News {
+        while !self.ended {
+            match self.from.recv() {
+                Ok(message) => match self.take(message, ask) {
+                    News::None => {}
+                    news => return news,
+                },
+                Err(_) => self.ended = true,
+            }
+        }
+        News::End
+    }
+
+    /// What to call, from another thread, when `poll` has something to take.
+    pub fn when_changed(&mut self, wake: impl Fn() + Send + 'static) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
+    }
+}
+
+/// What the side that draws needs for a conversation.
+pub(crate) struct Ends {
+    to: ToProgram,
+    from: Receiver<Message>,
+    waker: Waker,
 }
 
 /// Makes both ends, for the program and for `serve`.
-pub(crate) fn connect() -> (Link, (Sender<Reply>, Receiver<Message>)) {
+pub(crate) fn connect(hub: Arc<Hub>) -> (Link, Ends) {
     let (to_front, from_program) = channel();
     let (to_program, from_front) = channel();
-    (Link { to: to_front, from: from_front }, (to_program, from_program))
+    let waker = Waker::default();
+    let link = Link { hub: hub.clone(), to: Some(to_front), from: from_front, waker: waker.clone() };
+    (link, Ends { to: ToProgram { hub, to: Some(to_program) }, from: from_program, waker })
 }
 
 /// Shows what the program asks for until it ends.
-pub(crate) fn serve((to, mut from): (Sender<Reply>, Receiver<Message>), frontend: &mut dyn Frontend) {
+pub(crate) fn serve(Ends { to, mut from, waker }: Ends, frontend: &mut dyn Frontend) {
     while let Ok(message) = from.recv() {
         let reply = match message {
             Message::Open(title, screen) => {
-                let mut session = Session { screen, to: to.clone(), from, ended: false };
+                let mut session = Session { screen, to: to.clone(), from, waker: waker.clone(), ended: false };
                 let result = frontend.window(&title, &mut session);
+                *waker.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 from = session.from;
                 match result {
                     Ok(()) => Reply::Event(Event::Close),
@@ -174,9 +312,9 @@ pub(crate) fn serve((to, mut from): (Sender<Reply>, Receiver<Message>), frontend
                 }
             }
             Message::Ask(question) => Reply::Answer(frontend.ask(question)),
-            Message::Show(_) => continue,
+            Message::Show(..) | Message::End => continue,
         };
-        if to.send(reply).is_err() {
+        if !to.send(reply) {
             return;
         }
     }

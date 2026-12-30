@@ -1,6 +1,6 @@
 //! What tasks that run at the same time share: scopes, results and channels.
 //!
-//! Every task has a thread and an interpreter of its own. Values cross from one to another as copies, so nothing that
+//! A parallel task has a thread and an interpreter of its own, and can have more tasks inside it that take turns. Values cross from one to another as copies, so nothing that
 //! can change is ever shared. Everything here is guarded by one lock, the hub's. A task waits until something changes
 //! and then looks again whether it can go on.
 
@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// A value on its way to another task.
 #[derive(Clone)]
@@ -120,13 +121,15 @@ type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct State {
-    /// Tasks that are computing, with the program's own code.
+    /// Threads that are computing, with the program's own code.
     running: usize,
-    /// Tasks that waited, and can go on as soon as fewer are running.
+    /// Threads that waited, and can go on as soon as fewer are running.
     returning: usize,
     /// Tasks that have not started.
     queue: VecDeque<Job>,
     waiting: usize,
+    /// How many of those wait for something outside the program, such as a user or a file.
+    outside: usize,
     /// How often something changed, and how many of those that wait have looked since the last time.
     changes: u64,
     looked: usize,
@@ -189,57 +192,70 @@ impl Hub {
         }
     }
 
-    /// Runs `ready` until it gives something. It runs while everything here is locked, so it must not drop values.
-    /// `token` is `None` for waiting that has to go on until the end.
-    fn wait<T>(&self, token: Option<&Token>, mut ready: impl FnMut() -> Option<T>) -> Result<T, Halt> {
+    pub fn changes(&self) -> u64 {
+        self.lock().changes
+    }
+
+    /// Tries to do something that others may be waiting for. It runs while everything here is locked, so it must not
+    /// drop values that came through a channel.
+    pub fn look<T>(&self, ready: impl FnOnce() -> Option<T>) -> Option<T> {
         let mut state = self.lock();
-        if let Some(value) = ready() {
+        let result = ready();
+        if result.is_some() {
             self.change(&mut state);
-            return Ok(value);
         }
-        if token.is_some_and(Token::is_cancelled) {
-            return Err(Halt::Cancelled);
+        result
+    }
+
+    /// Lets this thread wait until something changes, if nothing has since there were `seen` changes. It also ends at a
+    /// given time. Returns true if nothing will ever change, because every thread waits for another.
+    /// An `urgent` thread goes on at once, even while others use every core.
+    pub fn sleep(&self, seen: u64, outside: bool, until: Option<Instant>, urgent: bool) -> bool {
+        let mut state = self.lock();
+        if state.changes != seen {
+            return false;
         }
+        let outside = usize::from(outside || until.is_some());
         state.running -= 1;
         state.waiting += 1;
         state.looked += 1;
-        let mut seen = state.changes;
+        state.outside += outside;
         self.start_more(&mut state);
         // Others may be waiting for room to go on.
         self.changed.notify_all();
-        let result = loop {
-            if state.running + state.returning == 0 && state.queue.is_empty() && state.looked == state.waiting {
-                break Err(Halt::Stuck);
+        let is_stuck = loop {
+            if state.changes != seen {
+                break false;
             }
-            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-            if let Some(value) = ready() {
-                break Ok(value);
+            if state.running + state.returning + state.outside == 0 && state.queue.is_empty() && state.looked == state.waiting {
+                break true;
             }
-            if token.is_some_and(Token::is_cancelled) {
-                break Err(Halt::Cancelled);
-            }
-            if seen != state.changes {
-                seen = state.changes;
-                state.looked += 1;
-            }
+            state = match until.map(|t| t.saturating_duration_since(Instant::now())) {
+                Some(left) if left.is_zero() => break false,
+                Some(left) => self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0,
+                None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
         };
-        if seen == state.changes {
+        if state.changes == seen {
             state.looked -= 1;
         }
         state.waiting -= 1;
+        state.outside -= outside;
         state.returning += 1;
-        if result.is_ok() {
-            self.change(&mut state);
-        }
-        while state.running >= self.limit {
+        while !urgent && state.running >= self.limit {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.returning -= 1;
         state.running += 1;
-        result
+        is_stuck
     }
 
-    /// Does something that others may be waiting for. The same rule holds as for `wait`.
+    /// Lets everyone who waits look again.
+    pub fn poke(&self) {
+        self.update(|| ());
+    }
+
+    /// Does something that others may be waiting for. The same rule holds as for `look`.
     fn update<T>(&self, change: impl FnOnce() -> T) -> T {
         let mut state = self.lock();
         let result = change();
@@ -253,29 +269,36 @@ pub(crate) enum Outcome {
     Done(Parcel),
     /// With an error, and where it was started.
     Failed(Parcel, Span),
+    /// A task on the same thread keeps its result or error there. The second value says whether it is an error.
+    Kept(bool),
     Cancelled,
     /// With a bug in the program.
     Crashed(Box<Diag>),
 }
 
-/// A task that was started with `spawn`.
+/// A task that was started.
 pub(crate) struct Task {
     scope: Arc<Scope>,
-    token: Arc<Token>,
+    /// It takes turns with the code that started it, on the same thread.
+    is_local: bool,
+    pub token: Arc<Token>,
     outcome: Mutex<Option<Arc<Outcome>>>,
 }
 
 /// A `scope` that is running.
 pub(crate) struct Scope {
     hub: Arc<Hub>,
+    /// An error in one task ends them all.
+    is_strict: bool,
     pub token: Arc<Token>,
     inner: Mutex<Inner>,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// Tasks that are not done.
+    /// Tasks that are not done, on other threads and on the scope's own.
     open: usize,
+    local: usize,
     ended: bool,
     /// The first thing that went wrong.
     trouble: Option<Arc<Outcome>>,
@@ -286,16 +309,16 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Scope {
-    pub fn new(hub: Arc<Hub>, outer: Arc<Token>) -> Arc<Scope> {
-        Arc::new(Scope { hub, token: Token::new(Some(outer)), inner: Mutex::default() })
+    pub fn new(hub: Arc<Hub>, outer: Arc<Token>, is_strict: bool) -> Arc<Scope> {
+        Arc::new(Scope { hub, is_strict, token: Token::new(Some(outer)), inner: Mutex::default() })
     }
 
     /// Starts a task, or gives `None` if the scope has ended.
     ///
     /// # Safety
-    /// Whatever `work` refers to must live until `finish` has returned.
+    /// Whatever `work` refers to must live until `end` has given something, or `wait_for_threads` has returned.
     pub unsafe fn start<'w>(self: &Arc<Scope>, work: impl FnOnce(&Arc<Token>) -> Outcome + Send + 'w) -> Option<Arc<Task>> {
-        let task = Arc::new(Task { scope: self.clone(), token: Token::new(Some(self.token.clone())), outcome: Mutex::new(None) });
+        let task = Arc::new(Task { scope: self.clone(), is_local: false, token: Token::new(Some(self.token.clone())), outcome: Mutex::new(None) });
         let own = task.clone();
         let job: Box<dyn FnOnce() + Send + 'w> = Box::new(move || {
             let run = std::panic::AssertUnwindSafe(|| if own.token.is_cancelled() { drop(work); Outcome::Cancelled } else { work(&own.token) });
@@ -324,26 +347,46 @@ impl Scope {
         self.hub.update(|| self.token.cancelled.store(true, Ordering::Release));
     }
 
-    /// Waits until every task is done. Gives what went wrong, if anything did. `Err` means that they never will be.
-    pub fn finish(&self) -> Option<Arc<Outcome>> {
+    /// Adds a task that runs on the scope's own thread, or gives `None` if the scope has ended.
+    pub fn start_local(self: &Arc<Scope>) -> Option<Arc<Task>> {
+        let _state = self.hub.lock();
+        let mut inner = locked(&self.inner);
+        if inner.ended {
+            return None;
+        }
+        inner.local += 1;
+        Some(Arc::new(Task { scope: self.clone(), is_local: true, token: Token::new(Some(self.token.clone())), outcome: Mutex::new(None) }))
+    }
+
+    /// Ends the scope if every task is done, and gives what went wrong, if anything did.
+    pub fn end(&self) -> Option<Option<Arc<Outcome>>> {
+        let mut inner = locked(&self.inner);
+        (inner.open + inner.local == 0).then(|| {
+            inner.ended = true;
+            inner.trouble.clone()
+        })
+    }
+
+    pub fn has_trouble(&self) -> bool {
+        locked(&self.inner).trouble.is_some()
+    }
+
+    /// The tasks wait for each other. Stopping them is the only way out.
+    pub fn give_up(&self) {
+        self.hub.update(|| {
+            locked(&self.inner).trouble.get_or_insert_with(|| Arc::new(Outcome::Crashed(Box::new(Diag::new(Span::default(), STUCK)))));
+            self.token.cancelled.store(true, Ordering::Release);
+        });
+    }
+
+    /// For when the interpreter itself crashed: holds this thread until no other uses what it is about to drop.
+    pub fn wait_for_threads(&self) {
         loop {
-            let done = self.hub.wait(None, || {
-                let mut inner = locked(&self.inner);
-                (inner.open == 0).then(|| {
-                    inner.ended = true;
-                    inner.trouble.clone()
-                })
-            });
-            match done {
-                Ok(trouble) => return trouble,
-                // They wait for each other. Stopping them is the only way out.
-                Err(_) => {
-                    self.hub.update(|| {
-                        locked(&self.inner).trouble.get_or_insert_with(|| Arc::new(Outcome::Crashed(Box::new(Diag::new(Span::default(), STUCK)))));
-                        self.token.cancelled.store(true, Ordering::Release);
-                    });
-                }
+            let seen = self.hub.changes();
+            if locked(&self.inner).open == 0 {
+                return;
             }
+            self.hub.sleep(seen, true, None, true);
         }
     }
 }
@@ -351,37 +394,43 @@ impl Scope {
 pub(crate) const STUCK: &str = "every task is waiting for another one, so none of them can go on";
 
 impl Task {
-    fn finish(&self, outcome: Outcome) {
+    /// Returns whether this is why the scope ends.
+    pub fn finish(&self, outcome: Outcome) -> bool {
         let outcome = Arc::new(outcome);
         // What is replaced is dropped after the lock is gone.
         let mut _old = None;
         let mut state = self.scope.hub.lock();
-        {
+        let matters = {
             let mut inner = locked(&self.scope.inner);
             let matters = match &*outcome {
                 Outcome::Crashed(_) => !matches!(inner.trouble.as_deref(), Some(Outcome::Crashed(_))),
                 // An error after cancelling is only a consequence of that.
-                Outcome::Failed(..) => inner.trouble.is_none() && !self.token.is_cancelled(),
-                Outcome::Done(_) | Outcome::Cancelled => false,
+                Outcome::Failed(..) | Outcome::Kept(true) => self.scope.is_strict && inner.trouble.is_none() && !self.token.is_cancelled(),
+                Outcome::Done(_) | Outcome::Kept(false) | Outcome::Cancelled => false,
             };
             if matters {
                 _old = inner.trouble.replace(outcome.clone());
                 self.scope.token.cancelled.store(true, Ordering::Release);
             }
-            inner.open -= 1;
+            *(if self.is_local { &mut inner.local } else { &mut inner.open }) -= 1;
             *locked(&self.outcome) = Some(outcome);
+            matters
+        };
+        if !self.is_local {
+            state.running -= 1;
+            self.scope.hub.start_more(&mut state);
         }
-        state.running -= 1;
-        self.scope.hub.start_more(&mut state);
         self.scope.hub.change(&mut state);
+        matters
     }
 
     pub fn cancel(&self) {
         self.scope.hub.update(|| self.token.cancelled.store(true, Ordering::Release));
     }
 
-    pub fn join(&self, token: &Token) -> Result<Arc<Outcome>, Halt> {
-        self.scope.hub.wait(Some(token), || locked(&self.outcome).clone())
+    /// How it ended, if it has.
+    pub fn outcome(&self) -> Option<Arc<Outcome>> {
+        locked(&self.outcome).clone()
     }
 }
 
@@ -410,23 +459,20 @@ pub(crate) fn channel(hub: Arc<Hub>, capacity: usize) -> (Arc<SenderEnd>, Arc<Re
 }
 
 impl SenderEnd {
-    /// Waits for room. Gives `false` if the channel is closed. A value that nobody can receive any more is dropped.
-    pub fn send(&self, token: &Token, parcel: Parcel) -> Result<bool, Halt> {
-        // It stays here if it is not sent, and is dropped after the lock is gone.
-        let mut parcel = Some(parcel);
-        self.0.hub.wait(Some(token), || {
-            let mut line = locked(&self.0.inner);
-            if line.closed {
-                return Some(false);
+    /// Sends the value if there is room. Gives `false` if the channel is closed. The value stays with the caller if nobody
+    /// can receive it any more. Only for use in `Hub::look`, like `receive`.
+    pub fn send(&self, parcel: &mut Option<Parcel>) -> Option<bool> {
+        let mut line = locked(&self.0.inner);
+        if line.closed {
+            return Some(false);
+        }
+        if line.has_receivers {
+            if line.waiting.len() >= self.0.capacity {
+                return None;
             }
-            if line.has_receivers {
-                if line.waiting.len() >= self.0.capacity {
-                    return None;
-                }
-                line.waiting.extend(parcel.take());
-            }
-            Some(true)
-        })
+            line.waiting.extend(parcel.take());
+        }
+        Some(true)
     }
     pub fn close(&self) {
         self.0.hub.update(|| locked(&self.0.inner).closed = true);
@@ -434,13 +480,11 @@ impl SenderEnd {
 }
 
 impl ReceiverEnd {
-    /// Waits for a value. Gives `None` if there will be no more.
-    pub fn receive(&self, token: &Token) -> Result<Option<Parcel>, Halt> {
-        self.0.hub.wait(Some(token), || {
-            let mut line = locked(&self.0.inner);
-            let next = line.waiting.pop_front();
-            if next.is_none() && !line.closed && line.has_senders { None } else { Some(next) }
-        })
+    /// Takes the next value, if there is one. Gives `Some(None)` if there will be no more.
+    pub fn receive(&self) -> Option<Option<Parcel>> {
+        let mut line = locked(&self.0.inner);
+        let next = line.waiting.pop_front();
+        if next.is_none() && !line.closed && line.has_senders { None } else { Some(next) }
     }
 }
 

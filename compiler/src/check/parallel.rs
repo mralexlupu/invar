@@ -106,12 +106,17 @@ impl Checker<'_> {
     pub(super) fn scope_call(&mut self, scope: usize, name: &Name, args: &[Arg], span: Span) -> Ty {
         let scope_name = self.body.locals[scope].name.clone();
         self.uses_local(scope, span);
+        if name.text == "start" {
+            self.impure(span, "starts a task".into());
+            let ty = self.started_task(args, &format!("write a function here, as in `{scope_name}.start(load)`"), span);
+            if let Ty::Task(_, fails) = &ty {
+                self.scope_fails(&scope_name, fails);
+            }
+            return ty;
+        }
         if name.text != "spawn" {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
-            if name.text == "start" {
-                return self.skip("tasks started with `start`");
-            }
             self.error_help(name.span, format!("a scope has no `{}`", name.text), format!("write `{scope_name}.spawn(() => ...)`"));
             return Ty::Unknown;
         }
@@ -154,14 +159,44 @@ impl Checker<'_> {
         for fail in &fails {
             self.must_be_sendable(fail, "an error of this task cannot leave it", value.span);
         }
-        if let Some((_, all)) = self.body.scopes.iter_mut().rev().find(|(n, _)| *n == scope_name) {
-            for fail in &fails {
+        self.scope_fails(&scope_name, &fails);
+        Ty::Task(Box::new(result), fails)
+    }
+
+    fn scope_fails(&mut self, scope: &str, fails: &[Ty]) {
+        if let Some((_, all)) = self.body.scopes.iter_mut().rev().find(|(n, _)| n == scope) {
+            for fail in fails {
                 if !all.contains(fail) {
                     all.push(fail.clone());
                 }
             }
         }
-        Ty::Task(Box::new(result), fails)
+    }
+
+    /// The task for `s.start(...)` or `ui.start(...)`. It stays on its thread, so it can use everything.
+    pub(super) fn started_task(&mut self, args: &[Arg], form: &str, span: Span) -> Ty {
+        let message = "`start` takes one function without parameters";
+        let [Arg { label: None, value }] = args else {
+            self.quiet_args(args);
+            self.error_help(span, message, form);
+            return Ty::Unknown;
+        };
+        let function = Ty::Func { params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+        // Only the number of parameters is known, so a closure gets nothing else to go by.
+        let expected = matches!(&value.kind, ExprKind::Closure { params, .. } if !params.is_empty()).then_some(&function);
+        let count = self.errors.len();
+        match self.separate(|c| c.expr(value, expected)) {
+            Ty::Unknown => Ty::Unknown,
+            Ty::Func { params, result, fails } if params.is_empty() => {
+                Ty::Task(Box::new(if *result == Ty::Never { Ty::Void } else { *result }), fails)
+            }
+            _ => {
+                if self.errors.len() == count {
+                    self.error_help(value.span, message, form);
+                }
+                Ty::Unknown
+            }
+        }
     }
 
     /// Checks what a parallel task uses from around it.

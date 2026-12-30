@@ -37,6 +37,7 @@ enum Node<'a> {
     Map(Rc<Table<'a>>),
     Entry(Rc<(Value<'a>, Value<'a>)>),
     Distinct(Rc<Value<'a>>),
+    Task(Rc<Started<'a>>),
 }
 
 impl<'a> Node<'a> {
@@ -48,11 +49,12 @@ impl<'a> Node<'a> {
             Value::Map(map) => Node::Map(map.clone()),
             Value::Entry(entry) => Node::Entry(entry.clone()),
             Value::Distinct(_, inner) => Node::Distinct(inner.clone()),
+            Value::Task(started) => Node::Task(started.clone()),
             // Listed in full, so that a new kind of value is not forgotten here.
             Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Money(_) => return None,
             Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Id(..) | Value::Pointer(_) => return None,
-            // Tasks share only copies, so these never lead back to an object of this one.
-            Value::Scope(_) | Value::Task(_) | Value::Sender(_) | Value::Receiver(_) => return None,
+            // Threads share only copies, so these never lead back to an object of this one.
+            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) => return None,
         })
     }
 
@@ -69,6 +71,7 @@ impl<'a> Node<'a> {
             Node::Map(rc) => of(rc),
             Node::Entry(rc) => of(rc),
             Node::Distinct(rc) => of(rc),
+            Node::Task(rc) => of(rc),
         }
     }
 
@@ -100,6 +103,8 @@ impl<'a> Node<'a> {
             Node::Map(map) => map.held().for_each(look),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
+            // The result or error of a task on this thread.
+            Node::Task(started) => started.kept.try_borrow().ok()?.iter().for_each(|kept| look(kept.as_ref().unwrap_or_else(|e| e))),
         }
         Some(seen)
     }

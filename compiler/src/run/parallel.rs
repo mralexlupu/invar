@@ -1,7 +1,9 @@
 //! Runs scopes and tasks.
 
 use super::*;
-use crate::tasks::{Halt, Outcome, Parcel, STUCK, Scope, Task, channel};
+use std::cell::RefCell;
+use super::turns::Wait;
+use crate::tasks::{Halt, Outcome, Parcel, ReceiverEnd, STUCK, channel};
 
 /// The most values that can wait in a channel.
 const MAX_CAPACITY: i64 = 1_000_000;
@@ -18,7 +20,7 @@ struct Guard(Arc<Scope>);
 impl Drop for Guard {
     fn drop(&mut self) {
         self.0.cancel();
-        self.0.finish();
+        self.0.wait_for_threads();
     }
 }
 
@@ -29,7 +31,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         if !self.is_cleaning && self.marks.is_empty() && self.token.is_cancelled() { Err(Stop::Cancel) } else { Ok(()) }
     }
 
-    fn halted<T>(&self, halt: Halt, span: Span) -> Eval<'a, T> {
+    pub(super) fn halted<T>(&self, halt: Halt, span: Span) -> Eval<'a, T> {
         match halt {
             Halt::Cancelled => Err(Stop::Cancel),
             Halt::Stuck => crash(span, STUCK),
@@ -37,7 +39,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     pub(super) fn scope(&mut self, name: &'a Name, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a> {
-        let scope = Scope::new(self.hub.clone(), self.token.clone());
+        let scope = Scope::new(self.hub.clone(), self.token.clone(), true);
         let guard = Guard(scope.clone());
         let outer = std::mem::replace(&mut self.token, scope.token.clone());
         let size = env.vars.len();
@@ -49,8 +51,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             // The code left early, so nobody needs the tasks.
             scope.cancel();
         }
-        let trouble = scope.finish();
+        let trouble = self.finish_scope(&scope);
         drop(guard);
+        let kept = self.turns.take_error(&scope);
         match (trouble.as_deref(), result) {
             (_, Err(stop @ Stop::Crash(_))) => Err(stop),
             (Some(Outcome::Crashed(diag)), _) => {
@@ -61,6 +64,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Err(Stop::Crash(diag))
             }
             _ if !self.is_cleaning && self.token.is_cancelled() => Err(Stop::Cancel),
+            (Some(Outcome::Kept(_)), result) => match kept {
+                Some((error, place)) => Err(Stop::Leave(error, place)),
+                None => result,
+            },
             (Some(Outcome::Failed(error, place)), _) => Err(Stop::Leave(error.unpack(), *place)),
             (_, result) => result,
         }
@@ -93,12 +100,12 @@ impl<'a, 'o> Machine<'a, 'o> {
         let ids = self.next_id.clone();
         let run = move |token: &Arc<crate::tasks::Token>| {
             // Its windows would be nobody's, so the other end of the link is dropped at once.
-            let (link, _) = crate::ui::connect();
+            let (link, _) = crate::ui::connect(hub);
             let mut machine = Machine::new(sources, program, args, out, link);
-            machine.hub = hub;
             machine.token = token.clone();
             machine.next_id = ids;
             machine.is_task = true;
+            machine.max_stack = MAX_TASK_STACK;
             machine.quiet = quiet;
             let result = match work {
                 Work::Code(body, vars, this) => {
@@ -126,23 +133,34 @@ impl<'a, 'o> Machine<'a, 'o> {
         // SAFETY: `scope` above waits for every task before it returns, whatever happens. The program, its source and
         // the output live longer than this machine.
         match unsafe { scope.start(run) } {
-            Some(task) => Ok(Value::Task(task)),
+            Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: RefCell::default() }))),
             None => crash(span, "this scope has ended, so it cannot start tasks"),
         }
     }
 
-    pub fn call_task(&mut self, task: &Task, name: &str, span: Span) -> Eval<'a> {
+    pub fn call_task(&mut self, started: &Started<'a>, name: &str, span: Span) -> Eval<'a> {
         if name == "cancel" {
-            task.cancel();
+            started.task.cancel();
             return Ok(Value::Void);
         }
-        match task.join(&self.token) {
+        match self.wait(Wait::Tasks, |_| started.task.outcome()) {
             Ok(outcome) => match &*outcome {
                 Outcome::Done(value) => Ok(value.unpack()),
                 Outcome::Failed(error, _) => Err(Stop::Fail(error.unpack())),
+                Outcome::Kept(_) => match started.kept.borrow().clone() {
+                    Some(result) => result.map_err(Stop::Fail),
+                    None => crash(span, "this task lost its result; this is a bug in Invar"),
+                },
                 Outcome::Cancelled => crash(span, "this task was cancelled, so it has no result"),
                 Outcome::Crashed(diag) => Err(Stop::Crash(diag.clone())),
             },
+            Err(halt) => self.halted(halt, span),
+        }
+    }
+
+    fn receive(&mut self, end: &ReceiverEnd, span: Span) -> Eval<'a, Option<Value<'a>>> {
+        match self.wait(Wait::Tasks, |_| end.receive()) {
+            Ok(parcel) => Ok(parcel.map(|p| p.unpack())),
             Err(halt) => self.halted(halt, span),
         }
     }
@@ -154,17 +172,17 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Ok(Value::Void)
             }
             (Value::Sender(end), _) => {
-                let Some(parcel) = Parcel::pack(value) else { return unsupported(span, "sending this") };
-                match end.send(&self.token, parcel) {
+                let mut parcel = Parcel::pack(value);
+                if parcel.is_none() {
+                    return unsupported(span, "sending this");
+                }
+                match self.wait(Wait::Tasks, |_| end.send(&mut parcel)) {
                     Ok(true) => Ok(Value::Void),
                     Ok(false) => crash(span, "this channel is closed, so nothing can be sent"),
                     Err(halt) => self.halted(halt, span),
                 }
             }
-            (Value::Receiver(end), _) => match end.receive(&self.token) {
-                Ok(parcel) => Ok(parcel.map_or(Value::None, |p| p.unpack())),
-                Err(halt) => self.halted(halt, span),
-            },
+            (Value::Receiver(end), _) => Ok(self.receive(end, span)?.unwrap_or(Value::None)),
             _ => unsupported(span, "this"),
         }
     }
@@ -181,11 +199,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     pub(super) fn for_received(&mut self, receiver: &Value<'a>, pattern: &'a Pattern, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
         let Value::Receiver(end) = receiver else { return unsupported(span, "this loop") };
         loop {
-            let item = match end.receive(&self.token) {
-                Ok(Some(parcel)) => parcel.unpack(),
-                Ok(None) => return Ok(()),
-                Err(halt) => return self.halted(halt, span),
-            };
+            let Some(item) = self.receive(end, span)? else { return Ok(()) };
             let size = env.vars.len();
             self.matches(pattern, &item, env)?;
             let result = self.block(body, env);
@@ -198,27 +212,35 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    /// Every file in a folder and the folders inside it, in the order of their names.
-    pub fn walk(&self, folder: &str) -> Eval<'a> {
-        let mut found = Vec::new();
-        let mut folders = vec![std::path::PathBuf::from(folder)];
-        while let Some(folder) = folders.pop() {
-            self.go_on()?;
-            // One that cannot be read counts as empty.
-            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-            let mut entries: Vec<_> = entries.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            let mut inside = Vec::new();
-            for entry in entries {
-                // A link to a folder could lead back here, so links are not followed.
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => inside.push(entry.path()),
-                    Ok(kind) if kind.is_file() => found.extend(entry.path().to_str().map(Value::text)),
-                    _ => {}
-                }
-            }
-            folders.extend(inside.into_iter().rev());
-        }
-        Ok(Value::list(found))
+    pub fn walk(&mut self, folder: &str) -> Eval<'a> {
+        let (folder, token) = (folder.to_string(), self.token.clone());
+        let found = self.blocking(move || find_files(folder, &token));
+        self.go_on()?;
+        Ok(Value::list(found.into_iter().map(Value::text).collect()))
     }
+}
+
+/// Every file in a folder and the folders inside it, in the order of their names.
+fn find_files(folder: String, token: &Token) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![std::path::PathBuf::from(folder)];
+    while let Some(folder) = folders.pop()
+        && !token.is_cancelled()
+    {
+        // One that cannot be read counts as empty.
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut inside = Vec::new();
+        for entry in entries {
+            // A link to a folder could lead back here, so links are not followed.
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => inside.push(entry.path()),
+                Ok(kind) if kind.is_file() => found.extend(entry.path().to_str().map(String::from)),
+                _ => {}
+            }
+        }
+        folders.extend(inside.into_iter().rev());
+    }
+    found
 }

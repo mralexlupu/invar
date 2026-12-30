@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 /// Real parts of the language or library that the checker does not know yet.
 const LATER_TYPES: &[&str] = &["Set", "Buffer", "Scope", "Mutex", "Atomic"];
 const LATER_NAMES: &[&str] = &["same"];
-const LATER_FUNCTIONS: &[&str] = &["fs.open", "ui.start"];
+const LATER_FUNCTIONS: &[&str] = &["fs.open"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
@@ -3698,6 +3698,10 @@ impl<'a> Checker<'a> {
         if let Some((_, group)) = MODULES.iter().find(|(n, _)| n == first) {
             if self.names.functions.contains_key(first) || self.names.constants.contains_key(first) {
                 return None;
+            }
+            if let ("Ui", "start", Some((_, args, _))) = (*group, name.text.as_str(), &call) {
+                self.impure(span, "starts a task".into());
+                return Some(self.started_task(args, "write a function here, as in `ui.start(load)`", span));
             }
             let Some(function) = library(group, &name.text) else {
                 self.quiet_args(call.map_or(&[], |(_, args, _)| args));

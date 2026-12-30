@@ -5,6 +5,7 @@
 mod circles;
 mod parallel;
 mod stores;
+mod turns;
 mod upgrades;
 mod windows;
 
@@ -12,7 +13,7 @@ use crate::ast::*;
 use crate::check::{Global, Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
-use crate::tasks::{Hub, Token};
+use crate::tasks::{Hub, Scope, Token};
 use crate::types::{SIZED, Ty};
 use crate::value::*;
 use std::collections::{HashMap, HashSet};
@@ -159,6 +160,9 @@ pub(crate) struct Machine<'a, 'o> {
     hub: Arc<Hub>,
     /// Says when to stop.
     token: Arc<Token>,
+    /// The most stack that the running code may use.
+    max_stack: usize,
+    turns: turns::Turns<'a>,
     /// This runs a parallel task, not the program itself.
     is_task: bool,
     /// Inside `defer`, which always runs to its end.
@@ -195,14 +199,16 @@ impl<'a, 'o> Machine<'a, 'o> {
             reading: None,
             log: Vec::new(),
             marks: Vec::new(),
-            window: Window::new(link),
             saved: Vec::new(),
             foreign: crate::foreign::Foreign::new(sources.folder.clone()),
             foreign_stop: None,
             foreign_at: Span::new(0, 0),
             next_id: Arc::new(AtomicU64::new(1)),
             stack_base: stack_address(),
-            hub: Hub::new(),
+            hub: link.hub.clone(),
+            max_stack: MAX_STACK,
+            turns: turns::Turns::default(),
+            window: Window::new(link),
             token: Token::new(None),
             is_task: false,
             is_cleaning: false,
@@ -1227,6 +1233,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                     && let Some(scope) = local(env, first).and_then(|slot| if let Value::Scope(scope) = &*slot.borrow() { Some(scope.clone()) } else { None })
                 {
                     let [arg] = args else { return unsupported(span, "this") };
+                    if name.text == "start" {
+                        let function = self.expr(&arg.value, env)?;
+                        return self.start(&scope, function, span).map(Some);
+                    }
                     return self.spawn(&scope, &arg.value, span, env).map(Some);
                 }
                 if let Some(value) = self.static_member(object, name, Some(args), span, env)? {
@@ -1337,7 +1347,7 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     fn guard_stack(&self, span: Span) -> Eval<'a, ()> {
         self.go_on()?;
-        if self.stack_base.abs_diff(stack_address()) > if self.is_task { MAX_TASK_STACK } else { MAX_STACK } {
+        if self.stack_base.abs_diff(stack_address()) > self.max_stack {
             return crash(span, "functions call each other too deeply; is there an end to it?");
         }
         Ok(())

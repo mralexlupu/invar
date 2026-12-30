@@ -29,7 +29,7 @@ use ui::{Frontend, NoWindows};
 
 /// Nested code uses the stack, so work on it happens on a thread with plenty.
 const STACK_SIZE: usize = 256 * 1024 * 1024;
-/// There can be many parallel tasks, so each gets less.
+/// There can be many tasks, so each gets less.
 const TASK_STACK: usize = 64 * 1024 * 1024;
 
 /// Runs `work` on such a thread, and `meanwhile` on this one.
@@ -122,7 +122,7 @@ fn start<T: Send>(
     if !sources.errors.is_empty() {
         return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
     }
-    let (link, ends) = ui::connect();
+    let (link, ends) = ui::connect(tasks::Hub::new());
     with_stack(
         || {
             let (report, program) = check::check(sources);

@@ -99,7 +99,7 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run(&sample("09_file_search_app"), vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = invar::run("Set<Int> numbers\nprint(\"{numbers.length}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());

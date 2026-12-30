@@ -1,7 +1,7 @@
 //! What windows show, and what happens when someone uses them.
 
 use invar::diag::Diag;
-use invar::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
+use invar::ui::{Ask, Event, Frontend, News, NoWindows, Node, Session};
 
 /// Someone who uses the window by following a script.
 struct User<'s> {
@@ -54,6 +54,17 @@ impl User<'_> {
     }
     fn type_in(&mut self, name: &str, text: &str) {
         self.send(Event::Write(self.find(name).id, text.into()));
+    }
+    /// Waits until the program shows this on its own.
+    fn waits_for(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            let answers = &mut self.answers;
+            let news = self.session.wait(&mut |_: Ask| answers.remove(0));
+            assert_eq!(news, News::Screen, "it ended with {}", write(&self.session.screen.root));
+        }
+    }
+    fn shows(&self, text: &str) -> bool {
+        write(&self.session.screen.root).contains(text)
     }
     fn error(&self) -> &str {
         self.session.screen.error.as_deref().unwrap_or("")
@@ -515,4 +526,161 @@ fn views_without_end_are_a_crash() {
         let (_, problem) = run(&source, &mut Script(|_: &mut User| panic!("no window should open"), Vec::new()));
         assert!(problem.as_ref().is_some_and(|p| p.contains("too deeply")), "{problem:?}");
     }
+}
+
+// ---------------------------------------------------------------- Tasks
+
+#[test]
+fn file_search() {
+    let folder = std::env::temp_dir().join(format!("invar_{}_search", std::process::id()));
+    std::fs::create_dir_all(folder.join("inside")).unwrap();
+    std::fs::write(folder.join("a.txt"), "one\ntwo\none more").unwrap();
+    std::fs::write(folder.join("inside/b.txt"), "none\n").unwrap();
+    let path = folder.to_str().unwrap().replace('\\', "/");
+    with(&sample("09_file_search_app").replace("search(\".\"", &format!("search(\"{path}\"")), |user| {
+        let query = user.session.screen.root.children[0].id;
+        user.send(Event::Write(query, "one".into()));
+        user.click("Search");
+        user.waits_for(|u| u.shows("3 matches"));
+        assert!(user.shows("a.txt:1") && user.shows("a.txt:3") && user.shows("b.txt:1"));
+        // Starting again cancels the search before.
+        user.click("Search");
+        user.click("Search");
+        user.waits_for(|u| u.shows("3 matches"));
+    });
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+const WAITING: &str = "entity S(Sender<Int> out, Receiver<Int> inbox) {
+    Int n
+    String word
+    func wait() { n += inbox.receive() ?? 0 }
+    func give() { out.send(5) }
+    func add() { n += 1 }
+    func count() { while true { n += inbox.receive() ?? 0 } }
+    func begin() { ui.start(count) }
+    func bad() { try fs.write_text(\"/no/such/folder/x\", \"\") }
+    func later() { ui.start(() => try bad()) }
+    func broken() { ui.start(() => { _ = [1][n] }) }
+    view {
+        Text(\"n {n}\")
+        TextField(bind: word, hint: \"Word\")
+        Button(\"Wait\", wait)
+        Button(\"Give\", give)
+        Button(\"Add\", add)
+        Button(\"Begin\", begin)
+        Button(\"Later\", later)
+        Button(\"Break\", broken)
+    }
+}
+var! (out, inbox) = channel<Int>(capacity: 9)
+try ui.run(\"S\", S(out, inbox))
+print(\"closed\")";
+
+#[test]
+fn a_window_responds_while_a_handler_waits() {
+    let out = with(WAITING, |user| {
+        user.click("Wait");
+        user.click("Add");
+        user.type_in("Word", "x");
+        assert!(user.shows("\"n 1\"") && user.shows("TextField \"x\""));
+        user.click("Give");
+        user.waits_for(|u| u.shows("\"n 6\""));
+        // A task that never ends is cancelled when the window closes.
+        user.click("Begin");
+        user.click("Give");
+        user.waits_for(|u| u.shows("\"n 11\""));
+    });
+    assert_eq!(out, "closed\n");
+}
+
+#[test]
+fn a_flood_of_values_leaves_room_for_the_user() {
+    let source = "func pour(Sender<Int> out) { while true { out.send(1) } }
+        entity S {
+            Int n
+            Int clicks
+            func begin() { ui.start(collect) }
+            func collect() {
+                var! (sender, receiver) = channel<Int>(capacity: 1000)
+                scope s {
+                    s.spawn(() => pour(sender))
+                    for x in receiver { n += x }
+                }
+            }
+            func click() { clicks += 1 }
+            view {
+                Button(\"Begin\", begin)
+                Button(\"Click\", click)
+                Text(\"clicks {clicks}\")
+                Text(\"n {n}\")
+            }
+        }
+        try ui.run(\"S\", S())
+        print(\"closed\")";
+    let out = with(source, |user| {
+        user.click("Begin");
+        user.waits_for(|u| !u.shows("\"n 0\""));
+        let start = std::time::Instant::now();
+        for i in 1..=5 {
+            user.click("Click");
+            assert!(user.shows(&format!("clicks {i}")));
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    });
+    assert_eq!(out, "closed\n");
+}
+
+#[test]
+fn errors_and_crashes_in_window_tasks() {
+    let out = with(WAITING, |user| {
+        user.click("Later");
+        user.waits_for(|u| !u.error().is_empty());
+        assert!(user.error().contains("cannot write"), "{}", user.error());
+        user.click("Add");
+        assert_eq!(user.error(), "");
+    });
+    assert_eq!(out, "closed\n");
+    let mut script = Script(
+        |user: &mut User| {
+            user.click("Add");
+            user.click("Break");
+            let mut news = News::Screen;
+            while news != News::End {
+                news = user.session.wait(&mut |_| Ok(None));
+            }
+        },
+        Vec::new(),
+    );
+    let (out, problem) = run(WAITING, &mut script);
+    assert!(out.is_empty() && problem.unwrap().contains("there is no element 1"));
+}
+
+#[test]
+fn a_cancelled_task_closes_its_window() {
+    let source = "entity E { view { Text(\"hi\") } }
+        func show() { try ui.run(\"E\", E()) }
+        scope s {
+            var! window = s.start(show)
+            _ = s.spawn(() => fs.walk(\"/no/such/folder\")).join()
+            window.cancel()
+        }
+        try ui.run(\"again\", E())
+        print(\"after\")";
+    let mut script = Script(|user: &mut User| assert_eq!(user.session.wait(&mut |_| Ok(None)), News::End), Vec::new());
+    // The second window is closed by its user at once.
+    let mut count = 0;
+    struct Two<'s>(&'s mut dyn Frontend, &'s mut i32);
+    impl Frontend for Two<'_> {
+        fn window(&mut self, title: &str, session: &mut Session) -> Result<(), String> {
+            *self.1 += 1;
+            if title == "again" { Ok(()) } else { self.0.window(title, session) }
+        }
+        fn ask(&mut self, _: Ask) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+    let (out, problem) = run(source, &mut Two(&mut script, &mut count));
+    assert_eq!((out.as_str(), problem), ("after\n", None));
+    assert!((1..=2).contains(&count));
 }

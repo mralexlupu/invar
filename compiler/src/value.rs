@@ -41,9 +41,15 @@ pub(crate) enum Value<'a> {
     /// Never zero.
     Pointer(usize),
     Scope(Arc<Scope>),
-    Task(Arc<Task>),
+    Task(Rc<Started<'a>>),
     Sender(Arc<SenderEnd>),
     Receiver(Arc<ReceiverEnd>),
+}
+
+/// A task, and its result or error if that stayed on this thread.
+pub(crate) struct Started<'a> {
+    pub task: Arc<Task>,
+    pub kept: RefCell<Option<Result<Value<'a>, Value<'a>>>>,
 }
 
 /// The values inside another value.
@@ -185,7 +191,7 @@ impl PartialEq for Value<'_> {
             (Pointer(a), Pointer(b)) => a == b,
             (Bytes(a), Bytes(b)) => a == b,
             (Scope(a), Scope(b)) => Arc::ptr_eq(a, b),
-            (Task(a), Task(b)) => Arc::ptr_eq(a, b),
+            (Task(a), Task(b)) => Rc::ptr_eq(a, b),
             (Sender(a), Sender(b)) => Arc::ptr_eq(a, b),
             (Receiver(a), Receiver(b)) => Arc::ptr_eq(a, b),
             _ => false,

@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align2, Color32, Context, CursorIcon, FontId, Galley, Id, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextEdit, Ui,
     UiBuilder, Vec2, ViewportCommand, WidgetInfo, pos2, vec2,
 };
-use invar::ui::{Ask, Event, Frontend, Kind, Node, Session};
+use invar::ui::{Ask, Event, Frontend, Kind, News, Node, Session};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +42,8 @@ impl Frontend for Desktop {
         };
         let create: eframe::AppCreator<'_> = Box::new(|cc| {
             set_style(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            session.when_changed(move || ctx.request_repaint());
             Ok(Box::new(App::new(session, ask)))
         });
         eframe::run_native(title, options, create).map_err(|error| format!("cannot open a window: {error}"))
@@ -113,6 +115,15 @@ impl<'s> App<'s> {
 
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let ask = self.ask;
+        match self.session.poll(&mut |question| ask(question)) {
+            News::None => {}
+            News::Screen => self.laid_out = None,
+            News::End => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
         if !self.is_sized {
             self.is_sized = true;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Measure::new(&ctx).window(&self.session.screen.root)));
@@ -144,7 +155,6 @@ impl<'s> App<'s> {
         }
         for event in events {
             self.pause = if event == Event::Refresh { REFRESH } else { SETTLE };
-            let ask = self.ask;
             if !self.session.send(event, &mut |question| ask(question)) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;

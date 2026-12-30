@@ -2,13 +2,21 @@
 
 use super::*;
 use crate::check::{Wants, WidgetInfo, find_widget};
+use super::turns::Wait;
+use crate::tasks::{Outcome, Task};
 use crate::ui::{Ask, Event, Kind, Link, Message, Node, Reply, Screen};
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 /// Views can contain themselves, so there has to be an end to it.
 const MAX_DEPTH: usize = 100;
 const DEFAULT_SPACING: f32 = 8.0;
 const MAX_SIZE: i64 = 100_000;
+/// How long the window waits for a handler, so that quick ones show their result at once.
+const PATIENCE: Duration = Duration::from_millis(50);
+/// How often the window changes on its own, at most.
+const FRAME: Duration = Duration::from_millis(33);
 
 /// What a widget is connected to.
 #[derive(Clone)]
@@ -29,6 +37,19 @@ struct Draft<'a> {
 pub(super) struct Window<'a> {
     link: Link,
     is_open: bool,
+    /// The handlers that run, and what `ui.start` started, while the window is open.
+    scopes: Option<(Arc<Scope>, Arc<Scope>)>,
+    /// What came from the other side and nobody has taken yet.
+    events: VecDeque<Event>,
+    failed: Option<String>,
+    answer: Option<Result<Option<String>, String>>,
+    /// The other side is gone.
+    is_cut: bool,
+    /// A dialog is open.
+    is_asking: bool,
+    /// What the window shows on top, and what it shows after that.
+    error: Option<String>,
+    errors: VecDeque<String>,
     wires: HashMap<u64, Wire<'a>>,
     drafts: HashMap<u64, Draft<'a>>,
     /// Where the names of each `for var` around the current widget come from.
@@ -37,8 +58,52 @@ pub(super) struct Window<'a> {
 
 impl Window<'_> {
     pub(super) fn new(link: Link) -> Self {
-        Window { link, is_open: false, wires: HashMap::new(), drafts: HashMap::new(), bound: Vec::new() }
+        Window {
+            link,
+            is_open: false,
+            scopes: None,
+            events: VecDeque::new(),
+            failed: None,
+            answer: None,
+            is_cut: false,
+            is_asking: false,
+            error: None,
+            errors: VecDeque::new(),
+            wires: HashMap::new(),
+            drafts: HashMap::new(),
+            bound: Vec::new(),
+        }
     }
+
+    /// Sorts what has come from the other side.
+    fn receive(&mut self) {
+        loop {
+            match self.link.from.try_recv() {
+                Ok(Reply::Event(event)) => self.events.push_back(event),
+                Ok(Reply::Failed(problem)) => self.failed = Some(problem),
+                Ok(Reply::Answer(answer)) => self.answer = Some(answer),
+                Err(error) => {
+                    self.is_cut |= error == std::sync::mpsc::TryRecvError::Disconnected;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn has_crashed(&self) -> bool {
+        self.scopes.as_ref().is_some_and(|(handlers, tasks)| handlers.has_trouble() || tasks.has_trouble())
+    }
+}
+
+/// What the window has to deal with next.
+enum Next {
+    Event(Event),
+    Failed(String),
+    Closed,
+    /// A handler or task has crashed.
+    Crash,
+    /// A task may have changed something.
+    Draw,
 }
 
 /// The widgets inside one other widget, while they are being made.
@@ -91,6 +156,10 @@ impl<'a> Machine<'a, '_> {
     /// The functions of the module `ui`.
     pub fn call_ui(&mut self, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
         match (name, first) {
+            ("start", function) => match &self.window.scopes {
+                Some((_, tasks)) => self.start(&tasks.clone(), function, span),
+                None => crash(span, "`ui.start` works only while a window is open"),
+            },
             ("today", _) => Ok(Value::Date(today())),
             ("run", Value::Str(title)) => self.open_window(&title, second, span),
             ("ask_save_path", Value::Str(name)) => self.ask(Ask::SavePath(name.to_string())),
@@ -103,12 +172,21 @@ impl<'a> Machine<'a, '_> {
         if self.is_task {
             return self.failure("UiError", "a parallel task cannot open a dialog");
         }
-        let link = &self.window.link;
-        let answer = link.to.send(Message::Ask(question)).ok().and_then(|()| link.from.recv().ok());
+        let result = self.wait(Wait::User, |m| (!std::mem::replace(&mut m.window.is_asking, true)).then_some(()));
+        if let Err(halt) = result {
+            return self.halted(halt, Span::default());
+        }
+        self.window.answer = None;
+        self.window.link.send(Message::Ask(question));
+        let answer = self.wait(Wait::Outside, |m| {
+            m.window.receive();
+            m.window.answer.take().or_else(|| m.window.is_cut.then(|| Err("the dialog closed unexpectedly".into())))
+        });
+        self.window.is_asking = false;
         match answer {
-            Some(Reply::Answer(Ok(path))) => Ok(path.map_or(Value::None, Value::text)),
-            Some(Reply::Answer(Err(problem))) => self.failure("UiError", problem),
-            _ => self.failure("UiError", "the dialog closed unexpectedly"),
+            Ok(Ok(path)) => Ok(path.map_or(Value::None, Value::text)),
+            Ok(Err(problem)) => self.failure("UiError", problem),
+            Err(halt) => self.halted(halt, Span::default()),
         }
     }
 
@@ -120,33 +198,140 @@ impl<'a> Machine<'a, '_> {
             return self.failure("UiError", "a window is already open");
         }
         self.window.is_open = true;
-        let result = self.run_window(title, &shown, span);
-        self.window.is_open = false;
-        self.window.wires.clear();
-        self.window.drafts.clear();
-        result
+        let new = || Scope::new(self.hub.clone(), self.token.clone(), false);
+        let (handlers, tasks) = (new(), new());
+        self.window.scopes = Some((handlers.clone(), tasks.clone()));
+        let mut result = self.run_window(title, &shown, span);
+        // Handlers finish what they do, such as saving a file, unless the program itself is stopping.
+        tasks.cancel();
+        if result.is_err() {
+            handlers.cancel();
+        }
+        for scope in [handlers, tasks] {
+            if let Some(Outcome::Crashed(diag)) = self.finish_scope(&scope).as_deref()
+                && !matches!(result, Err(Stop::Crash(_)))
+            {
+                result = Err(Stop::Crash(diag.clone()));
+            }
+        }
+        let window = &mut self.window;
+        window.scopes = None;
+        window.is_open = false;
+        window.wires.clear();
+        window.drafts.clear();
+        window.events.clear();
+        window.error = None;
+        let unseen = std::mem::take(&mut window.errors).pop_front();
+        match unseen {
+            Some(error) if result.is_ok() => self.failure("UiError", format!("after the window closed: {error}")),
+            _ => result,
+        }
     }
 
     fn run_window(&mut self, title: &str, shown: &Value<'a>, span: Span) -> Eval<'a> {
-        let mut message = Message::Open(title.into(), Screen { root: self.draw(shown, span)?, error: None });
+        let mut screen = Screen { root: self.draw(shown, span)?, error: None };
+        self.window.link.send(Message::Open(title.into(), screen.clone()));
+        let (mut drawn, mut drawn_at) = (self.turns.done, Instant::now());
         loop {
-            let sent = self.window.link.to.send(message).is_ok();
             // The user sees the new screen by now, and the program has nothing else to do.
             self.free_circles_while_idle();
-            let reply = if sent { self.window.link.from.recv().ok() } else { None };
-            let error = match reply {
-                Some(Reply::Event(Event::Close)) | None => return Ok(Value::Void),
-                Some(Reply::Failed(problem)) => return self.failure("UiError", problem),
-                Some(Reply::Event(event)) => match self.handle(event) {
-                    Err(Stop::Fail(error) | Stop::Leave(error, _)) => Some(self.explain(&error)),
-                    Err(stop @ Stop::Crash(_)) => return Err(stop),
-                    _ => None,
-                },
-                Some(Reply::Answer(_)) => None,
+            let next = self.wait(Wait::User, |m| {
+                m.window.receive();
+                let window = &mut m.window;
+                if window.has_crashed() {
+                    return Some(Next::Crash);
+                }
+                if let Some(problem) = window.failed.take() {
+                    return Some(Next::Failed(problem));
+                }
+                if let Some(event) = window.events.pop_front() {
+                    return Some(Next::Event(event));
+                }
+                if window.is_cut {
+                    return Some(Next::Closed);
+                }
+                if m.turns.done != drawn || (window.error.is_none() && !window.errors.is_empty()) {
+                    let due = drawn_at + FRAME;
+                    if Instant::now() >= due {
+                        return Some(Next::Draw);
+                    }
+                    m.turns.look_again_at(due);
+                }
+                None
+            });
+            let is_event = match next {
+                Ok(Next::Crash | Next::Closed | Next::Event(Event::Close)) => return Ok(Value::Void),
+                Ok(Next::Failed(problem)) => return self.failure("UiError", problem),
+                Ok(Next::Event(event)) => {
+                    self.window.error = None;
+                    match self.handle(event) {
+                        Ok(Some(task)) => self.wait_for_handler(&task),
+                        Ok(None) => {}
+                        Err(Stop::Fail(error) | Stop::Leave(error, _)) => self.report(&error),
+                        Err(stop @ Stop::Crash(_)) => return Err(stop),
+                        Err(_) => {}
+                    }
+                    if self.window.has_crashed() {
+                        return Ok(Value::Void);
+                    }
+                    true
+                }
+                Ok(Next::Draw) => false,
+                Err(halt) => {
+                    self.close_window();
+                    return self.halted(halt, span);
+                }
             };
-            let error = error.or_else(|| self.save_problem());
-            message = Message::Show(Screen { root: self.draw(shown, span)?, error });
+            if self.window.error.is_none() {
+                self.window.error = self.window.errors.pop_front().or_else(|| self.save_problem());
+            }
+            let new = Screen { root: self.draw(shown, span)?, error: self.window.error.clone() };
+            (drawn, drawn_at) = (self.turns.done, Instant::now());
+            if is_event || new != screen {
+                screen = new;
+                self.window.link.send(Message::Show(screen.clone(), is_event));
+            }
         }
+    }
+
+    /// Gives a handler a moment, or as long as it takes if it asks the user something.
+    fn wait_for_handler(&mut self, task: &Task) {
+        let until = Instant::now() + PATIENCE;
+        // If this is cancelled, the window finds out next.
+        let _ = self.wait(Wait::User, |m| {
+            m.window.receive();
+            if task.outcome().is_some() || m.window.has_crashed() || m.window.is_cut {
+                return Some(());
+            }
+            if !m.window.is_asking {
+                if Instant::now() >= until {
+                    return Some(());
+                }
+                m.turns.look_again_at(until);
+            }
+            None
+        });
+    }
+
+    /// Closes the window for a program that goes on without it.
+    fn close_window(&mut self) {
+        self.window.link.send(Message::End);
+        let _ = self.wait(Wait::Outside, |m| {
+            m.window.receive();
+            let is_closed = m.window.events.contains(&Event::Close) || m.window.failed.take().is_some() || m.window.is_cut;
+            is_closed.then_some(())
+        });
+    }
+
+    /// Whether the tasks of this scope belong to the window, which shows their errors.
+    pub(super) fn is_window_scope(&self, scope: &Arc<Scope>) -> bool {
+        self.window.scopes.as_ref().is_some_and(|(handlers, tasks)| Arc::ptr_eq(handlers, scope) || Arc::ptr_eq(tasks, scope))
+    }
+
+    /// Shows an error in the window, after those that wait already.
+    pub(super) fn report(&mut self, error: &Value<'a>) {
+        let text = self.explain(error);
+        self.window.errors.push_back(text);
     }
 
     /// An error as the user of the program should see it.
@@ -161,20 +346,27 @@ impl<'a> Machine<'a, '_> {
 
     // ------------------------------------------------------------ Events
 
-    fn handle(&mut self, event: Event) -> Eval<'a, ()> {
-        let (Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _)) = event else { return Ok(()) };
+    /// Gives the task that runs the handler, if there is one.
+    fn handle(&mut self, event: Event) -> Eval<'a, Option<Arc<Task>>> {
+        let (Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _)) = event else { return Ok(None) };
         // The widget may be gone, if an earlier event in the same moment removed it.
-        let Some(wire) = self.window.wires.get(&id).cloned() else { return Ok(()) };
+        let Some(wire) = self.window.wires.get(&id).cloned() else { return Ok(None) };
         match (event, wire) {
-            (Event::Click(_), Wire::Call(function, span)) => self.call_value(&function, Vec::new(), span).map(|_| ()),
-            (Event::Click(_), Wire::Act(action, this, args, span)) => {
-                self.call_declared(action, Some(this), args, span).map(|_| ())
+            (Event::Click(_), Wire::Call(function, span)) => {
+                let Some((handlers, _)) = self.window.scopes.clone() else { return Ok(None) };
+                match self.start(&handlers, function, span)? {
+                    Value::Task(started) => Ok(Some(started.task.clone())),
+                    _ => Ok(None),
+                }
             }
-            (Event::Tick(_, on), Wire::Field(place)) => self.write_place(&place, Value::Bool(on)),
+            (Event::Click(_), Wire::Act(action, this, args, span)) => {
+                self.call_declared(action, Some(this), args, span).map(|_| None)
+            }
+            (Event::Tick(_, on), Wire::Field(place)) => self.write_place(&place, Value::Bool(on)).map(|()| None),
             (Event::Write(id, text), Wire::Field(place)) => {
                 let current = self.read(&place)?;
                 if let Value::Str(_) = current {
-                    return self.write_place(&place, Value::text(text));
+                    return self.write_place(&place, Value::text(text)).map(|()| None);
                 }
                 let parsed = parse_like(&current, &text);
                 let (invalid, value) = (parsed.is_none(), parsed.unwrap_or(current));
@@ -182,9 +374,9 @@ impl<'a> Machine<'a, '_> {
                     self.write_place(&place, value.clone())?;
                 }
                 self.window.drafts.insert(id, Draft { text, value, invalid });
-                Ok(())
+                Ok(None)
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
