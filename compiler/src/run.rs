@@ -1,0 +1,1717 @@
+//! Runs a checked program by walking its syntax tree.
+//!
+//! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
+
+use crate::ast::*;
+use crate::check::{Program, Target, TypeKindInfo, library};
+use crate::diag::{Diag, Span};
+use crate::types::{SIZED, Ty};
+use crate::value::*;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::rc::{Rc, Weak};
+
+/// How much stack a program may use. The thread has more, for the interpreter's own needs.
+const MAX_STACK: usize = 192 * 1024 * 1024;
+
+/// Why normal running stopped.
+pub(crate) enum Stop<'a> {
+    Return(Value<'a>),
+    Break,
+    Continue,
+    /// A call failed. `try` or `catch` around it deals with this.
+    Fail(Value<'a>),
+    /// `try` or `fail` is leaving the function with an error.
+    Leave(Value<'a>, Span),
+    /// A bug in the program. Nothing catches it.
+    Crash(Box<Diag>),
+}
+
+pub(crate) type Eval<'a, T = Value<'a>> = Result<T, Stop<'a>>;
+
+pub(crate) fn crash<'a, T>(span: Span, message: impl Into<String>) -> Eval<'a, T> {
+    Err(Stop::Crash(Box::new(Diag::new(span, message))))
+}
+
+fn unsupported<'a, T>(span: Span, what: &str) -> Eval<'a, T> {
+    crash(span, format!("{what} cannot run yet"))
+}
+
+#[derive(Clone, Copy)]
+enum Attachment<'a> {
+    Computed(&'a Expr),
+    Function(usize),
+}
+
+/// How an entity's member is read.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Field(usize),
+    Table(usize),
+    /// Every entity of this type whose given field is this one.
+    Many(usize, usize),
+    Expose(&'a [Name]),
+}
+
+#[derive(Default)]
+struct Shape<'a> {
+    parts: HashMap<&'a str, Part<'a>>,
+    /// The body's fields: type and starting value.
+    body: Vec<(&'a Type, Option<&'a Expr>)>,
+    rules: Vec<(&'a str, &'a Expr)>,
+}
+
+enum Constant<'a> {
+    Waiting(&'a Expr),
+    Running,
+    Done(Value<'a>),
+}
+
+/// One change made by an action, so that it can be undone.
+enum Change<'a> {
+    Field(Rc<Entity<'a>>, usize, Value<'a>),
+    Created(Rc<Entity<'a>>, Span),
+    /// Store, table and entity.
+    Added(Rc<Entity<'a>>, usize, Rc<Entity<'a>>),
+    /// Store, table, position and entity.
+    Removed(Rc<Entity<'a>>, usize, usize, Rc<Entity<'a>>),
+}
+
+/// An action that is running.
+struct Mark {
+    /// The length of the log when it started.
+    start: usize,
+    /// Fields whose old values are already in the log.
+    saved: HashSet<(usize, usize)>,
+}
+
+/// Something that can be assigned.
+struct Place<'a> {
+    root: Root<'a>,
+    steps: Vec<Step<'a>>,
+}
+
+enum Root<'a> {
+    Slot(Slot<'a>),
+    Field(Rc<Entity<'a>>, usize),
+}
+
+enum Step<'a> {
+    Field(usize),
+    Index(Value<'a>, Span),
+}
+
+pub(crate) struct Machine<'a, 'o> {
+    pub program: &'a Program<'a>,
+    pub args: Vec<String>,
+    out: &'o mut (dyn Write + Send),
+    pub quiet: bool,
+    headers: HashMap<usize, &'a [Param]>,
+    variants: HashMap<usize, &'a [Variant]>,
+    shapes: HashMap<usize, Shape<'a>>,
+    constants: HashMap<&'a str, Constant<'a>>,
+    attached: HashMap<&'a Ty, HashMap<&'a str, Attachment<'a>>>,
+    /// For each function of a trait, the types that have it.
+    implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
+    stores: Vec<Weak<Entity<'a>>>,
+    entities: Vec<Weak<Entity<'a>>>,
+    /// Removes entities that no longer exist from the list above once it has grown this long.
+    tidy_at: usize,
+    /// Entities with rules that read other entities, so any change may affect them.
+    wide: Vec<Weak<Entity<'a>>>,
+    /// While checking a rule: whose rule it is, and whether it has read another entity.
+    reading: Option<(*const Entity<'a>, bool)>,
+    log: Vec<Change<'a>>,
+    marks: Vec<Mark>,
+    next_id: u64,
+    stack_base: usize,
+}
+
+fn stack_address() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
+}
+
+fn key(entity: &Rc<Entity>) -> usize {
+    Rc::as_ptr(entity) as usize
+}
+
+impl<'a, 'o> Machine<'a, 'o> {
+    pub fn new(file: &'a File, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send)) -> Self {
+        let mut machine = Machine {
+            program,
+            args,
+            out,
+            quiet: false,
+            headers: HashMap::new(),
+            variants: HashMap::new(),
+            shapes: HashMap::new(),
+            constants: HashMap::new(),
+            attached: HashMap::new(),
+            implementations: HashMap::new(),
+            stores: Vec::new(),
+            entities: Vec::new(),
+            tidy_at: 1024,
+            wide: Vec::new(),
+            reading: None,
+            log: Vec::new(),
+            marks: Vec::new(),
+            next_id: 1,
+            stack_base: stack_address(),
+        };
+        for item in &file.items {
+            machine.declare(item);
+        }
+        for attached in &program.attached {
+            let members = machine.attached.entry(&attached.ty).or_default();
+            for computed in &attached.computed {
+                members.entry(&computed.name.text).or_insert(Attachment::Computed(computed.value));
+            }
+            for &id in &attached.functions {
+                members.entry(&program.functions[id].decl.name.text).or_insert(Attachment::Function(id));
+            }
+            for (id, _) in &attached.traits {
+                let TypeKindInfo::Trait(wanted) = program.types[*id].kind else { continue };
+                for function in wanted {
+                    let found = attached.functions.iter().find(|f| program.functions[**f].decl.name.text == function.name.text);
+                    if let Some(&found) = found {
+                        machine.implementations.entry(function).or_default().push((&attached.ty, found));
+                    }
+                }
+            }
+        }
+        machine
+    }
+
+    /// Forgets everything a test did.
+    pub fn reset(&mut self) {
+        self.stores.clear();
+        self.entities.clear();
+        self.wide.clear();
+        self.log.clear();
+        self.marks.clear();
+        self.reading = None;
+        self.next_id = 1;
+    }
+
+    fn type_id(&self, name: &str) -> Option<usize> {
+        self.program.type_names.get(name).copied().flatten()
+    }
+
+    fn declare(&mut self, item: &'a Item) {
+        let (name, header, members): (&Name, &'a [Param], &'a [Member]) = match &item.kind {
+            ItemKind::Const { name, value, .. } => {
+                self.constants.insert(&name.text, Constant::Waiting(value));
+                return;
+            }
+            ItemKind::Enum { name, variants, .. } => {
+                if let Some(id) = self.type_id(&name.text) {
+                    self.variants.insert(id, variants);
+                }
+                return;
+            }
+            ItemKind::Data(decl) => {
+                if let Some(id) = self.type_id(&decl.name.text) {
+                    self.headers.insert(id, &decl.header);
+                }
+                return;
+            }
+            ItemKind::Entity(decl) => (&decl.name, &decl.header, &decl.members),
+            ItemKind::Store { name, members } => (name, &[], members),
+            _ => return,
+        };
+        let Some(id) = self.type_id(&name.text) else { return };
+        self.headers.insert(id, header);
+        let mut shape = Shape::default();
+        for (i, param) in header.iter().enumerate() {
+            shape.parts.insert(&param.name.text, Part::Field(i));
+        }
+        let mut tables = 0;
+        for member in members {
+            match &member.kind {
+                MemberKind::Field { ty, name, value, .. } => {
+                    shape.parts.insert(&name.text, Part::Field(header.len() + shape.body.len()));
+                    shape.body.push((ty, value.as_ref()));
+                }
+                MemberKind::Rule { text, condition } => shape.rules.push((text, condition)),
+                MemberKind::Table { name, .. } => {
+                    shape.parts.insert(&name.text, Part::Table(tables));
+                    tables += 1;
+                }
+                MemberKind::Many { ty, name, by } => {
+                    if let Some(Ty::Named(target)) = self.program.notes.get(&ty.span)
+                        && let TypeKindInfo::Entity(info) = &self.program.types[*target].kind
+                        && let Some(field) = info.fields.iter().position(|f| f.name == by.text)
+                    {
+                        shape.parts.insert(&name.text, Part::Many(*target, field));
+                    }
+                }
+                MemberKind::Expose(paths) => {
+                    for path in paths {
+                        shape.parts.insert(&path[path.len() - 1].text, Part::Expose(path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.shapes.insert(id, shape);
+    }
+
+    pub fn show(&self, value: &Value<'a>) -> String {
+        show(self.program, value, false)
+    }
+
+    pub fn write(&mut self, text: &str, span: Span) -> Eval<'a> {
+        if !self.quiet
+            && let Err(error) = writeln!(self.out, "{text}")
+        {
+            return crash(span, format!("cannot write the output: {error}"));
+        }
+        Ok(Value::Void)
+    }
+
+    /// One of the built-in errors, which each hold a message.
+    pub fn failure<T>(&self, name: &str, message: impl Into<Rc<str>>) -> Eval<'a, T> {
+        let id = self.type_id(name).expect("a built-in type");
+        Err(Stop::Fail(Value::Data(id, parts(vec![Value::text(message)]))))
+    }
+
+    // ------------------------------------------------------------ Statements
+
+    /// Runs the entry file's statements.
+    pub fn entry(&mut self, file: &'a File) -> Eval<'a, ()> {
+        let statements = file.items.iter().filter_map(|item| match &item.kind {
+            ItemKind::Stmt(stmt) => Some(stmt),
+            _ => None,
+        });
+        self.stmts(statements, &mut Env::default()).map(|_| ())
+    }
+
+    /// Runs a block. Its value is that of its last statement.
+    pub fn block(&mut self, block: &'a Block, env: &mut Env<'a>) -> Eval<'a> {
+        self.stmts(block.stmts.iter(), env)
+    }
+
+    fn stmts(&mut self, stmts: impl Iterator<Item = &'a Stmt>, env: &mut Env<'a>) -> Eval<'a> {
+        let size = env.vars.len();
+        // Each runs with the names that existed where it was written.
+        let mut deferred: Vec<(&'a Body, usize)> = Vec::new();
+        let mut result = Ok(Value::Void);
+        for stmt in stmts {
+            result = match &stmt.kind {
+                StmtKind::Defer(body) => {
+                    deferred.push((body, env.vars.len()));
+                    Ok(Value::Void)
+                }
+                _ => self.stmt(stmt, env),
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+        for (body, names) in deferred.into_iter().rev() {
+            if matches!(result, Err(Stop::Crash(_))) {
+                break;
+            }
+            env.vars.truncate(names);
+            let done = match body {
+                Body::Block(block) => self.block(block, env),
+                Body::Expr(value) => self.expr(value, env),
+            };
+            if let Err(stop) = done {
+                result = Err(stop);
+            }
+        }
+        env.vars.truncate(size);
+        result
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt, env: &mut Env<'a>) -> Eval<'a> {
+        match &stmt.kind {
+            StmtKind::Expr(value) => return self.expr(value, env),
+            StmtKind::Declare { ty, names, value, .. } => {
+                let value = match (value, ty) {
+                    (Some(value), _) => self.expr(value, env)?,
+                    (None, Some(ty)) => self.default_value(ty)?,
+                    (None, None) => return unsupported(stmt.span, "this declaration"),
+                };
+                match (names.as_slice(), value) {
+                    ([name], value) => bind(env, &name.text, value),
+                    (names, Value::Tuple(parts)) => {
+                        for (name, part) in names.iter().zip(parts.iter()) {
+                            bind(env, &name.text, part.clone());
+                        }
+                    }
+                    _ => return unsupported(stmt.span, "this declaration"),
+                }
+            }
+            StmtKind::Assign { place, op, value } => self.assign(place, *op, value, stmt.span, env)?,
+            StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body, env)?,
+            StmtKind::While { condition, body } => {
+                while self.expr(condition, env)?.is_true() {
+                    match self.block(body, env) {
+                        Ok(_) | Err(Stop::Continue) => {}
+                        Err(Stop::Break) => break,
+                        Err(stop) => return Err(stop),
+                    }
+                }
+            }
+            StmtKind::Defer(_) => {}
+            StmtKind::Assert { value, fails: None } => self.assert(value, env)?,
+            StmtKind::Assert { value, fails: Some(wanted) } => {
+                let result = self.expr(value, env);
+                let expected = |m: &Self| m.program.notes.get(&wanted.span).map_or("an error".into(), |t| m.type_name(t));
+                match result {
+                    Err(Stop::Fail(error)) if self.program.notes.get(&wanted.span).is_some_and(|t| error.has_type(t)) => {}
+                    Err(Stop::Fail(error)) => {
+                        let message = format!("this was expected to fail with `{}`", expected(self));
+                        let help = format!("it failed with {}", self.show(&error));
+                        return Err(Stop::Crash(Box::new(Diag::new(value.span, message).help(help))));
+                    }
+                    Err(stop) => return Err(stop),
+                    Ok(_) => {
+                        let message = format!("this was expected to fail with `{}`, but it did not fail", expected(self));
+                        return crash(value.span, message);
+                    }
+                }
+            }
+            StmtKind::Use { .. } => return unsupported(stmt.span, "`use`"),
+            StmtKind::Scope { .. } => return unsupported(stmt.span, "parallel code"),
+            StmtKind::Widget { .. } => return unsupported(stmt.span, "a view"),
+        }
+        Ok(Value::Void)
+    }
+
+    fn type_name(&self, ty: &Ty) -> String {
+        if let Ty::Named(id) = ty { self.program.types[*id].name.clone() } else { "a value".into() }
+    }
+
+    fn default_value(&mut self, ty: &Type) -> Eval<'a> {
+        match self.program.notes.get(&ty.span).and_then(Value::default_of) {
+            Some(value) => Ok(value),
+            None => unsupported(ty.span, "a value of this type"),
+        }
+    }
+
+    fn assert(&mut self, value: &'a Expr, env: &mut Env<'a>) -> Eval<'a, ()> {
+        use BinaryOp::*;
+        if let ExprKind::Binary { op: op @ (Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual), left, right } = &value.kind {
+            let (a, b) = (self.expr(left, env)?, self.expr(right, env)?);
+            if compare(*op, &a, &b) {
+                return Ok(());
+            }
+            let help = format!("the left side is {}, and the right side is {}", show(self.program, &a, true), show(self.program, &b, true));
+            return Err(Stop::Crash(Box::new(Diag::new(value.span, "this is not true").help(help))));
+        }
+        if self.expr(value, env)?.is_true() { Ok(()) } else { crash(value.span, "this is not true") }
+    }
+
+    fn for_loop(&mut self, variable: bool, pattern: &'a Pattern, items: &'a Expr, body: &'a Block, env: &mut Env<'a>) -> Eval<'a, ()> {
+        let mut place = if variable { Some(self.place(items, env)?) } else { None };
+        let list = match &place {
+            Some(place) => self.read(place)?,
+            None => self.expr(items, env)?,
+        };
+        let Value::List(list) = list else { return unsupported(items.span, "this loop") };
+        for index in 0..list.len() {
+            let item = list[index].clone();
+            let size = env.vars.len();
+            self.matches(pattern, &item, env)?;
+            let result = self.block(body, env);
+            if let Some(place) = &mut place
+                && !matches!(result, Err(Stop::Crash(_)))
+            {
+                let changed = rebuild(pattern, &item, &mut env.vars[size..].iter());
+                if changed != item {
+                    place.steps.push(Step::Index(Value::Int(index as i64), items.span));
+                    self.update(place, &mut |current| {
+                        *current = changed.clone();
+                        Ok(())
+                    })?;
+                    place.steps.pop();
+                }
+            }
+            env.vars.truncate(size);
+            match result {
+                Ok(_) | Err(Stop::Continue) => {}
+                Err(Stop::Break) => break,
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ Assignment
+
+    fn assign(&mut self, place: &'a Expr, op: AssignOp, value: &'a Expr, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
+        if matches!(&place.kind, ExprKind::Name(name) if name == "_") {
+            self.expr(value, env)?;
+            return Ok(());
+        }
+        let place = self.place(place, env)?;
+        // The value comes first, so that `total += f()` sees what `f` did to `total`.
+        let new = self.expr(value, env)?;
+        let op = match op {
+            AssignOp::Set => {
+                return self.update(&place, &mut |current| {
+                    *current = new.clone();
+                    Ok(())
+                });
+            }
+            AssignOp::Add => BinaryOp::Add,
+            AssignOp::Sub => BinaryOp::Sub,
+            AssignOp::Mul => BinaryOp::Mul,
+            AssignOp::Div => BinaryOp::Div,
+        };
+        self.update(&place, &mut |current| {
+            let old = std::mem::replace(current, Value::Void);
+            *current = arithmetic(op, old, &new, span)?;
+            Ok(())
+        })
+    }
+
+    fn place(&mut self, expr: &'a Expr, env: &mut Env<'a>) -> Eval<'a, Place<'a>> {
+        let whole = |root| Place { root, steps: Vec::new() };
+        let value = |value: Value<'a>| Place { root: Root::Slot(Slot::new(value.into())), steps: Vec::new() };
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if let Some(slot) = local(env, name) {
+                    return Ok(whole(Root::Slot(slot.clone())));
+                }
+                if let Some(Value::Entity(entity)) = &env.this
+                    && let Some(Part::Field(field)) = self.part(entity, name)
+                {
+                    return Ok(whole(Root::Field(entity.clone(), field)));
+                }
+            }
+            ExprKind::Member { object, name, .. } => {
+                let mut place = self.place(object, env)?;
+                match self.read(&place)? {
+                    Value::Entity(entity) => {
+                        if let Some(Part::Field(field)) = self.part(&entity, &name.text) {
+                            return Ok(whole(Root::Field(entity, field)));
+                        }
+                        let found = self.member(&Value::Entity(entity), &name.text, name.span, true)?;
+                        return found.map(value).map_or_else(|| unsupported(name.span, "this"), Ok);
+                    }
+                    Value::Data(id, fields) => {
+                        if let Some(field) = self.data_field(id, &name.text) {
+                            place.steps.push(Step::Field(field));
+                            return Ok(place);
+                        }
+                        let found = self.member(&Value::Data(id, fields), &name.text, name.span, true)?;
+                        return found.map(value).map_or_else(|| unsupported(name.span, "this"), Ok);
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Index { object, index } => {
+                let mut place = self.place(object, env)?;
+                let at = self.expr(index, env)?;
+                place.steps.push(Step::Index(at, index.span));
+                return Ok(place);
+            }
+            _ => {}
+        }
+        Ok(value(self.expr(expr, env)?))
+    }
+
+    fn read(&mut self, place: &Place<'a>) -> Eval<'a> {
+        let mut value = match &place.root {
+            Root::Slot(slot) => slot.borrow().clone(),
+            Root::Field(entity, field) => entity.fields.borrow()[*field].clone(),
+        };
+        for step in &place.steps {
+            value = match (value, step) {
+                (Value::Data(_, fields), Step::Field(i)) => fields[*i].clone(),
+                (value, Step::Index(at, span)) => match self.index(&value, at, *span)? {
+                    Value::None => return crash(*span, "the map has no such key"),
+                    value => value,
+                },
+                (value, _) => value,
+            };
+        }
+        Ok(value)
+    }
+
+    fn update(&mut self, place: &Place<'a>, change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
+        // The value is moved out while it changes, so that a list nobody else holds changes in place.
+        match &place.root {
+            Root::Slot(slot) => {
+                let mut value = slot.replace(Value::Void);
+                let result = walk(&mut value, &place.steps, change);
+                slot.replace(value);
+                result
+            }
+            Root::Field(entity, field) => {
+                self.save(entity, *field);
+                let mut value = std::mem::replace(&mut entity.fields.borrow_mut()[*field], Value::Void);
+                let result = walk(&mut value, &place.steps, change);
+                entity.fields.borrow_mut()[*field] = value;
+                result
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Expressions
+
+    pub fn expr(&mut self, expr: &'a Expr, env: &mut Env<'a>) -> Eval<'a> {
+        let span = expr.span;
+        Ok(match &expr.kind {
+            ExprKind::Int(text) => self.number(text, false, span)?,
+            ExprKind::Float(text) => match self.program.notes.get(&span) {
+                Some(Ty::Money) => parse_money(text).map_or_else(|| crash(span, "this amount is too large"), |m| Ok(Value::Money(m)))?,
+                _ => Value::Float(text.parse().unwrap_or(f64::INFINITY)),
+            },
+            ExprKind::Char(c) => Value::Char(*c),
+            ExprKind::Bool(b) => Value::Bool(*b),
+            ExprKind::None => Value::None,
+            ExprKind::Str(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        StrPart::Text(text) => out.push_str(text),
+                        StrPart::Expr(value) => {
+                            let value = self.expr(value, env)?;
+                            out.push_str(&self.show(&value));
+                        }
+                    }
+                }
+                Value::text(out)
+            }
+            ExprKind::SelfValue => match &env.this {
+                Some(this) => this.clone(),
+                None => return unsupported(span, "`self` here"),
+            },
+            ExprKind::Name(name) => self.name(name, span, env)?,
+            ExprKind::Variant(name) => self.variant(span, name, &[], env)?,
+            ExprKind::Member { .. } | ExprKind::Index { .. } | ExprKind::Call { .. } => {
+                self.chain(expr, env)?.unwrap_or(Value::None)
+            }
+            ExprKind::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.expr(item, env)?);
+                }
+                Value::list(out)
+            }
+            ExprKind::Map(entries) => {
+                let mut map = Table::default();
+                for (key, value) in entries {
+                    let key = self.expr(key, env)?;
+                    map.set(key, self.expr(value, env)?);
+                }
+                Value::Map(Rc::new(map))
+            }
+            ExprKind::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for part in items {
+                    out.push(self.expr(part, env)?);
+                }
+                Value::Tuple(parts(out))
+            }
+            ExprKind::With { object, fields } => {
+                let Value::Data(id, mut values) = self.expr(object, env)? else { return unsupported(span, "this `with`") };
+                for (name, value) in fields {
+                    let value = self.expr(value, env)?;
+                    if let Some(field) = self.data_field(id, &name.text) {
+                        Rc::make_mut(&mut values)[field] = value;
+                    }
+                }
+                Value::Data(id, values)
+            }
+            ExprKind::Unary { op: UnaryOp::Not, value } => Value::Bool(!self.expr(value, env)?.is_true()),
+            ExprKind::Unary { op: UnaryOp::Negate, value } => {
+                if let ExprKind::Int(text) = &value.kind {
+                    return self.number(text, true, span);
+                }
+                match self.expr(value, env)? {
+                    Value::Float(n) => Value::Float(-n),
+                    Value::Int(n) => arithmetic(BinaryOp::Sub, Value::Int(0), &Value::Int(n), span)?,
+                    Value::Sized(name, n) => arithmetic(BinaryOp::Sub, Value::Sized(name, 0), &Value::Sized(name, n), span)?,
+                    Value::Money(n) => arithmetic(BinaryOp::Sub, Value::Money(0), &Value::Money(n), span)?,
+                    _ => return unsupported(span, "this `-`"),
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                use BinaryOp::*;
+                let a = self.expr(left, env)?;
+                match op {
+                    And => Value::Bool(a.is_true() && self.expr(right, env)?.is_true()),
+                    Or => Value::Bool(a.is_true() || self.expr(right, env)?.is_true()),
+                    Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
+                        let b = self.expr(right, env)?;
+                        Value::Bool(compare(*op, &a, &b))
+                    }
+                    _ => {
+                        let b = self.expr(right, env)?;
+                        arithmetic(*op, a, &b, span)?
+                    }
+                }
+            }
+            ExprKind::Try(value) => match self.expr(value, env) {
+                Err(Stop::Fail(error)) => return Err(Stop::Leave(error, span)),
+                result => result?,
+            },
+            ExprKind::Fallback { value, fallback } => match self.expr(value, env)? {
+                Value::None => self.expr(fallback, env)?,
+                value => value,
+            },
+            ExprKind::Catch { value, fallback } => match self.expr(value, env) {
+                Err(Stop::Fail(_)) => self.expr(fallback, env)?,
+                result => result?,
+            },
+            ExprKind::CatchBlock { value, error, body } => match self.expr(value, env) {
+                Err(Stop::Fail(found)) => {
+                    let size = env.vars.len();
+                    bind(env, &error.text, found);
+                    let result = self.block(body, env);
+                    env.vars.truncate(size);
+                    result?
+                }
+                result => result?,
+            },
+            ExprKind::Closure { params, body } => Value::Func(Rc::new(Func::Closure { params, body, env: env.clone() })),
+            ExprKind::If { condition, then, otherwise } => {
+                if self.expr(condition, env)?.is_true() {
+                    self.block(then, env)?
+                } else if let Some(otherwise) = otherwise {
+                    self.expr(otherwise, env)?
+                } else {
+                    Value::Void
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                let value = self.expr(value, env)?;
+                for arm in arms {
+                    let size = env.vars.len();
+                    let mut chosen = self.matches(&arm.pattern, &value, env)?;
+                    if chosen && let Some(guard) = &arm.guard {
+                        chosen = self.expr(guard, env)?.is_true();
+                    }
+                    let result = if chosen { Some(self.expr(&arm.body, env)) } else { None };
+                    env.vars.truncate(size);
+                    if let Some(result) = result {
+                        return result;
+                    }
+                }
+                return crash(span, "no case matches; this is a bug in Invar");
+            }
+            ExprKind::Block(block) | ExprKind::Unsafe(block) => self.block(block, env)?,
+            ExprKind::Return(value) => {
+                let value = match value {
+                    Some(value) => self.expr(value, env)?,
+                    None => Value::Void,
+                };
+                return Err(Stop::Return(value));
+            }
+            ExprKind::Fail(value) => return Err(Stop::Leave(self.expr(value, env)?, span)),
+            ExprKind::Break => return Err(Stop::Break),
+            ExprKind::Continue => return Err(Stop::Continue),
+        })
+    }
+
+    fn number(&self, text: &str, negative: bool, span: Span) -> Eval<'a> {
+        let whole = || text.parse::<i128>().ok().map(|n| if negative { -n } else { n });
+        let value = match self.program.notes.get(&span) {
+            Some(Ty::Int) => whole().and_then(|n| n.try_into().ok()).map(Value::Int),
+            Some(Ty::Sized(name)) => whole().map(|n| Value::Sized(name, n)),
+            Some(Ty::Float) => text.parse::<f64>().ok().map(|n| Value::Float(if negative { -n } else { n })),
+            Some(Ty::Money) => whole().and_then(|n| n.checked_mul(100)).map(Value::Money),
+            _ => return unsupported(span, "this code"),
+        };
+        value.map_or_else(|| crash(span, "this number is too large"), Ok)
+    }
+
+    fn name(&mut self, name: &'a str, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        if let Some(slot) = local(env, name) {
+            return Ok(slot.borrow().clone());
+        }
+        if let Some(this) = env.this.clone()
+            && let Some(value) = self.member(&this, name, span, false)?
+        {
+            return Ok(value);
+        }
+        if self.constants.contains_key(name) {
+            return self.constant(name, span);
+        }
+        if let Some(&id) = self.program.function_names.get(name) {
+            return Ok(Value::Func(Rc::new(Func::Declared(id, None))));
+        }
+        match library("Global", name) {
+            Some(f) => Ok(Value::Func(Rc::new(Func::Library("Global", f, Value::Void, self.program.notes.get(&span))))),
+            None => unsupported(span, &format!("`{name}`")),
+        }
+    }
+
+    fn constant(&mut self, name: &'a str, span: Span) -> Eval<'a> {
+        let value = match self.constants.get(name) {
+            Some(Constant::Done(value)) => return Ok(value.clone()),
+            Some(Constant::Waiting(value)) => *value,
+            _ => return crash(span, format!("the constant `{name}` needs its own value")),
+        };
+        self.constants.insert(name, Constant::Running);
+        let value = self.expr(value, &mut Env::default())?;
+        self.constants.insert(name, Constant::Done(value.clone()));
+        Ok(value)
+    }
+
+    // ------------------------------------------------------------ Matching
+
+    /// Whether a value fits a pattern. Adds the pattern's names either way; the caller removes them.
+    fn matches(&mut self, pattern: &'a Pattern, value: &Value<'a>, env: &mut Env<'a>) -> Eval<'a, bool> {
+        Ok(match &pattern.kind {
+            PatternKind::Any => true,
+            PatternKind::Name(name) => {
+                bind(env, name, value.clone());
+                true
+            }
+            PatternKind::Tuple(patterns) => {
+                let Value::Tuple(parts) = value else { return Ok(false) };
+                self.match_all(patterns, parts, env)?
+            }
+            PatternKind::Literal(literal) => self.expr(literal, env)? == *value,
+            PatternKind::Typed { ty, name } => {
+                bind(env, &name.text, value.clone());
+                match (value, self.program.notes.get(&ty.span)) {
+                    (Value::None, _) => false,
+                    // Only errors are told apart by type, and those are `data` or enums.
+                    (Value::Data(id, _) | Value::Enum(id, ..), Some(Ty::Named(wanted))) => {
+                        id == wanted || matches!(self.program.types[*wanted].kind, TypeKindInfo::Trait(_))
+                    }
+                    (_, Some(Ty::Named(wanted))) => {
+                        !matches!(self.program.types[*wanted].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_))
+                    }
+                    _ => true,
+                }
+            }
+            PatternKind::Variant { name, fields, .. } => {
+                let Value::Enum(id, variant, parts) = value else { return Ok(false) };
+                let TypeKindInfo::Enum(all) = &self.program.types[*id].kind else { return Ok(false) };
+                all[*variant].0 == name.text && self.match_all(fields, parts, env)?
+            }
+        })
+    }
+
+    fn match_all(&mut self, patterns: &'a [Pattern], values: &[Value<'a>], env: &mut Env<'a>) -> Eval<'a, bool> {
+        for (pattern, value) in patterns.iter().zip(values) {
+            if !self.matches(pattern, value, env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------ Members
+
+    fn data_field(&self, id: usize, name: &str) -> Option<usize> {
+        match &self.program.types[id].kind {
+            TypeKindInfo::Data(fields) => fields.iter().position(|f| f.name == name),
+            _ => None,
+        }
+    }
+
+    fn part(&self, entity: &Entity<'a>, name: &str) -> Option<Part<'a>> {
+        self.shapes.get(&entity.ty)?.parts.get(name).copied()
+    }
+
+    /// A field, computed property or function of a value. `library` includes what the library adds to its type.
+    fn member(&mut self, value: &Value<'a>, name: &str, span: Span, with_library: bool) -> Eval<'a, Option<Value<'a>>> {
+        match value {
+            Value::Data(id, fields) => {
+                if let Some(field) = self.data_field(*id, name) {
+                    return Ok(Some(fields[field].clone()));
+                }
+            }
+            Value::Distinct(_, inner) if name == "value" => return Ok(Some((**inner).clone())),
+            Value::Entry(entry) if name == "key" => return Ok(Some(entry.0.clone())),
+            Value::Entry(entry) if name == "value" => return Ok(Some(entry.1.clone())),
+            Value::Entity(entity) => {
+                if let Some(found) = self.entity_member(entity, name, span)? {
+                    return Ok(Some(found));
+                }
+            }
+            _ => {}
+        }
+        match self.program.targets.get(&span) {
+            Some(Target::Attached(ty)) => match self.attached.get(ty).and_then(|m| m.get(name)).copied() {
+                Some(Attachment::Computed(body)) => return self.computed(body, value, span).map(Some),
+                Some(Attachment::Function(id)) => {
+                    return Ok(Some(Value::Func(Rc::new(Func::Declared(id, Some(value.clone()))))));
+                }
+                None => {}
+            },
+            Some(Target::Trait(function)) => {
+                let id = self.implementation(function, value, span)?;
+                return Ok(Some(Value::Func(Rc::new(Func::Declared(id, Some(value.clone()))))));
+            }
+            _ => {}
+        }
+        if !with_library {
+            return Ok(None);
+        }
+        let group = group_of(value);
+        let Some(function) = library(group, name) else { return Ok(None) };
+        let ty = self.program.notes.get(&span);
+        if crate::check::has_attribute(function, "property") {
+            return self.call_library(group, name, value.clone(), Vec::new(), ty, span).map(Some);
+        }
+        Ok(Some(Value::Func(Rc::new(Func::Library(group, function, value.clone(), ty)))))
+    }
+
+    /// Runs a computed property. These can call each other without end, so they count as calls.
+    fn computed(&mut self, body: &'a Expr, this: &Value<'a>, span: Span) -> Eval<'a> {
+        self.guard_stack(span)?;
+        self.expr(body, &mut Env { vars: Vec::new(), this: Some(this.clone()) })
+    }
+
+    fn implementation(&self, function: &'a Function, value: &Value<'a>, span: Span) -> Eval<'a, usize> {
+        let all = self.implementations.get(&(function as *const Function));
+        match all.and_then(|all| all.iter().find(|(ty, _)| value.has_type(ty))) {
+            Some((_, id)) => Ok(*id),
+            None => crash(span, format!("this value has no `{}`; this is a bug in Invar", function.name.text)),
+        }
+    }
+
+    fn entity_member(&mut self, entity: &Rc<Entity<'a>>, name: &str, span: Span) -> Eval<'a, Option<Value<'a>>> {
+        let part = self.part(entity, name);
+        if let Some((owner, wide)) = &mut self.reading {
+            *wide |= !std::ptr::eq(*owner, Rc::as_ptr(entity)) || matches!(part, Some(Part::Many(..)));
+        }
+        Ok(Some(match part {
+            None if name == "id" => Value::Id(entity.ty, entity.id),
+            None => return Ok(None),
+            Some(Part::Field(field)) => entity.fields.borrow()[field].clone(),
+            Some(Part::Table(table)) => Value::List(entity.tables.borrow()[table].clone()),
+            Some(Part::Many(target, field)) => {
+                let mut found = Vec::new();
+                for store in self.stores.iter().filter_map(Weak::upgrade) {
+                    let TypeKindInfo::Entity(info) = &self.program.types[store.ty].kind else { continue };
+                    let Some(table) = info.tables.iter().position(|(_, held)| *held == target) else { continue };
+                    let this = Value::Entity(entity.clone());
+                    for item in store.tables.borrow()[table].iter() {
+                        if matches!(item, Value::Entity(e) if e.fields.borrow()[field] == this) {
+                            found.push(item.clone());
+                        }
+                    }
+                }
+                Value::list(found)
+            }
+            Some(Part::Expose(path)) => {
+                let mut value = Value::Entity(entity.clone());
+                for step in path {
+                    // Exposed parts can be computed, and those are found by type.
+                    let next = match &value {
+                        Value::Entity(e) => match self.entity_member(&e.clone(), &step.text, span)? {
+                            None => match self.attached.get(&Ty::Named(e.ty)).and_then(|m| m.get(step.text.as_str())).copied() {
+                                Some(Attachment::Computed(body)) => Some(self.computed(body, &value, span)?),
+                                _ => None,
+                            },
+                            found => found,
+                        },
+                        _ => None,
+                    };
+                    let Some(next) = next else { return unsupported(step.span, "this `expose`") };
+                    value = next;
+                }
+                value
+            }
+        }))
+    }
+
+    /// `a.b`, `a[b]` and `f(a)`. `None` means that a `?.` stopped the chain.
+    fn chain(&mut self, expr: &'a Expr, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        match &expr.kind {
+            ExprKind::Member { object, name, optional } => {
+                if let Some(value) = self.static_member(object, name, None, expr.span, env)? {
+                    return Ok(Some(value));
+                }
+                let Some(value) = self.receiver(object, *optional, env)? else { return Ok(None) };
+                match self.member(&value, &name.text, name.span, true)? {
+                    Some(value) => Ok(Some(value)),
+                    None => unsupported(name.span, &format!("`{}`", name.text)),
+                }
+            }
+            ExprKind::Index { object, index } => {
+                let Some(value) = self.chain(object, env)? else { return Ok(None) };
+                let at = self.expr(index, env)?;
+                self.index(&value, &at, index.span).map(Some)
+            }
+            ExprKind::Call { function, args, .. } => self.call(function, args, expr.span, env),
+            _ => self.expr(expr, env).map(Some),
+        }
+    }
+
+    fn receiver(&mut self, object: &'a Expr, optional: bool, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        let value = self.chain(object, env)?;
+        Ok(value.filter(|v| !(optional && v.is_none())))
+    }
+
+    fn index(&self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
+        match (value, at) {
+            (Value::List(items), Value::Int(i)) => match usize::try_from(*i).ok().and_then(|i| items.get(i)) {
+                Some(item) => Ok(item.clone()),
+                None => out_of_range(*i, items.len(), span),
+            },
+            (Value::Map(map), key) => Ok(map.get(key).cloned().unwrap_or(Value::None)),
+            _ => unsupported(span, "this index"),
+        }
+    }
+
+    /// `Shape.Circle`, `Int.max`, `Int.parse(...)` or `fs.read_text(...)`.
+    fn static_member(&mut self, object: &'a Expr, name: &'a Name, args: Option<&'a [Arg]>, span: Span, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        let ExprKind::Name(first) = &object.kind else { return Ok(None) };
+        if local(env, first).is_some() {
+            return Ok(None);
+        }
+        if let Some((_, group)) = crate::check::MODULES.iter().find(|(n, _)| n == first) {
+            if self.program.function_names.contains_key(first) || self.constants.contains_key(first.as_str()) {
+                return Ok(None);
+            }
+            let Some(function) = library(group, &name.text) else {
+                return unsupported(span, &format!("`{first}.{}`", name.text));
+            };
+            let ty = self.program.notes.get(&name.span);
+            if args.is_none() && !crate::check::has_attribute(function, "property") {
+                return Ok(Some(Value::Func(Rc::new(Func::Library(group, function, Value::Void, ty)))));
+            }
+            let values = self.present_args(args.unwrap_or(&[]), &function.params, env)?;
+            return self.call_library(group, &name.text, Value::Void, values, ty, span).map(Some);
+        }
+        if !first.starts_with(|c: char| c.is_uppercase()) {
+            return Ok(None);
+        }
+        let list = args.unwrap_or(&[]);
+        if let Some(id) = self.type_id(first) {
+            return match &self.program.types[id].kind {
+                TypeKindInfo::Enum(all) => {
+                    let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else {
+                        return unsupported(span, "this variant");
+                    };
+                    self.build_variant(id, variant, list, env).map(Some)
+                }
+                TypeKindInfo::Entity(info) if info.is_store && name.text == "in_memory" => {
+                    self.create(id, Vec::new(), span).map(Some)
+                }
+                TypeKindInfo::Entity(info) if info.is_store => {
+                    let message = format!("`{first}.open` cannot run yet, because saving to disk does not exist yet");
+                    let help = format!("`{first}.in_memory()` works, but keeps nothing when the program ends");
+                    Err(Stop::Crash(Box::new(Diag::new(span, message).help(help))))
+                }
+                // A constant may be a single capital, like a type.
+                _ => Ok(None),
+            };
+        }
+        let sized = SIZED.iter().find(|(n, ..)| n == first);
+        if sized.is_none() && !["Int", "Float", "Money", "Date"].contains(&first.as_str()) {
+            return Ok(None);
+        }
+        let arg = match list {
+            [arg] => self.expr(&arg.value, env)?,
+            _ => Value::Void,
+        };
+        let present = |value: Option<Value<'a>>| Ok(Some(value.unwrap_or(Value::None)));
+        match (first.as_str(), name.text.as_str(), arg) {
+            ("Date", "today", _) => present(Some(Value::Date(today()))),
+            ("Int", "min", _) => present(Some(Value::Int(i64::MIN))),
+            ("Int", "max", _) => present(Some(Value::Int(i64::MAX))),
+            ("Int", "from", value) => present(Some(value)),
+            ("Int", "parse", Value::Str(text)) => present(text.parse().ok().map(Value::Int)),
+            ("Float", "parse", Value::Str(text)) => {
+                // Rust also reads words such as `inf`.
+                let plain = text.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+                let number = text.parse::<f64>().ok().filter(|n| plain && n.is_finite());
+                present(number.map(Value::Float))
+            }
+            ("Money", "parse", Value::Str(text)) => present(parse_money(&text).map(Value::Money)),
+            ("Date", "parse", Value::Str(text)) => present(parse_date(&text).map(Value::Date)),
+            (_, member, arg) => {
+                let Some(&(sized, low, high)) = sized else { return unsupported(span, "this") };
+                let number = match (member, arg) {
+                    ("min", _) => Some(low),
+                    ("max", _) => Some(high),
+                    ("from", Value::Int(n)) => Some(n.into()),
+                    ("parse", Value::Str(text)) => text.parse::<i128>().ok(),
+                    _ => None,
+                };
+                present(number.filter(|n| (low..=high).contains(n)).map(|n| Value::Sized(sized, n)))
+            }
+        }
+    }
+
+    fn variant(&mut self, span: Span, name: &Name, args: &'a [Arg], env: &mut Env<'a>) -> Eval<'a> {
+        if let Some(Ty::Named(id)) = self.program.notes.get(&span).map(Ty::present)
+            && let TypeKindInfo::Enum(all) = &self.program.types[*id].kind
+            && let Some(variant) = all.iter().position(|(n, _)| *n == name.text)
+        {
+            return self.build_variant(*id, variant, args, env);
+        }
+        unsupported(span, "this code")
+    }
+
+    fn build_variant(&mut self, id: usize, variant: usize, args: &'a [Arg], env: &mut Env<'a>) -> Eval<'a> {
+        let fields = self.variants.get(&id).map_or(&[][..], |all| &all[variant].fields);
+        let values = self.header_args(args, fields, env)?;
+        Ok(Value::Enum(id, variant, parts(values)))
+    }
+
+    // ------------------------------------------------------------ Calls
+
+    /// Runs the arguments in the order they are written, and puts each in its parameter's place.
+    fn args(&mut self, args: &'a [Arg], params: &[Param], env: &mut Env<'a>) -> Eval<'a, Vec<Option<Value<'a>>>> {
+        let mut out: Vec<Option<Value<'a>>> = vec![None; params.len()];
+        for (i, arg) in args.iter().enumerate() {
+            let value = self.expr(&arg.value, env)?;
+            let index = match &arg.label {
+                Some(label) => params.iter().position(|p| p.name.text == label.text),
+                None => Some(i),
+            };
+            if let Some(place) = index.and_then(|i| out.get_mut(i)) {
+                *place = Some(value);
+            }
+        }
+        Ok(out)
+    }
+
+    fn present_args(&mut self, args: &'a [Arg], params: &[Param], env: &mut Env<'a>) -> Eval<'a, Vec<Value<'a>>> {
+        Ok(self.args(args, params, env)?.into_iter().flatten().collect())
+    }
+
+    /// The arguments for a header, with its defaults filled in.
+    fn header_args(&mut self, args: &'a [Arg], header: &'a [Param], env: &mut Env<'a>) -> Eval<'a, Vec<Value<'a>>> {
+        let given = self.args(args, header, env)?;
+        let mut out = Vec::with_capacity(header.len());
+        for (value, param) in given.into_iter().zip(header) {
+            out.push(match (value, &param.default) {
+                (Some(value), _) => value,
+                (None, Some(default)) => self.expr(default, &mut Env::default())?,
+                (None, None) => return unsupported(param.name.span, "a missing value"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The default of a field in a header, or in a variant's.
+    pub fn header_default(&mut self, id: usize, variant: Option<usize>, field: usize) -> Eval<'a> {
+        let header = match variant {
+            Some(variant) => self.variants.get(&id).map(|all| all[variant].fields.as_slice()),
+            None => self.headers.get(&id).copied(),
+        };
+        match header.and_then(|h| h[field].default.as_ref()) {
+            Some(default) => self.expr(default, &mut Env::default()),
+            None => crash(Span::default(), "a default is missing; this is a bug in Invar"),
+        }
+    }
+
+    fn call(&mut self, function: &'a Expr, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        match &function.kind {
+            ExprKind::Variant(name) => return self.variant(function.span, name, args, env).map(Some),
+            ExprKind::Name(name) if local(env, name).is_none() => {
+                if name == "Date" {
+                    return self.make_date(args, span, env).map(Some);
+                }
+                if let Some(id) = self.type_id(name) {
+                    return self.make(id, args, span, env).map(Some);
+                }
+                if let Some(this) = env.this.clone()
+                    && let Some((id, promised)) = self.target(&this, name, function.span)?
+                {
+                    return self.call_with(id, Some(this), promised, args, span, env).map(Some);
+                }
+                let is_field = matches!(&env.this, Some(Value::Entity(e)) if self.part(e, name).is_some())
+                    || matches!(&env.this, Some(Value::Data(id, _)) if self.data_field(*id, name).is_some());
+                if !is_field {
+                    if let Some(&id) = self.program.function_names.get(name) {
+                        return self.call_with(id, None, None, args, span, env).map(Some);
+                    }
+                    if let Some(function) = library("Global", name) {
+                        let values = self.present_args(args, &function.params, env)?;
+                        return self.call_library("Global", name, Value::Void, values, None, span).map(Some);
+                    }
+                }
+            }
+            ExprKind::Member { object, name, optional } => {
+                if let Some(value) = self.static_member(object, name, Some(args), span, env)? {
+                    return Ok(Some(value));
+                }
+                if matches!(self.program.targets.get(&name.span), Some(Target::Table)) {
+                    return self.table_call(object, name.text == "add", args, span, env).map(Some);
+                }
+                let Some(value) = self.receiver(object, *optional, env)? else { return Ok(None) };
+                if let Some((id, promised)) = self.target(&value, &name.text, name.span)? {
+                    return self.call_with(id, Some(value), promised, args, span, env).map(Some);
+                }
+                let Some(found) = self.member(&value, &name.text, name.span, true)? else {
+                    return unsupported(name.span, &format!("`{}`", name.text));
+                };
+                if let Value::Func(func) = &found
+                    && let Func::Library(group, function, this, ty) = &**func
+                {
+                    let values = self.present_args(args, &function.params, env)?;
+                    return self.call_library(group, &name.text, this.clone(), values, *ty, span).map(Some);
+                }
+                return self.call_positional(&found, args, span, env).map(Some);
+            }
+            _ => {}
+        }
+        let function = self.expr(function, env)?;
+        self.call_positional(&function, args, span, env).map(Some)
+    }
+
+    fn call_positional(&mut self, function: &Value<'a>, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.expr(&arg.value, env)?);
+        }
+        self.call_value(function, values, span)
+    }
+
+    /// The function that a name on a value stands for. For a trait, also the trait's own version of it.
+    fn target(&self, value: &Value<'a>, name: &str, span: Span) -> Eval<'a, Option<(usize, Option<&'a Function>)>> {
+        Ok(match self.program.targets.get(&span) {
+            Some(Target::Attached(ty)) => match self.attached.get(ty).and_then(|m| m.get(name)) {
+                Some(Attachment::Function(id)) => Some((*id, None)),
+                _ => None,
+            },
+            Some(Target::Trait(function)) => Some((self.implementation(function, value, span)?, Some(function))),
+            _ => None,
+        })
+    }
+
+    fn call_with(
+        &mut self,
+        id: usize,
+        this: Option<Value<'a>>,
+        promised: Option<&'a Function>,
+        args: &'a [Arg],
+        span: Span,
+        env: &mut Env<'a>,
+    ) -> Eval<'a> {
+        // Callers through a trait use the trait's parameter names and defaults.
+        let params = &promised.unwrap_or(self.program.functions[id].decl).params;
+        let mut values = self.args(args, params, env)?;
+        for (value, param) in values.iter_mut().zip(params) {
+            if value.is_none()
+                && let Some(default) = &param.default
+            {
+                *value = Some(self.expr(default, &mut Env { vars: Vec::new(), this: this.clone() })?);
+            }
+        }
+        self.call_declared(id, this, values.into_iter().flatten().collect(), span)
+    }
+
+    pub fn call_value(&mut self, function: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+        let Value::Func(function) = function else { return unsupported(span, "this call") };
+        match &**function {
+            Func::Closure { params, body, env } => {
+                self.guard_stack(span)?;
+                let mut env = env.clone();
+                for (name, value) in params.iter().zip(args) {
+                    bind(&mut env, &name.text, value);
+                }
+                self.body(body, &mut env)
+            }
+            Func::Declared(id, this) => self.call_declared(*id, this.clone(), args, span),
+            Func::Library(group, function, this, ty) => {
+                self.call_library(group, &function.name.text, this.clone(), args, *ty, span)
+            }
+        }
+    }
+
+    fn guard_stack(&self, span: Span) -> Eval<'a, ()> {
+        if self.stack_base.abs_diff(stack_address()) > MAX_STACK {
+            return crash(span, "functions call each other too deeply; is there an end to it?");
+        }
+        Ok(())
+    }
+
+    fn call_declared(&mut self, id: usize, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+        self.guard_stack(span)?;
+        let info = &self.program.functions[id];
+        let Some(body) = info.decl.body.as_ref().filter(|_| !info.foreign) else {
+            return unsupported(span, "foreign code");
+        };
+        let mut env = Env { vars: Vec::with_capacity(args.len() + 4), this };
+        for (param, value) in info.decl.params.iter().zip(args) {
+            bind(&mut env, &param.name.text, value);
+        }
+        match info.action {
+            Some((when, _)) => self.action(&info.decl.name.text, when, body, &mut env),
+            None => self.body(body, &mut env),
+        }
+    }
+
+    /// Runs the body of a function. An error that leaves it becomes a failed call.
+    pub fn body(&mut self, body: &'a Body, env: &mut Env<'a>) -> Eval<'a> {
+        let result = match body {
+            Body::Expr(value) => self.expr(value, env),
+            Body::Block(block) => self.block(block, env).map(|_| Value::Void),
+        };
+        match result {
+            Err(Stop::Return(value)) => Ok(value),
+            Err(Stop::Leave(error, _)) => Err(Stop::Fail(error)),
+            result => result,
+        }
+    }
+
+    fn make_date(&mut self, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let mut parts = [1, 1, 1];
+        for (i, arg) in args.iter().enumerate() {
+            let index = match &arg.label {
+                Some(label) => ["year", "month", "day"].iter().position(|n| *n == label.text).unwrap_or(i),
+                None => i,
+            };
+            if let Value::Int(n) = self.expr(&arg.value, env)?
+                && let Some(part) = parts.get_mut(index)
+            {
+                *part = n;
+            }
+        }
+        let [year, month, day] = parts;
+        let small = |n: i64| u32::try_from(n).unwrap_or(0);
+        if !crate::check::is_real_date(small(year), small(month), small(day)) || !(1..=9999).contains(&year) {
+            return crash(span, format!("there is no date {year}-{month}-{day}"));
+        }
+        Ok(Value::Date(to_days(year, month, day)))
+    }
+
+    /// `Config(...)`, `UserId(5)` or `Customer(...)`
+    fn make(&mut self, id: usize, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        match &self.program.types[id].kind {
+            TypeKindInfo::Distinct(_) => {
+                let [arg] = args else { return unsupported(span, "this") };
+                Ok(Value::Distinct(id, Rc::new(self.expr(&arg.value, env)?)))
+            }
+            TypeKindInfo::Data(fields) => {
+                let values = match self.headers.get(&id).copied() {
+                    Some(header) => self.header_args(args, header, env)?,
+                    // A built-in error, which has only a message.
+                    None => {
+                        let mut values = Vec::with_capacity(fields.len());
+                        for arg in args {
+                            values.push(self.expr(&arg.value, env)?);
+                        }
+                        values
+                    }
+                };
+                Ok(Value::Data(id, parts(values)))
+            }
+            TypeKindInfo::Entity(_) => {
+                let header = self.headers.get(&id).copied().unwrap_or(&[]);
+                let values = self.header_args(args, header, env)?;
+                self.create(id, values, span)
+            }
+            _ => unsupported(span, "this"),
+        }
+    }
+
+    // ------------------------------------------------------------ Entities
+
+    fn create(&mut self, id: usize, mut fields: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+        for i in 0..self.shapes.get(&id).map_or(0, |s| s.body.len()) {
+            let (ty, value) = self.shapes[&id].body[i];
+            fields.push(match value {
+                Some(value) => self.expr(value, &mut Env::default())?,
+                None => self.default_value(ty)?,
+            });
+        }
+        let TypeKindInfo::Entity(info) = &self.program.types[id].kind else { return unsupported(span, "this") };
+        let entity = Rc::new(Entity {
+            ty: id,
+            id: self.next_id,
+            fields: Parts::from(fields).into(),
+            tables: vec![Rc::default(); info.tables.len()].into(),
+            stored: info.is_store.into(),
+            removed: false.into(),
+        });
+        self.next_id += 1;
+        if info.is_store {
+            self.stores.retain(|s| s.strong_count() > 0);
+            self.stores.push(Rc::downgrade(&entity));
+        }
+        if self.entities.len() >= self.tidy_at {
+            self.entities.retain(|e| e.strong_count() > 0);
+            self.tidy_at = 1024.max(self.entities.len() * 2);
+        }
+        self.entities.push(Rc::downgrade(&entity));
+        if !self.marks.is_empty() {
+            self.log.push(Change::Created(entity.clone(), span));
+        } else if info.has_rules {
+            // Only a store gets here: other entities with rules are created in actions.
+            let (broken, wide) = self.broken_rule(&entity)?;
+            if let Some(text) = broken {
+                return crash(span, format!("a new `{}` breaks its own rule \"{text}\"", self.program.types[id].name));
+            }
+            if wide {
+                self.wide.push(Rc::downgrade(&entity));
+            }
+        }
+        Ok(Value::Entity(entity))
+    }
+
+    /// Notes the value a field had before the running action changed it.
+    fn save(&mut self, entity: &Rc<Entity<'a>>, field: usize) {
+        if let Some(mark) = self.marks.last_mut()
+            && mark.saved.insert((key(entity), field))
+        {
+            let old = entity.fields.borrow()[field].clone();
+            self.log.push(Change::Field(entity.clone(), field, old));
+        }
+    }
+
+    fn action(&mut self, name: &str, when: Option<&'a Expr>, body: &'a Body, env: &mut Env<'a>) -> Eval<'a> {
+        if let Some(Value::Entity(this)) = &env.this
+            && this.removed.get()
+        {
+            let message = format!("this `{}` was removed", self.program.types[this.ty].name);
+            return self.failure("NotAllowed", message);
+        }
+        if let Some(when) = when
+            && !self.expr(when, env)?.is_true()
+        {
+            return self.failure("NotAllowed", format!("`{name}` is not allowed now"));
+        }
+        self.marks.push(Mark { start: self.log.len(), saved: HashSet::new() });
+        let mut result = self.body(body, env);
+        if result.is_ok()
+            && self.marks.len() == 1
+            && let Err((error, message)) = self.check_rules()?
+        {
+            result = self.failure(error, message);
+        }
+        match result {
+            // The program ends, so there is nothing to undo.
+            Err(Stop::Crash(_)) => return result,
+            Err(_) => self.undo(),
+            Ok(_) => {}
+        }
+        self.marks.pop();
+        if self.marks.is_empty() {
+            self.log.clear();
+        }
+        result
+    }
+
+    /// Undoes everything since the innermost running action started.
+    fn undo(&mut self) {
+        let start = self.marks.last().map_or(0, |m| m.start);
+        while self.log.len() > start {
+            match self.log.pop() {
+                Some(Change::Field(entity, field, old)) => entity.fields.borrow_mut()[field] = old,
+                Some(Change::Added(store, table, item)) => {
+                    let mut tables = store.tables.borrow_mut();
+                    let items = Rc::make_mut(&mut tables[table]);
+                    if let Some(i) = position(items, &item) {
+                        items.remove(i);
+                    }
+                    item.stored.set(false);
+                }
+                Some(Change::Removed(store, table, index, item)) => {
+                    Rc::make_mut(&mut store.tables.borrow_mut()[table]).insert(index, Value::Entity(item.clone()));
+                    item.stored.set(true);
+                    item.removed.set(false);
+                }
+                Some(Change::Created(..)) | None => {}
+            }
+        }
+    }
+
+    /// Checks every rule that the finished action may have affected. The result says which error it fails with, if any.
+    fn check_rules(&mut self) -> Eval<'a, Result<(), (&'static str, String)>> {
+        let mut seen = HashSet::new();
+        let mut waiting: Vec<Rc<Entity<'a>>> = Vec::new();
+        let mut see = |entity: &Rc<Entity<'a>>| {
+            if seen.insert(key(entity)) {
+                waiting.push(entity.clone());
+            }
+        };
+        for change in &self.log {
+            match change {
+                Change::Field(entity, ..) => see(entity),
+                Change::Created(entity, at) => {
+                    let info = &self.program.types[entity.ty];
+                    let needs_table = matches!(&info.kind, TypeKindInfo::Entity(e) if e.in_table);
+                    if needs_table && !entity.stored.get() && !entity.removed.get() {
+                        let message = format!("this new `{}` was not added to its table before the action ended", info.name);
+                        return crash(*at, message);
+                    }
+                    see(entity);
+                }
+                Change::Added(store, _, item) | Change::Removed(store, _, _, item) => {
+                    see(store);
+                    see(item);
+                }
+            }
+        }
+        if self.log.is_empty() {
+            return Ok(Ok(()));
+        }
+        for entity in self.wide.iter().filter_map(Weak::upgrade) {
+            see(&entity);
+        }
+        let mut wide = Vec::new();
+        for entity in waiting {
+            if entity.removed.get() {
+                continue;
+            }
+            let mut removed = None;
+            let mut is_removed = |e: &Rc<Entity<'a>>| {
+                removed = e.removed.get().then_some(e.ty);
+                removed.is_some()
+            };
+            if entity.stored.get() && entity.fields.borrow().iter().any(|v| any_entity(v, &mut is_removed)) {
+                let name = |id: usize| &self.program.types[id].name;
+                let message = format!("a `{}` cannot hold a removed `{}`", name(entity.ty), removed.map_or("entity", |id| name(id)));
+                return Ok(Err(("NotAllowed", message)));
+            }
+            let (broken, reads_others) = self.broken_rule(&entity)?;
+            if let Some(text) = broken {
+                return Ok(Err(("RuleBroken", text.into())));
+            }
+            if reads_others {
+                wide.push(Rc::downgrade(&entity));
+            }
+        }
+        self.wide = wide;
+        Ok(Ok(()))
+    }
+
+    /// The first rule that an entity breaks, and whether its rules read other entities.
+    fn broken_rule(&mut self, entity: &Rc<Entity<'a>>) -> Eval<'a, (Option<&'a str>, bool)> {
+        let mut wide = false;
+        for i in 0..self.shapes.get(&entity.ty).map_or(0, |s| s.rules.len()) {
+            let (text, condition) = self.shapes[&entity.ty].rules[i];
+            self.reading = Some((Rc::as_ptr(entity), false));
+            let holds = self.expr(condition, &mut Env { vars: Vec::new(), this: Some(Value::Entity(entity.clone())) });
+            wide |= self.reading.take().is_some_and(|(_, wide)| wide);
+            if !holds?.is_true() {
+                return Ok((Some(text), wide));
+            }
+        }
+        Ok((None, wide))
+    }
+
+    /// `customers.add(...)` and `customers.remove(...)`
+    fn table_call(&mut self, table: &'a Expr, adds: bool, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let (store, name) = match &table.kind {
+            ExprKind::Name(name) => (env.this.clone(), name),
+            ExprKind::Member { object, name, .. } => (Some(self.expr(object, env)?), &name.text),
+            _ => (None, &String::new()),
+        };
+        let Some(Value::Entity(store)) = store else { return unsupported(span, "this table") };
+        let (Some(Part::Table(table)), [arg]) = (self.part(&store, name), args) else {
+            return unsupported(span, "this table");
+        };
+        let value = self.expr(&arg.value, env)?;
+        let Value::Entity(item) = &value else { return unsupported(span, "this table") };
+        let place = if item.stored.get() { position(&store.tables.borrow()[table], item) } else { None };
+        if adds {
+            if place.is_some() {
+                return Ok(value);
+            }
+            if item.stored.get() {
+                return crash(span, format!("this `{}` is already in another store", self.program.types[item.ty].name));
+            }
+            if item.removed.get() {
+                return crash(span, format!("this `{}` was removed, so it cannot be added again", self.program.types[item.ty].name));
+            }
+            Rc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
+            item.stored.set(true);
+            self.log.push(Change::Added(store.clone(), table, item.clone()));
+            return Ok(value);
+        }
+        let Some(index) = place else { return Ok(Value::Void) };
+        self.unlink(item)?;
+        Rc::make_mut(&mut store.tables.borrow_mut()[table]).remove(index);
+        item.stored.set(false);
+        item.removed.set(true);
+        self.log.push(Change::Removed(store.clone(), table, index, item.clone()));
+        Ok(Value::Void)
+    }
+
+    /// Clears the links to an entity that is about to be removed, or fails if one of them is required.
+    fn unlink(&mut self, item: &Rc<Entity<'a>>) -> Eval<'a, ()> {
+        let target = Value::Entity(item.clone());
+        let mut changes = Vec::new();
+        for holder in self.entities.iter().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&holder, item) || holder.removed.get() {
+                continue;
+            }
+            let TypeKindInfo::Entity(info) = &self.program.types[holder.ty].kind else { continue };
+            for (i, field) in info.fields.iter().enumerate() {
+                let fields = holder.fields.borrow();
+                let value = &fields[i];
+                if !any_entity(value, &mut |e| Rc::ptr_eq(e, item)) {
+                    continue;
+                }
+                match (&field.ty, value) {
+                    (Ty::Optional(_), Value::Entity(_)) => changes.push((holder.clone(), i, Value::None)),
+                    (_, Value::List(items)) if items.iter().all(|v| matches!(v, Value::Entity(_))) => {
+                        let rest = items.iter().filter(|v| **v != target).cloned().collect();
+                        changes.push((holder.clone(), i, Value::list(rest)));
+                    }
+                    _ if holder.stored.get() => {
+                        let name = |id: usize| &self.program.types[id].name;
+                        let message = format!("a `{}` still needs this `{}`", name(holder.ty), name(item.ty));
+                        return self.failure("StillReferenced", message);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (holder, field, value) in changes {
+            self.save(&holder, field);
+            holder.fields.borrow_mut()[field] = value;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- Helpers
+
+pub(crate) fn bind<'a>(env: &mut Env<'a>, name: &'a str, value: Value<'a>) {
+    env.vars.push((name, Slot::new(value.into())));
+}
+
+fn local<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Slot<'a>> {
+    env.vars.iter().rev().find(|(n, _)| *n == name).map(|(_, slot)| slot)
+}
+
+fn position<'a>(items: &[Value<'a>], item: &Rc<Entity<'a>>) -> Option<usize> {
+    // Usually the entity was added recently.
+    items.iter().rposition(|v| matches!(v, Value::Entity(e) if Rc::ptr_eq(e, item)))
+}
+
+/// Whether a value is, or contains, an entity that passes the test.
+fn any_entity<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Rc<Entity<'a>>) -> bool) -> bool {
+    match value {
+        Value::Entity(entity) => test(entity),
+        Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
+            items.iter().any(|v| any_entity(v, test))
+        }
+        Value::Map(map) => map.entries.iter().any(|(k, v)| any_entity(k, test) || any_entity(v, test)),
+        Value::Entry(entry) => any_entity(&entry.0, test) || any_entity(&entry.1, test),
+        Value::Distinct(_, inner) => any_entity(inner, test),
+        _ => false,
+    }
+}
+
+fn out_of_range<'a, T>(index: i64, length: usize, span: Span) -> Eval<'a, T> {
+    crash(span, format!("there is no element {index}; the list has {length}, counted from 0"))
+}
+
+/// Changes the part of a value that the steps lead to.
+fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
+    let Some((step, rest)) = steps.split_first() else { return change(value) };
+    match (value, step) {
+        (Value::Data(_, fields), Step::Field(i)) => walk(&mut Rc::make_mut(fields)[*i], rest, change),
+        (Value::List(items), Step::Index(Value::Int(i), span)) => {
+            let length = items.len();
+            match usize::try_from(*i).ok().filter(|i| *i < length) {
+                Some(i) => walk(&mut Rc::make_mut(items)[i], rest, change),
+                None => out_of_range(*i, length, *span),
+            }
+        }
+        (Value::Map(map), Step::Index(key, span)) => {
+            let map = Rc::make_mut(map);
+            if let Some(value) = map.get_mut(key) {
+                return walk(value, rest, change);
+            }
+            if !rest.is_empty() {
+                return crash(*span, "the map has no such key");
+            }
+            let mut value = Value::Void;
+            change(&mut value)?;
+            map.set(key.clone(), value);
+            Ok(())
+        }
+        (_, Step::Field(_)) => Ok(()),
+        (_, Step::Index(_, span)) => unsupported(*span, "this assignment"),
+    }
+}
+
+/// Puts a value back together from the values its pattern's names now hold.
+fn rebuild<'a>(pattern: &Pattern, value: &Value<'a>, names: &mut std::slice::Iter<(&'a str, Slot<'a>)>) -> Value<'a> {
+    let mut all = |patterns: &[Pattern], values: &[Value<'a>]| {
+        parts(patterns.iter().zip(values).map(|(p, v)| rebuild(p, v, names)).collect())
+    };
+    match (&pattern.kind, value) {
+        (PatternKind::Tuple(patterns), Value::Tuple(parts)) => Value::Tuple(all(patterns, parts)),
+        (PatternKind::Variant { fields, .. }, Value::Enum(id, variant, parts)) => {
+            Value::Enum(*id, *variant, all(fields, parts))
+        }
+        (PatternKind::Name(_) | PatternKind::Typed { .. }, _) => {
+            names.next().map_or_else(|| value.clone(), |(_, slot)| slot.borrow().clone())
+        }
+        _ => value.clone(),
+    }
+}
+
+fn compare<'a>(op: BinaryOp, a: &Value<'a>, b: &Value<'a>) -> bool {
+    match op {
+        BinaryOp::Equal => a == b,
+        BinaryOp::NotEqual => a != b,
+        BinaryOp::Less => a.order(b).is_some_and(|o| o.is_lt()),
+        BinaryOp::LessEqual => a.order(b).is_some_and(|o| o.is_le()),
+        BinaryOp::Greater => a.order(b).is_some_and(|o| o.is_gt()),
+        _ => a.order(b).is_some_and(|o| o.is_ge()),
+    }
+}
+
+/// `+`, `-` and so on. Results that do not fit are a crash, never a wrong number.
+pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a> {
+    use BinaryOp::*;
+    let whole = |a: i128, b: i128, low: i128, high: i128| -> Eval<'a, i128> {
+        let result = match op {
+            Add | AddWrap => a.checked_add(b),
+            Sub | SubWrap => a.checked_sub(b),
+            Mul | MulWrap => a.checked_mul(b),
+            _ if b == 0 => return crash(span, "this divides by zero"),
+            Div => a.checked_div(b),
+            _ => a.checked_rem(b),
+        };
+        match result {
+            Some(n) if (low..=high).contains(&n) => Ok(n),
+            // The widest type is 64 bits, so the exact result of a wrapping operation always exists.
+            Some(n) if matches!(op, AddWrap | SubWrap | MulWrap) => Ok((n - low).rem_euclid(high - low + 1) + low),
+            _ => crash(span, "the result is too large for its type"),
+        }
+    };
+    Ok(match (a, b) {
+        (Value::Int(a), Value::Int(b)) => {
+            Value::Int(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64)
+        }
+        (Value::Sized(name, a), Value::Sized(_, b)) => {
+            let (low, high) = sized_range(name);
+            Value::Sized(name, whole(a, *b, low, high)?)
+        }
+        (Value::Float(a), Value::Float(b)) => Value::Float(match op {
+            Add => a + b,
+            Sub => a - b,
+            Mul => a * b,
+            _ => a / b,
+        }),
+        (Value::Money(a), Value::Money(b) | Value::Sized(_, b)) => Value::Money(whole(a, *b, i128::MIN, i128::MAX)?),
+        (Value::Money(a), Value::Int(b)) => Value::Money(whole(a, (*b).into(), i128::MIN, i128::MAX)?),
+        (Value::Int(a), Value::Money(b)) => Value::Money(whole(a.into(), *b, i128::MIN, i128::MAX)?),
+        (Value::Sized(_, a), Value::Money(b)) => Value::Money(whole(a, *b, i128::MIN, i128::MAX)?),
+        (Value::List(mut a), Value::List(b)) => {
+            Rc::make_mut(&mut a).extend(b.iter().cloned());
+            Value::List(a)
+        }
+        _ => return unsupported(span, "this calculation"),
+    })
+}
+
+/// The part of the library that adds functions to a value's type.
+pub(crate) fn group_of(value: &Value) -> &'static str {
+    match value {
+        Value::Str(_) => "Text",
+        Value::Int(_) | Value::Sized(..) => "Whole",
+        Value::Money(_) => "Amount",
+        Value::Date(_) => "Day",
+        Value::List(_) => "List",
+        Value::Map(_) => "Map",
+        _ => "",
+    }
+}

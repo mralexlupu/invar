@@ -497,3 +497,12 @@ fn money_and_dates() {
         ("Bool f(Date a) => a > 0", "cannot be compared"),
     ]);
 }
+
+#[test]
+fn defaults_in_traits_and_calls_that_always_fail() {
+    accepts(&[
+        "data E()\nfunc f() { fail E() }\nf() catch e { print(\"{e}\") }",
+        "data E()\nfunc f() { fail E() }\nInt! x = f() catch e {\n    _ = e\n    5\n}\nprint(\"{x}\")",
+    ]);
+    rejects(&[("trait T { Int f(Int by = \"x\") }", "expected `Int`, found `String`")]);
+}

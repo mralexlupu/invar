@@ -1,0 +1,243 @@
+//! The functions of the standard library.
+
+use crate::ast::BinaryOp;
+use crate::check::Program;
+use crate::diag::Span;
+use crate::json;
+use crate::run::{Eval, Machine, Stop, arithmetic, crash};
+use crate::types::Ty;
+use crate::value::*;
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+impl<'a> Machine<'a, '_> {
+    /// Calls a library function. `ty` is its result type where the call was checked.
+    pub fn call_library(&mut self, group: &str, name: &str, this: Value<'a>, args: Vec<Value<'a>>, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
+        let mut args = args.into_iter();
+        let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
+        let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
+        match (group, this) {
+            ("Global" | "Env" | "Fs" | "Json", _) => match (name, first, second) {
+                ("print", Value::Str(text), _) => self.write(&text, span),
+                ("args", ..) => Ok(Value::list(self.args.iter().map(|a| Value::text(a.as_str())).collect())),
+                ("read_text", Value::Str(path), _) => match std::fs::read_to_string(&*path) {
+                    Ok(text) => Ok(Value::text(text)),
+                    Err(error) => self.failure("IoError", format!("cannot read {path}: {error}")),
+                },
+                ("write_text", Value::Str(path), Value::Str(text)) => match std::fs::write(&*path, text.as_bytes()) {
+                    Ok(()) => Ok(Value::Void),
+                    Err(error) => self.failure("IoError", format!("cannot write {path}: {error}")),
+                },
+                ("encode", value, _) => match json::encode(self.program, &value) {
+                    Ok(text) => Ok(Value::text(text)),
+                    Err(what) => crash(span, format!("{what} cannot be written as JSON")),
+                },
+                ("decode", Value::Str(text), _) => self.decode(&text, ty, span),
+                _ => missing(name),
+            },
+            (_, Value::Str(text)) => text_method(&text, name, &first, &second, span)?.map_or_else(|| missing(name), Ok),
+            (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),
+            (_, Value::Sized(_, n)) if name == "to_float" => Ok(Value::Float(n as f64)),
+            (_, Value::Money(cents)) => match (name, first) {
+                ("percent", Value::Int(percent)) => match cents.checked_mul(percent.into()) {
+                    // Halves round away from zero, so -0.5 cents becomes -1.
+                    Some(n) => Ok(Value::Money(n / 100 + if n % 100 >= 50 { 1 } else if n % 100 <= -50 { -1 } else { 0 })),
+                    None => crash(span, "the result is too large for its type"),
+                },
+                _ => missing(name),
+            },
+            (_, Value::Date(days)) => match (name, first) {
+                ("year", _) => Ok(Value::Int(from_days(days).0)),
+                ("month", _) => Ok(Value::Int(from_days(days).1)),
+                ("day", _) => Ok(Value::Int(from_days(days).2)),
+                ("plus_days", Value::Int(n)) => match days.checked_add(n).filter(|d| DAYS.contains(d)) {
+                    Some(days) => Ok(Value::Date(days)),
+                    None => crash(span, "this date is outside the years 1 to 9999"),
+                },
+                ("days_until", Value::Date(other)) => Ok(Value::Int(other - days)),
+                _ => missing(name),
+            },
+            (_, Value::Map(map)) => Ok(match name {
+                "length" => Value::Int(map.entries.len() as i64),
+                "is_empty" => Value::Bool(map.entries.is_empty()),
+                "contains_key" => Value::Bool(map.get(&first).is_some()),
+                "keys" => Value::list(map.entries.iter().map(|(k, _)| k.clone()).collect()),
+                "values" => Value::list(map.entries.iter().map(|(_, v)| v.clone()).collect()),
+                "entries" => Value::list(map.entries.iter().map(|e| Value::Entry(Rc::new(e.clone()))).collect()),
+                "remove" => {
+                    let mut map = map;
+                    Rc::make_mut(&mut map).remove(&first);
+                    Value::Map(map)
+                }
+                _ => return missing(name),
+            }),
+            (_, Value::List(items)) => self.list_method(items, name, first, ty, span)?.map_or_else(|| missing(name), Ok),
+            _ => missing(name),
+        }
+    }
+
+    fn list_method(&mut self, mut items: Rc<Parts<'a>>, name: &str, arg: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+        let mut call = |item: &Value<'a>| self.call_value(&arg, vec![item.clone()], span);
+        let mut chosen = Vec::new();
+        Ok(Some(match name {
+            "length" => Value::Int(items.len() as i64),
+            "is_empty" => Value::Bool(items.is_empty()),
+            "first" => items.first().cloned().unwrap_or(Value::None),
+            "last" => items.last().cloned().unwrap_or(Value::None),
+            "contains" => Value::Bool(items.contains(&arg)),
+            "get" => {
+                let Value::Int(i) = arg else { return Ok(None) };
+                usize::try_from(i).ok().and_then(|i| items.get(i).cloned()).unwrap_or(Value::None)
+            }
+            "take" | "drop" => {
+                let Value::Int(count) = arg else { return Ok(None) };
+                let Ok(count) = usize::try_from(count) else {
+                    return crash(span, format!("`{name}` needs a count of 0 or more, and this is {count}"));
+                };
+                let (start, rest) = items.split_at(count.min(items.len()));
+                Value::list(if name == "take" { start } else { rest }.to_vec())
+            }
+            "reverse" => {
+                Rc::make_mut(&mut items).reverse();
+                Value::List(items)
+            }
+            "remove_at" => {
+                let Value::Int(i) = arg else { return Ok(None) };
+                match usize::try_from(i).ok().filter(|i| *i < items.len()) {
+                    Some(i) => Rc::make_mut(&mut items).remove(i),
+                    None => return crash(span, format!("there is no element {i}; the list has {}, counted from 0", items.len())),
+                };
+                Value::List(items)
+            }
+            "enumerate" => {
+                let pair = |(i, v): (usize, &Value<'a>)| Value::Tuple(parts(vec![Value::Int(i as i64), v.clone()]));
+                Value::list(items.iter().enumerate().map(pair).collect())
+            }
+            "map" => {
+                for item in items.iter() {
+                    chosen.push(call(item)?);
+                }
+                Value::list(chosen)
+            }
+            "filter" => {
+                for item in items.iter() {
+                    if call(item)?.is_true() {
+                        chosen.push(item.clone());
+                    }
+                }
+                Value::list(chosen)
+            }
+            "partition" => {
+                let mut rest = Vec::new();
+                for item in items.iter() {
+                    if call(item)?.is_true() { chosen.push(item.clone()) } else { rest.push(item.clone()) }
+                }
+                Value::Tuple(parts(vec![Value::list(chosen), Value::list(rest)]))
+            }
+            "find" => {
+                for item in items.iter() {
+                    if call(item)?.is_true() {
+                        return Ok(Some(item.clone()));
+                    }
+                }
+                Value::None
+            }
+            "any" | "all" => {
+                let stop_at = name == "any";
+                for item in items.iter() {
+                    if call(item)?.is_true() == stop_at {
+                        return Ok(Some(Value::Bool(stop_at)));
+                    }
+                }
+                Value::Bool(!stop_at)
+            }
+            "sort_by" => {
+                let mut keyed = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    keyed.push((call(item)?, item.clone()));
+                }
+                keyed.sort_by(|(a, _), (b, _)| total_order(a, b));
+                Value::list(keyed.into_iter().map(|(_, item)| item).collect())
+            }
+            "group_by" => {
+                let mut groups = Table::default();
+                for item in items.iter() {
+                    let key = call(item)?;
+                    match groups.get_mut(&key) {
+                        Some(Value::List(group)) => Rc::make_mut(group).push(item.clone()),
+                        _ => groups.set(key, Value::list(vec![item.clone()])),
+                    }
+                }
+                Value::Map(Rc::new(groups))
+            }
+            "sum" => {
+                let mut total = ty.and_then(Value::default_of).unwrap_or(Value::Int(0));
+                for item in items.iter() {
+                    total = arithmetic(BinaryOp::Add, total, item, span)?;
+                }
+                total
+            }
+            "join" => {
+                let Value::Str(separator) = &arg else { return Ok(None) };
+                let texts: Vec<&str> = items.iter().map(|v| if let Value::Str(t) = v { &**t } else { "" }).collect();
+                Value::text(texts.join(separator))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn decode(&mut self, text: &str, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
+        let Some(ty) = ty.filter(|t| !t.any(&mut |t| matches!(t, Ty::Param(_) | Ty::Unknown))) else {
+            return crash(span, "`json.decode` cannot run here, because the type to read is not known");
+        };
+        let program: &'a Program<'a> = self.program;
+        let json = match json::parse(text) {
+            Ok(json) => json,
+            Err(problem) => return self.failure("JsonError", problem),
+        };
+        // A default value is Invar code, so it can crash.
+        let mut stopped: Option<Stop<'a>> = None;
+        let result = json::build(program, &json, ty, &mut |id, variant, field| {
+            self.header_default(id, variant, field).map_err(|stop| stopped = Some(stop)).ok()
+        });
+        match (stopped, result) {
+            (Some(stop), _) => Err(stop),
+            (None, Ok(value)) => Ok(value),
+            (None, Err(problem)) => self.failure("JsonError", problem),
+        }
+    }
+}
+
+fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    fn list<'a, 't>(parts: impl Iterator<Item = &'t str>) -> Value<'a> {
+        Value::list(parts.map(Value::text).collect())
+    }
+    let part = if let Value::Str(part) = first { &**part } else { "" };
+    if matches!(name, "split" | "replace") && part.is_empty() {
+        return crash(span, format!("`{name}` cannot look for empty text"));
+    }
+    Ok(Some(match name {
+        "length" => Value::Int(text.chars().count() as i64),
+        "is_empty" => Value::Bool(text.is_empty()),
+        "is_blank" => Value::Bool(text.trim().is_empty()),
+        "contains" => Value::Bool(text.contains(part)),
+        "starts_with" => Value::Bool(text.starts_with(part)),
+        "ends_with" => Value::Bool(text.ends_with(part)),
+        "lowercase" => Value::text(text.to_lowercase()),
+        "uppercase" => Value::text(text.to_uppercase()),
+        "trim" => Value::text(text.trim()),
+        "replace" => Value::text(text.replace(part, if let Value::Str(new) = second { new } else { "" })),
+        "split" => list(text.split(part)),
+        "split_whitespace" => list(text.split_whitespace()),
+        "lines" => list(text.lines()),
+        _ => return Ok(None),
+    }))
+}
+
+/// Like `<`, but also places the `Float` that is not a number.
+fn total_order<'a>(a: &Value<'a>, b: &Value<'a>) -> Ordering {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
+        _ => a.order(b).unwrap_or(Ordering::Equal),
+    }
+}

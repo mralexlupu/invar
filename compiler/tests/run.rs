@@ -1,0 +1,451 @@
+//! What programs do when they run.
+
+use invar::diag::Diag;
+
+fn describe(source: &str, d: &Diag) -> String {
+    format!("{}: {} | {}", d.position(source).0, d.message, d.help.clone().unwrap_or_default())
+}
+
+fn run_with(source: &str, args: &[&str]) -> (String, Option<String>) {
+    let mut out = Vec::new();
+    let args = args.iter().map(|a| a.to_string()).collect();
+    match invar::run(source, args, &mut out) {
+        Ok(problem) => (String::from_utf8(out).unwrap(), problem.map(|d| describe(source, &d))),
+        Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
+    }
+}
+
+/// Runs programs that must finish, and compares what they print.
+fn prints(cases: &[(&str, &str)]) {
+    let mut wrong = String::new();
+    for (source, expected) in cases {
+        let (out, problem) = run_with(source, &["test"]);
+        if problem.is_some() || out.trim_end() != *expected {
+            wrong += &format!("\n---\n{source}\nexpected:\n{expected}\nfound:\n{out}{problem:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Runs programs that must stop early, with a message that contains the given text.
+fn stops(cases: &[(&str, &str)]) {
+    let mut wrong = String::new();
+    for (source, expected) in cases {
+        let (_, problem) = run_with(source, &["test"]);
+        if !problem.as_ref().is_some_and(|p| p.contains(expected)) {
+            wrong += &format!("\n---\n{source}\nexpected: {expected}\nfound: {problem:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Runs a file's tests. Each result is `ok`, or what went wrong.
+fn tests(source: &str) -> Vec<String> {
+    match invar::test(source, &mut Vec::new()) {
+        Ok((results, _)) => {
+            results.into_iter().map(|r| r.failure.map_or("ok".into(), |d| describe(source, &d))).collect()
+        }
+        Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
+    }
+}
+
+fn sample(name: &str) -> String {
+    std::fs::read_to_string(format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// A file that is deleted at the end of the test.
+struct TempFile(String);
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("invar_{}_{name}", std::process::id()));
+        TempFile(path.to_str().unwrap().replace('\\', "/"))
+    }
+}
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------- Samples
+
+#[test]
+fn simple_samples_print_what_they_should() {
+    assert_eq!(run_with(&sample("01_hello"), &["x"]), ("Hello, world!\n".into(), None));
+    assert_eq!(run_with(&sample("03_shapes"), &["x"]), ("12.56636\n12.0\n".into(), None));
+    assert_eq!(run_with(&sample("05_traits"), &["x"]), ("Dune, 612 pages\n9\n".into(), None));
+    let (out, problem) = run_with(&sample("04_config"), &["x"]);
+    assert_eq!(problem, None);
+    assert!(out.starts_with("Using defaults: IoError(message: \"cannot read config.json"), "{out}");
+    assert!(out.ends_with("light, 16\n"), "{out}");
+}
+
+#[test]
+fn word_count_reads_a_file() {
+    let file = TempFile::new("words.txt");
+    std::fs::write(&file.0, "the cat and The dog\nand the end").unwrap();
+    let (out, problem) = run_with(&sample("02_word_count"), &["count", &file.0]);
+    assert_eq!((out.as_str(), problem), ("3  the\n2  and\n1  cat\n1  dog\n1  end\n", None));
+    let (_, problem) = run_with(&sample("02_word_count"), &["count"]);
+    assert!(problem.unwrap().contains("the program failed with MissingArgument"));
+}
+
+#[test]
+fn tests_in_the_samples_pass() {
+    assert_eq!(tests(&sample("12_invoicing_app")), ["ok"; 4]);
+    assert_eq!(tests(&sample("13_staff")), ["ok"; 2]);
+}
+
+#[test]
+fn unsupported_programs_are_refused_before_they_start() {
+    let report = invar::run(&sample("12_invoicing_app"), vec![], &mut Vec::new()).err().unwrap();
+    assert!(report.errors.is_empty() && !report.skipped.is_empty());
+    let mut out = Vec::new();
+    assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out).is_err());
+    assert!(out.is_empty());
+    stops(&[
+        ("store S { }\nS! s = try S.open(\"x.db\")\nprint(\"{s.id}\")", "saving to disk does not exist yet"),
+        ("extern \"C\" { Int32 abs(Int32 value) }\nprint(\"{unsafe { abs(-1) }}\")", "foreign code cannot run yet"),
+    ]);
+}
+
+// ---------------------------------------------------------------- Values
+
+#[test]
+fn numbers() {
+    prints(&[
+        ("print(\"{7 / 2} {-7 / 2} {-7 % 3} {2 + 3 * 4}\")", "3 -3 -1 14"),
+        ("Float x = 5\nprint(\"{x / 2} {x} {Int.max.to_float()}\")", "2.5 5.0 9.223372036854776e18"),
+        ("print(\"{Int.max +% 1} {Int.min -% 1} {Int.max *% 2}\")", "-9223372036854775808 9223372036854775807 -2"),
+        ("Int8 a = 127\nUInt8 b = 0\nprint(\"{a +% 1} {b -% 1} {a - 1}\")", "-128 255 126"),
+        ("print(\"{Int8.from(200)} {Int8.from(-128)} {UInt8.max} {Int16.min}\")", "none -128 255 -32768"),
+        ("print(\"{Int.parse(\"12\")} {Int.parse(\"1x\")} {Float.parse(\"1.5\")} {Float.parse(\"inf\")}\")", "12 none 1.5 none"),
+        ("print(\"{-9223372036854775808}\")", "-9223372036854775808"),
+    ]);
+    stops(&[
+        ("Int a = Int.max\na += 1\nprint(\"{a}\")", "2: the result is too large for its type"),
+        ("Int a = Int.min\nprint(\"{-a}\")", "too large"),
+        ("Int a = Int.min\nprint(\"{a / -1}\")", "too large"),
+        ("Int a\nprint(\"{1 / a}\")", "2: this divides by zero"),
+        ("Int a\nprint(\"{1 % a}\")", "divides by zero"),
+        ("UInt8 a = 3\nprint(\"{a - 4}\")", "too large"),
+    ]);
+}
+
+#[test]
+fn money_and_dates() {
+    prints(&[
+        ("Money a = 10\nMoney b = 0.05\nprint(\"{a + b} {b - a} {a * 3} {3 * b}\")", "10.05 -9.95 30.00 0.15"),
+        // 0.5 cents rounds away from zero.
+        ("Money a = 0.10\nprint(\"{a.percent(5)} {(-a).percent(5)} {a.percent(4)} {a.percent(19)}\")", "0.01 -0.01 0.00 0.02"),
+        ("print(\"{Money.parse(\"12.5\")} {Money.parse(\"-0.01\")} {Money.parse(\"1.234\")} {Money.parse(\"\")}\")", "12.50 -0.01 none none"),
+        ("Date! d = Date(2028, 2, 28)\nprint(\"{d.plus_days(1)} {d.plus_days(2)} {d.plus_days(-59)}\")", "2028-02-29 2028-03-01 2027-12-31"),
+        ("Date! d = Date(2027, month: 12, day: 31)\nprint(\"{d.year} {d.month} {d.day} {d.days_until(Date(2028, 12, 31))}\")", "2027 12 31 366"),
+        ("print(\"{Date.parse(\"2027-02-29\")} {Date.parse(\"2028-02-29\")} {Date.parse(\"2027-1-1\")}\")", "none 2028-02-29 none"),
+        ("print(\"{Date(1, 1, 1)} {Date(9999, 12, 31)} {Date(1970, 1, 1).days_until(Date(1970, 1, 2))}\")", "0001-01-01 9999-12-31 1"),
+        ("print(\"{Date.today() >= Date(2026, 1, 1)}\")", "true"),
+    ]);
+    stops(&[
+        ("Int m = 13\nprint(\"{Date(2027, m, 1)}\")", "there is no date 2027-13-1"),
+        ("print(\"{Date(9999, 12, 31).plus_days(1)}\")", "outside the years"),
+    ]);
+}
+
+#[test]
+fn text() {
+    prints(&[
+        ("print(\"{\"héllo\".length} {\"Ab\".uppercase()} {\" x \".trim()}|\")", "5 AB x|"),
+        ("print(\"{\"a,b,,c\".split(\",\")} {\"a\\nb\".lines()}\")", "[\"a\", \"b\", \"\", \"c\"] [\"a\", \"b\"]"),
+        ("print(\"{\"aXa\".replace(\"a\", \"b\")} {\"  \".is_blank()} {\"abc\".contains(\"bc\")}\")", "bXb true true"),
+        ("print(\"\\{x} {'a'} {['a']}\")", "{x} a ['a']"),
+    ]);
+    stops(&[("print(\"{\"ab\".split(\"\")}\")", "cannot look for empty text")]);
+}
+
+#[test]
+fn collections() {
+    prints(&[
+        ("var! a = [3, 1, 2]\nprint(\"{a.sort_by(x => x)} {a.reverse()} {a.sum()} {a.first} {a.last} {a}\")", "[1, 2, 3] [2, 1, 3] 6 3 2 [3, 1, 2]"),
+        ("Money[] a\nFloat[] b\nprint(\"{a.sum()} {b.sum()} {a.first}\")", "0.00 0.0 none"),
+        ("var! a = [1, 2, 3, 4]\nprint(\"{a.take(2)} {a.drop(3)} {a.take(9)} {a.remove_at(1)} {a.get(9)}\")", "[1, 2] [4] [1, 2, 3, 4] [1, 3, 4] none"),
+        ("var! a = [1, 2, 3]\nprint(\"{a.any(x => x > 2)} {a.all(x => x > 2)} {a.find(x => x > 1)} {a.partition(x => x > 1)}\")", "true false 2 ([2, 3], [1])"),
+        ("var! g = [\"a\", \"bb\", \"c\"].group_by(s => s.length)\nprint(\"{g} {g[1]?.length} {g[5]?.length}\")", "[1: [\"a\", \"c\"], 2: [\"bb\"]] 2 none"),
+        ("var m = [\"a\": 1, \"b\": 2, \"c\": 3]\nm = m.remove(\"a\")\nm[\"c\"] = 9\nm[\"d\"] = 4\nprint(\"{m} {m.keys()} {m[\"c\"]} {m.contains_key(\"a\")}\")", "[\"b\": 2, \"c\": 9, \"d\": 4] [\"b\", \"c\", \"d\"] 9 false"),
+        // Copies are independent.
+        ("Int[] a = [1]\nInt[]! b = a\na += [2]\na[0] = 5\nprint(\"{a} {b}\")", "[5, 2] [1]"),
+        ("Int[] a = [1, 2, 3]\nfor var x in a { x *= 2 }\nprint(\"{a}\")", "[2, 4, 6]"),
+        ("Int[] a = [1, 2, 3]\nfor var x in a {\n    x *= 2\n    if x == 4 { break }\n}\nprint(\"{a}\")", "[2, 4, 3]"),
+        ("(Int, String)[] a = [(1, \"a\"), (2, \"b\")]\nfor var (n, s) in a {\n    n += 1\n    _ = s\n}\nprint(\"{a}\")", "[(2, \"a\"), (3, \"b\")]"),
+        ("data P(Int x, Int[] ys)\nP p = P(1, [1, 2])\np.ys[1] = 7\np.x += 1\nprint(\"{p}\")", "P(x: 2, ys: [1, 7])"),
+        ("print(\"{[1: \"a\", 2: \"b\"] == [2: \"b\", 1: \"a\"]}\")", "true"),
+    ]);
+    stops(&[
+        ("Int[] a = [1]\nprint(\"{a[1]}\")", "2: there is no element 1; the list has 1"),
+        ("Int[] a = [1]\na[-1] = 2\nprint(\"{a}\")", "there is no element -1"),
+        ("Int[] a = [1]\nprint(\"{a.remove_at(4)}\")", "there is no element 4"),
+        ("Int[] a = [1]\nprint(\"{a.take(-1)}\")", "0 or more"),
+    ]);
+}
+
+#[test]
+fn data_enums_and_traits() {
+    prints(&[
+        ("data C(Int a, Int b = 2)\nC! c = C(b: 5, a: 1)\nprint(\"{c} {C(1)} {c with { a: 9 }} {c == C(1, 5)}\")", "C(a: 1, b: 5) C(a: 1, b: 2) C(a: 9, b: 5) true"),
+        ("enum E { A, B(Int n, String s) }\nE e = .B(1, s: \"x\")\nprint(\"{e} {e == .A}\")\ne = .A\nprint(\"{e}\")", "B(1, \"x\") false\nA"),
+        ("type Id2 = distinct Int\nId2! a = Id2(4)\nprint(\"{a.value + 1} {a == Id2(4)}\")", "5 true"),
+        ("trait T { Int f(Int by = 1) }\ndata A(): T { Int f(Int n = 7) => n }\nextend String: T { Int f(Int n = 9) => n + 100 }\nT[]! all = [A(), \"x\"]\nfor t in all { print(\"{t.f()} {t.f(by: 5)}\") }", "1 5\n101 105"),
+        ("trait T { Int f() }\nextend Int[]: T { Int f() => 1 }\nInt g<X: T>(X x) => x.f()\nprint(\"{g([1])}\")", "1"),
+        // The list's type decides, even when the list is empty.
+        ("extend Int[] { Int f() => 1 }\nextend String[] { Int f() => 2 }\nString[] a\nInt[] b\nprint(\"{a.f()} {b.f()}\")", "2 1"),
+        ("Int classify(Int? n) => match n {\n    none => 0\n    1 => 10\n    x if x > 10 => x + 1\n    _ => 20\n}\nprint(\"{classify(none)} {classify(1)} {classify(5)} {classify(50)}\")", "0 10 20 51"),
+        ("const Int AA = BB * 2\nconst Int BB = 4\nprint(\"{AA}\")", "8"),
+    ]);
+    stops(&[("const Int AA = BB\nconst Int BB = AA\nprint(\"{AA}\")", "needs its own value")]);
+}
+
+// ---------------------------------------------------------------- Control flow
+
+#[test]
+fn functions_closures_and_loops() {
+    prints(&[
+        ("Int fact(Int n) => if n <= 1 { 1 } else { n * fact(n - 1) }\nprint(\"{fact(20)}\")", "2432902008176640000"),
+        ("Int n\nvar! add = () => { n += 1 }\nadd()\nadd()\nprint(\"{n}\")", "2"),
+        ("(() => Int)[] all\nfor i in [1, 2, 3] { all += [() => i * 10] }\nprint(\"{all.map(f => f())}\")", "[10, 20, 30]"),
+        ("Int twice(Int x) => x * 2\nprint(\"{[1, 2].map(twice)}\")", "[2, 4]"),
+        ("Int i\nwhile true {\n    i += 1\n    if i == 2 { continue }\n    if i > 3 { break }\n    print(\"{i}\")\n}", "1\n3"),
+        // The value is worked out before the variable is read.
+        ("Int total = 1\nfunc f() => 5\nvar! g = () => {\n    total = 10\n    return f()\n}\ntotal += g()\nprint(\"{total}\")", "15"),
+        ("func f() {\n    defer print(\"last\")\n    defer print(\"first\")\n    print(\"body\")\n    return 1\n}\nprint(\"{f()}\")", "body\nfirst\nlast\n1"),
+        ("data P(Int? x)\nP?! a = P(none)\nP?! b = none\nprint(\"{a?.x} {b?.x} {b?.x ?? 3}\")", "none none 3"),
+        ("Bool boom() {\n    print(\"called\")\n    return true\n}\nprint(\"{false and boom()} {true or boom()}\")", "false true"),
+    ]);
+    stops(&[("Int f(Int n) => f(n + 1) + 1\nprint(\"{f(0)}\")", "call each other too deeply")]);
+}
+
+#[test]
+fn long_chains_do_not_crash() {
+    prints(&[
+        ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),
+        ("entity Node(Node? next) { }\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),
+    ]);
+}
+
+#[test]
+fn errors_travel_as_written() {
+    let start = "data A(Int n)\ndata B()\nInt f(Int n) fails A | B {\n    if n == 1 { fail A(n) }\n    if n == 2 { fail B() }\n    return n * 10\n}\n";
+    let case = |code: &str| format!("{start}{code}");
+    prints(&[
+        (&case("print(\"{f(1) catch -1} {f(3) catch -1}\")"), "-1 30"),
+        (&case("Int g(Int n) => f(n) catch e {\n    match e {\n        A a => a.n + 100\n        B _b => 200\n    }\n}\nprint(\"{g(1)} {g(2)} {g(3)}\")"), "101 200 30"),
+        (&case("func g(Int n) {\n    defer print(\"done\")\n    return try f(n)\n}\nprint(\"{g(2) catch 0}\")"), "done\n0"),
+        // Errors in a closure pass through the library function that calls it.
+        (&case("print(\"{[3, 1, 9].map(n => try f(n)) catch []}\")"), "[]"),
+        // `try` inside a `catch` leaves the function; the `catch` does not see it.
+        (&case("Int id(Int n) fails B => if n < 0 { fail B() } else { n }\nInt g() fails A | B => id(try f(1)) catch 5\nInt! x = g() catch e {\n    match e {\n        A _a => 1\n        B _b => 2\n    }\n}\nprint(\"{x}\")"), "1"),
+    ].map(|(a, b): (&String, &str)| (a.as_str(), b)));
+    stops(&[(&case("print(\"start\")\n_ = try f(1)"), "9: the program failed with A(n: 1)")]);
+}
+
+#[test]
+fn json_and_files() {
+    let file = TempFile::new("data.json");
+    let source = format!(
+        "data T(String text, Bool done = false, Money cost, Date? due)\nenum S {{ Off, On(Int level) }}\n\
+         T[]! all = [T(\"a\\\"b\", true, 1.50, Date(2027, 1, 2)), T(\"é\", cost: 2, due: none)]\n\
+         try fs.write_text(\"{0}\", json.encode(all))\nprint(try fs.read_text(\"{0}\"))\n\
+         T[]! back = try json.decode(try fs.read_text(\"{0}\"))\nprint(\"{{back == all}}\")\n\
+         S[]! s = [.Off, .On(3)]\nprint(json.encode(s))\nS[]! s2 = try json.decode(json.encode(s))\nprint(\"{{s2 == s}}\")\n\
+         T! short = try json.decode(\"\\{{\\\"text\\\": \\\"x\\\", \\\"cost\\\": 3.1, \\\"more\\\": [1]}}\")\nprint(\"{{short}}\")",
+        file.0
+    );
+    prints(&[(
+        &source,
+        "[{\"text\":\"a\\\"b\",\"done\":true,\"cost\":\"1.50\",\"due\":\"2027-01-02\"},{\"text\":\"é\",\"done\":false,\"cost\":\"2.00\",\"due\":null}]\ntrue\n[\"Off\",{\"On\":{\"level\":3}}]\ntrue\nT(text: \"x\", done: false, cost: 3.10, due: none)",
+    )]);
+    let decode = |ty: &str, text: &str| format!("data P(Int x)\n{ty}! v = try json.decode(\"{text}\")\nprint(\"{{v}}\")");
+    stops(&[
+        (&decode("Int[]", "[1, 2.5]"), "`2.5` is not an `Int`"),
+        (&decode("Int[]", "[1, 2"), "expected `,` or `]`"),
+        (&decode("P", "\\{}"), "`x` is missing"),
+        (&decode("P", "\\{\\\"x\\\": \\\"1\\\"}"), "in `x`: expected a number, found text"),
+        (&decode("Int", "01"), "not valid"),
+        (&decode("Int8", "200"), "does not fit in `Int8`"),
+    ].map(|(a, b): (&String, &str)| (a.as_str(), b)));
+}
+
+// ---------------------------------------------------------------- Entities
+
+const SHOP: &str = "
+entity Owner(String name) {
+    many Shop shops by owner
+    rule \"an owner has a name\": not name.is_blank()
+    action rename(String new_name) { name = new_name }
+}
+entity Shop(Owner! owner, Int size) {
+    Shop? rival
+    Shop[] friends
+    rule \"shops fit their owner\": size <= owner.name.length * 10
+    action grow(Int by) when by > 0 { size += by }
+    action set_rival(Shop other) { rival = other }
+    action befriend(Shop other) { friends += [other] }
+    action grow_twice(Int by) {
+        try grow(by)
+        grow(-by) catch e { _ = e }
+        try grow(by)
+    }
+}
+store Town {
+    table Owner owners
+    table Shop shops
+    Int changes
+    rule \"at most 3 shops\": shops.length <= 3
+
+    action settle(String name, Int size) {
+        var! owner = owners.add(Owner(name))
+        changes += 1
+        return shops.add(Shop(owner, size))
+    }
+    action open_shop(Owner owner, Int size) { return shops.add(Shop(owner, size)) }
+    action close(Shop shop) { try shops.remove(shop) }
+    action leave(Owner owner) { try owners.remove(owner) }
+    action leave_all(Owner owner) {
+        for shop in owner.shops { try shops.remove(shop) }
+        try owners.remove(owner)
+    }
+    action try_settle(String name, Int size) {
+        _ = settle(name, size) catch return false
+        return true
+    }
+    action forget() { _ = Owner(\"x\") }
+}
+Town! town = Town.in_memory()
+Shop! ana = try town.settle(\"Ana\", 10)
+";
+
+#[test]
+fn broken_rules_undo_everything() {
+    let case = |code: &str| format!("{SHOP}_ = ana\n{code}");
+    prints(&[
+        (&case("_ = town.settle(\"\", 1) catch e {\n    print(\"{e}\")\n    ana\n}\nprint(\"{town.owners.length} {town.shops.length} {town.changes}\")"), "RuleBroken(message: \"an owner has a name\")\n1 1 1"),
+        (&case("try ana.owner.rename(\"Al\")\nana.owner.rename(\"\") catch e { print(\"{e}\") }\nprint(ana.owner.name)"), "RuleBroken(message: \"an owner has a name\")\nAl"),
+        // Changing one entity can break the rule of another.
+        (&case("ana.grow(21) catch e { print(\"{e}\") }\nprint(\"{ana.size}\")\ntry ana.grow(20)\nana.owner.rename(\"Al\") catch e { print(\"{e}\") }\nprint(\"{ana.size} {ana.owner.name}\")"), "RuleBroken(message: \"shops fit their owner\")\n10\nRuleBroken(message: \"shops fit their owner\")\n30 Ana"),
+        (&case("ana.grow(0) catch e { print(\"{e}\") }"), "NotAllowed(message: \"`grow` is not allowed now\")"),
+        // A failed inner action is undone alone, and the outer one goes on.
+        (&case("try ana.grow_twice(2)\nprint(\"{ana.size}\")"), "14"),
+        (&case("ana.grow_twice(11) catch e { print(\"{e}\") }\nprint(\"{ana.size}\")"), "RuleBroken(message: \"shops fit their owner\")\n10"),
+        // Rules are checked once, after the outermost action.
+        (&case("print(\"{town.try_settle(\"Bo\", 5) catch false} {town.try_settle(\"\", 5) catch false}\")\nprint(\"{town.owners.length}\")"), "true false\n2"),
+        (&case("_ = try town.open_shop(ana.owner, 1)\n_ = try town.open_shop(ana.owner, 2)\n_ = town.open_shop(ana.owner, 3) catch e {\n    print(\"{e}\")\n    ana\n}\nprint(\"{ana.owner.shops.map(s => s.size)}\")"), "RuleBroken(message: \"at most 3 shops\")\n[10, 1, 2]"),
+    ].map(|(a, b): (&String, &str)| (a.as_str(), b)));
+    stops(&[(&case("try town.forget()"), "this new `Owner` was not added to its table")]);
+}
+
+#[test]
+fn removing_follows_links() {
+    let case = |code: &str| format!("{SHOP}_ = ana\n{code}");
+    prints(&[
+        (&case("town.leave(ana.owner) catch e { print(\"{e}\") }\nprint(\"{town.owners.length}\")"), "StillReferenced(message: \"a `Shop` still needs this `Owner`\")\n1"),
+        (&case("Shop! bo = try town.settle(\"Bo\", 1)\ntry ana.set_rival(bo)\ntry ana.befriend(bo)\ntry ana.befriend(ana)\ntry town.close(bo)\nprint(\"{ana.rival == none} {ana.friends.length} {town.shops.length} {bo.size}\")\nbo.grow(1) catch e { print(\"{e}\") }"), "true 1 1 1\nNotAllowed(message: \"this `Shop` was removed\")"),
+        (&case("Owner! owner = ana.owner\ntry town.leave_all(owner)\nprint(\"{town.owners.length} {town.shops.length}\")\n_ = town.open_shop(owner, 1) catch e { print(\"{e}\")\n ana }\nprint(\"{town.shops.length}\")"), "0 0\nNotAllowed(message: \"a `Shop` cannot hold a removed `Owner`\")\n0"),
+        (&case("Shop! bo = try town.open_shop(ana.owner, 3)\nprint(\"{town.shops.map(s => s.id == bo.id)} {ana == bo}\")\ntry town.close(ana)\nprint(\"{bo.owner.shops.length}\")"), "[false, true] false\n1"),
+    ].map(|(a, b): (&String, &str)| (a.as_str(), b)));
+}
+
+#[test]
+fn failed_removals_put_everything_back() {
+    let source = "
+entity Item(Int n) { Item? next
+ action link(Item other) { next = other } }
+data Full()
+store Box {
+    table Item items
+    action add(Int n) { return items.add(Item(n)) }
+    action drop_first_two() {
+        try items.remove(items[0])
+        try items.remove(items[0])
+        fail Full()
+    }
+}
+Box! box = Box.in_memory()
+Item! a = try box.add(1)
+Item! b = try box.add(2)
+Item! c = try box.add(3)
+try c.link(a)
+try a.link(b)
+box.drop_first_two() catch e { print(\"{e}\") }
+print(\"{box.items.map(i => i.n)} {c.next == a} {a.next == b}\")
+try a.link(c)
+print(\"{a.next == c}\")";
+    prints(&[(source, "Full\n[1, 2, 3] true true\ntrue")]);
+}
+
+#[test]
+fn plain_entities_and_exposed_parts() {
+    prints(&[
+        ("entity Counter(Int start) {\n    Int n = 1\n    Int total => start + n\n    func add(Int by = 1) { n += by }\n}\nCounter! c = Counter(10)\nvar! same = c\nc.add()\nsame.add(by: 5)\nprint(\"{c.n} {c.total} {c == same} {c == Counter(10)}\")", "7 17 true false"),
+        ("entity P(String name) { String loud => name.uppercase() }\nentity E(P! person) { expose person.name, person.loud }\nentity F(E! e) { expose e.loud }\nprint(\"{E(P(\"ana\")).name} {F(E(P(\"bo\"))).loud}\")", "ana BO"),
+        ("entity B(Int[] xs) {\n    func change() {\n        xs[0] = 9\n        for var x in xs { x += 1 }\n    }\n}\nB! b = B([1, 2])\nb.change()\nprint(\"{b.xs}\")", "[10, 3]"),
+    ]);
+}
+
+#[test]
+fn many_small_actions_stay_fast() {
+    let source = "
+entity Item(Int n) { rule \"positive\": n >= 0 }
+store Box {
+    table Item items
+    action add(Int n) { return items.add(Item(n)) }
+}
+Box! box = Box.in_memory()
+Int i
+while i < 5000 {
+    try box.add(i)
+    i += 1
+}
+print(\"{box.items.map(x => x.n).sum()}\")";
+    let start = std::time::Instant::now();
+    prints(&[(source, "12497500")]);
+    assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+}
+
+// ---------------------------------------------------------------- Tests
+
+#[test]
+fn test_blocks_report_what_failed() {
+    let results = tests(
+        "data A()\ndata B()\nInt f(Int n) fails A | B {\n    if n == 0 { fail A() }\n    return n\n}\n\
+         test \"a\" { assert try f(1) == 1 }\ntest \"b\" { assert try f(1) + 1 == 1 }\n\
+         test \"c\" { assert f(0) fails A }\ntest \"d\" { assert f(0) fails B }\ntest \"e\" { assert f(1) fails A }\n\
+         test \"f\" { _ = try f(0) }\ntest \"g\" { assert [1].is_empty() }",
+    );
+    let expected = [
+        "ok",
+        "8: this is not true | the left side is 2, and the right side is 1",
+        "ok",
+        "10: this was expected to fail with `B` | it failed with A",
+        "11: this was expected to fail with `A`, but it did not fail | ",
+        "12: the test failed with A | ",
+        "13: this is not true | ",
+    ];
+    assert_eq!(results, expected);
+}
+
+#[test]
+fn generated_inputs_find_the_simplest_failure() {
+    let results = tests(
+        "test \"a\" for Int x { assert x < 10 }\n\
+         test \"b\" for Int x { assert x +% 1 != Int.min or x == Int.max }\n\
+         test \"c\" for Int[] xs { assert xs.length < 3 }\n\
+         test \"d\" for String s, Bool b { assert s.is_empty() or not b }\n\
+         test \"e\" for Int x { assert x + 1 > x }\n\
+         enum T { Leaf, Node(T[] parts) }\ndata D(Money m, Date d, Float f, Map<Char, Int8> cs, (Int, Bool)? o, T t)\n\
+         test \"f\" for D x { D! y = try json.decode(json.encode(x))\n assert y == x }",
+    );
+    assert!(results[0].ends_with("it fails when x = 10; the left side is 10, and the right side is 10"), "{}", results[0]);
+    assert_eq!(results[1], "ok");
+    assert!(results[2].contains("it fails when xs = [0, 0, 0]"), "{}", results[2]);
+    assert!(results[3].contains("it fails when s = \"a\" and b = true"), "{}", results[3]);
+    assert!(results[4].contains("too large") && results[4].contains("x = 9223372036854775807"), "{}", results[4]);
+    assert_eq!(results[5], "ok");
+}

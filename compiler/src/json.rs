@@ -1,0 +1,396 @@
+//! `json.encode` and `json.decode`.
+
+use crate::check::{Program, TypeKindInfo};
+use crate::types::Ty;
+use crate::value::{Table, Value, parse_date, parse_money, parts, show_date, show_money, sized_range};
+use std::rc::Rc;
+
+pub(crate) enum Json {
+    Null,
+    Bool(bool),
+    /// Kept as written, so that nothing is rounded.
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+const MAX_DEPTH: usize = 200;
+
+fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Writes a value as JSON, or says which kind of value has no JSON form.
+pub(crate) fn encode(program: &Program, value: &Value) -> Result<String, String> {
+    let all = |items: &[Value]| -> Result<String, String> {
+        Ok(items.iter().map(|v| encode(program, v)).collect::<Result<Vec<_>, _>>()?.join(","))
+    };
+    Ok(match value {
+        Value::Void | Value::None => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Sized(_, n) => n.to_string(),
+        Value::Float(n) if n.is_finite() => format!("{n:?}"),
+        Value::Float(_) => return Err("a number that is not finite".into()),
+        // As text, because many programs read JSON numbers inexactly.
+        Value::Money(cents) => quote(&show_money(*cents)),
+        Value::Date(days) => quote(&show_date(*days)),
+        Value::Str(text) => quote(text),
+        Value::Char(c) => quote(&c.to_string()),
+        Value::List(items) | Value::Tuple(items) => format!("[{}]", all(items)?),
+        Value::Map(map) if map.entries.iter().all(|(k, _)| matches!(k, Value::Str(_))) => {
+            let mut written = Vec::new();
+            for (key, value) in &map.entries {
+                written.push(format!("{}:{}", encode(program, key)?, encode(program, value)?));
+            }
+            format!("{{{}}}", written.join(","))
+        }
+        Value::Map(map) => {
+            let mut written = Vec::new();
+            for (key, value) in &map.entries {
+                written.push(format!("[{},{}]", encode(program, key)?, encode(program, value)?));
+            }
+            format!("[{}]", written.join(","))
+        }
+        Value::Entry(entry) => format!("[{},{}]", encode(program, &entry.0)?, encode(program, &entry.1)?),
+        Value::Distinct(_, inner) => encode(program, inner)?,
+        Value::Data(id, fields) => match &program.types[*id].kind {
+            TypeKindInfo::Data(names) => object(program, names.iter().map(|n| n.name.as_str()), fields)?,
+            _ => return Err("this value".into()),
+        },
+        Value::Enum(id, variant, fields) => match &program.types[*id].kind {
+            TypeKindInfo::Enum(variants) => {
+                let (name, names) = &variants[*variant];
+                if names.is_empty() {
+                    quote(name)
+                } else {
+                    format!("{{{}:{}}}", quote(name), object(program, names.iter().map(|n| n.name.as_str()), fields)?)
+                }
+            }
+            _ => return Err("this value".into()),
+        },
+        Value::Entity(_) | Value::Id(..) => return Err("an entity".into()),
+        Value::Func(_) => return Err("a function".into()),
+    })
+}
+
+fn object<'n>(program: &Program, names: impl Iterator<Item = &'n str>, fields: &[Value]) -> Result<String, String> {
+    let mut written = Vec::new();
+    for (name, value) in names.zip(fields) {
+        written.push(format!("{}:{}", quote(name), encode(program, value)?));
+    }
+    Ok(format!("{{{}}}", written.join(",")))
+}
+
+/// Fills in a field that the text leaves out: `(type, variant, field)`.
+pub(crate) type Defaults<'d, 'a> = &'d mut dyn FnMut(usize, Option<usize>, usize) -> Option<Value<'a>>;
+
+/// Turns JSON into a value of the given type, or explains what does not fit.
+pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, defaults: Defaults<'_, 'a>) -> Result<Value<'a>, String> {
+    let wrong = |what: &str| Err(format!("expected {what}, found {}", describe(json)));
+    Ok(match (ty, json) {
+        (Ty::Optional(_), Json::Null) => Value::None,
+        (Ty::Optional(inner), _) => build(program, json, inner, defaults)?,
+        (Ty::Bool, Json::Bool(b)) => Value::Bool(*b),
+        (Ty::Int, Json::Number(text)) => match text.parse() {
+            Ok(n) => Value::Int(n),
+            Err(_) => return Err(format!("`{text}` is not an `Int`")),
+        },
+        (Ty::Sized(name), Json::Number(text)) => {
+            let (low, high) = sized_range(name);
+            match text.parse::<i128>() {
+                Ok(n) if (low..=high).contains(&n) => Value::Sized(name, n),
+                _ => return Err(format!("`{text}` does not fit in `{name}`")),
+            }
+        }
+        (Ty::Float, Json::Number(text)) => Value::Float(text.parse().map_err(|_| format!("`{text}` is not a number"))?),
+        (Ty::Money, Json::Number(text) | Json::Text(text)) => match parse_money(text) {
+            Some(cents) => Value::Money(cents),
+            None => return Err(format!("`{text}` is not an amount of money")),
+        },
+        (Ty::Date, Json::Text(text)) => match parse_date(text) {
+            Some(days) => Value::Date(days),
+            None => return Err(format!("`{text}` is not a date such as 2027-01-15")),
+        },
+        (Ty::Str, Json::Text(text)) => Value::text(text.as_str()),
+        (Ty::Char, Json::Text(text)) if text.chars().count() == 1 => Value::Char(text.chars().next().unwrap_or(' ')),
+        (Ty::List(inner), Json::List(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.push(build(program, item, inner, defaults)?);
+            }
+            Value::list(out)
+        }
+        (Ty::Tuple(types), Json::List(items)) if types.len() == items.len() => {
+            let mut out = Vec::new();
+            for (item, ty) in items.iter().zip(types) {
+                out.push(build(program, item, ty, defaults)?);
+            }
+            Value::Tuple(parts(out))
+        }
+        (Ty::Map(key, value), Json::Object(entries)) if **key == Ty::Str => {
+            let mut map = Table::default();
+            for (name, json) in entries {
+                map.set(Value::text(name.as_str()), build(program, json, value, defaults)?);
+            }
+            Value::Map(Rc::new(map))
+        }
+        // Without entries, both ways of writing a map look like this.
+        (Ty::Map(..), Json::Object(entries)) if entries.is_empty() => Value::Map(Rc::default()),
+        (Ty::Map(key, value), Json::List(items)) => {
+            let mut map = Table::default();
+            for item in items {
+                let Json::List(pair) = item else { return Err("expected a key and a value".into()) };
+                let [k, v] = pair.as_slice() else { return Err("expected a key and a value".into()) };
+                map.set(build(program, k, key, defaults)?, build(program, v, value, defaults)?);
+            }
+            Value::Map(Rc::new(map))
+        }
+        (Ty::Named(id), _) => match (&program.types[*id].kind, json) {
+            (TypeKindInfo::Distinct(base), _) => Value::Distinct(*id, Rc::new(build(program, json, base, defaults)?)),
+            (TypeKindInfo::Data(fields), Json::Object(entries)) => {
+                Value::Data(*id, parts(build_fields(program, *id, None, fields, entries, defaults)?))
+            }
+            (TypeKindInfo::Enum(variants), Json::Text(name)) => match variants.iter().position(|(n, f)| n == name && f.is_empty()) {
+                Some(i) => Value::Enum(*id, i, Rc::default()),
+                None => return Err(format!("`{}` has no variant `{name}`", program.types[*id].name)),
+            },
+            (TypeKindInfo::Enum(variants), Json::Object(entries)) => {
+                let [(name, Json::Object(entries))] = entries.as_slice() else {
+                    return wrong(&format!("a `{}`", program.types[*id].name));
+                };
+                let Some(i) = variants.iter().position(|(n, _)| n == name) else {
+                    return Err(format!("`{}` has no variant `{name}`", program.types[*id].name));
+                };
+                Value::Enum(*id, i, parts(build_fields(program, *id, Some(i), &variants[i].1, entries, defaults)?))
+            }
+            (TypeKindInfo::Entity(_) | TypeKindInfo::Trait(_), _) => {
+                return Err(format!("`{}` cannot be read from JSON", program.types[*id].name));
+            }
+            _ => return wrong(&format!("a `{}`", program.types[*id].name)),
+        },
+        (Ty::Int | Ty::Sized(_) | Ty::Float, _) => return wrong("a number"),
+        (Ty::Bool, _) => return wrong("true or false"),
+        (Ty::Str | Ty::Char | Ty::Money | Ty::Date, _) => return wrong("text"),
+        (Ty::List(_) | Ty::Tuple(_), _) => return wrong("a list"),
+        (Ty::Map(..), _) => return wrong("an object"),
+        _ => return Err("this type cannot be read from JSON".into()),
+    })
+}
+
+fn build_fields<'a>(
+    program: &Program<'a>,
+    id: usize,
+    variant: Option<usize>,
+    fields: &[crate::check::ParamInfo],
+    entries: &[(String, Json)],
+    defaults: Defaults<'_, 'a>,
+) -> Result<Vec<Value<'a>>, String> {
+    let mut out = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        out.push(match entries.iter().find(|(name, _)| *name == field.name) {
+            Some((_, json)) => build(program, json, &field.ty, defaults).map_err(|e| format!("in `{}`: {e}", field.name))?,
+            None if field.has_default => defaults(id, variant, i).ok_or("a default value failed")?,
+            None if field.ty.is_optional() => Value::None,
+            None => return Err(format!("`{}` is missing", field.name)),
+        });
+    }
+    Ok(out)
+}
+
+fn describe(json: &Json) -> &'static str {
+    match json {
+        Json::Null => "null",
+        Json::Bool(_) => "true or false",
+        Json::Number(_) => "a number",
+        Json::Text(_) => "text",
+        Json::List(_) => "a list",
+        Json::Object(_) => "an object",
+    }
+}
+
+pub(crate) fn parse(text: &str) -> Result<Json, String> {
+    let mut reader = Reader { text, pos: 0, depth: 0 };
+    let value = reader.value()?;
+    reader.space();
+    if reader.pos < text.len() {
+        return Err(reader.problem("there is more text after the end"));
+    }
+    Ok(value)
+}
+
+struct Reader<'t> {
+    text: &'t str,
+    pos: usize,
+    depth: usize,
+}
+
+impl Reader<'_> {
+    fn problem(&self, what: &str) -> String {
+        format!("{what} (line {})", self.text[..self.pos].matches('\n').count() + 1)
+    }
+    fn peek(&self) -> Option<char> {
+        self.text[self.pos..].chars().next()
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+            self.pos += 1;
+        }
+    }
+    fn eat(&mut self, part: &str) -> bool {
+        let found = self.text[self.pos..].starts_with(part);
+        if found {
+            self.pos += part.len();
+        }
+        found
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        self.space();
+        match self.peek() {
+            Some('"') => self.string().map(Json::Text),
+            Some('[' | '{') if self.depth >= MAX_DEPTH => Err(self.problem("this is nested too deeply")),
+            Some('[') => {
+                self.pos += 1;
+                self.depth += 1;
+                let mut items = Vec::new();
+                self.space();
+                if !self.eat("]") {
+                    loop {
+                        items.push(self.value()?);
+                        self.space();
+                        if self.eat("]") {
+                            break;
+                        }
+                        if !self.eat(",") {
+                            return Err(self.problem("expected `,` or `]`"));
+                        }
+                    }
+                }
+                self.depth -= 1;
+                Ok(Json::List(items))
+            }
+            Some('{') => {
+                self.pos += 1;
+                self.depth += 1;
+                let mut entries = Vec::new();
+                self.space();
+                if !self.eat("}") {
+                    loop {
+                        self.space();
+                        if self.peek() != Some('"') {
+                            return Err(self.problem("expected a name in quotes"));
+                        }
+                        let name = self.string()?;
+                        self.space();
+                        if !self.eat(":") {
+                            return Err(self.problem("expected `:`"));
+                        }
+                        entries.push((name, self.value()?));
+                        self.space();
+                        if self.eat("}") {
+                            break;
+                        }
+                        if !self.eat(",") {
+                            return Err(self.problem("expected `,` or `}`"));
+                        }
+                    }
+                }
+                self.depth -= 1;
+                Ok(Json::Object(entries))
+            }
+            Some('-' | '0'..='9') => self.number(),
+            _ if self.eat("true") => Ok(Json::Bool(true)),
+            _ if self.eat("false") => Ok(Json::Bool(false)),
+            _ if self.eat("null") => Ok(Json::Null),
+            _ => Err(self.problem("expected a value")),
+        }
+    }
+
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some('0'..='9')) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        self.eat("-");
+        let leading_zero = self.peek() == Some('0');
+        let whole = self.pos;
+        let mut good = self.digits() && !(leading_zero && self.pos > whole + 1);
+        if self.eat(".") {
+            good &= self.digits();
+        }
+        if self.eat("e") || self.eat("E") {
+            let _ = self.eat("+") || self.eat("-");
+            good &= self.digits();
+        }
+        if good { Ok(Json::Number(self.text[start..self.pos].into())) } else { Err(self.problem("this number is not valid")) }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else { return Err(self.problem("this text has no closing quote")) };
+            self.pos += c.len_utf8();
+            match c {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(c) = self.peek() else { continue };
+                    self.pos += c.len_utf8();
+                    out.push(match c {
+                        '"' | '\\' | '/' => c,
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'b' => '\u{8}',
+                        'f' => '\u{c}',
+                        'u' => self.unicode()?,
+                        _ => return Err(self.problem("unknown escape")),
+                    });
+                }
+                c if (c as u32) < 32 => return Err(self.problem("a line break or control character inside text")),
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn unicode(&mut self) -> Result<char, String> {
+        let high = self.hex()?;
+        let code = if (0xD800..0xDC00).contains(&high) && self.eat("\\u") {
+            let low = self.hex()?;
+            if !(0xDC00..0xE000).contains(&low) {
+                return Err(self.problem("unknown character"));
+            }
+            0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+        } else {
+            high
+        };
+        char::from_u32(code).ok_or_else(|| self.problem("unknown character"))
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        let digits = self.text.get(self.pos..self.pos + 4).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(digits) = digits else { return Err(self.problem("expected four hexadecimal digits")) };
+        self.pos += 4;
+        u32::from_str_radix(digits, 16).map_err(|e| e.to_string())
+    }
+}

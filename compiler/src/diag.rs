@@ -1,7 +1,7 @@
 //! Error messages and how they are shown.
 
 /// A range of bytes in the source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: usize,
     pub end: usize,

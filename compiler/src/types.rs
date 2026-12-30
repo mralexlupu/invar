@@ -1,6 +1,6 @@
 //! What a type is once names have been looked up.
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int,
     /// `Int32`, `UInt8` and so on.

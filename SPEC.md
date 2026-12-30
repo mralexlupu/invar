@@ -1,7 +1,7 @@
 # Invar: draft specification 0.3
 
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
-The name is a working name until a trademark check is done. So far a parser and most of the type checker exist.
+The name is a working name until a trademark check is done. So far a parser, most of the type checker and an interpreter exist.
 
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
@@ -64,7 +64,7 @@ The name is a working name until a trademark check is done. So far a parser and 
 - `Date` is a calendar date: `Date(2027, 1, 15)`. `Date.today()` reads the clock.
 - Number literals take the type the context expects, including `Money`.
 - No other implicit conversions and no truthiness. Conversions that can fail return an optional.
-- Integer overflow panics. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
+- Integer overflow and dividing by zero panic. Whole-number division drops the remainder: `-7 / 2` is `-3`. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
 - Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
 - A `Char` is written `'a'`.
 - Strings are immutable and interpolate: `"Hello {name}"`. A literal brace is `\{`.
@@ -196,7 +196,9 @@ entity Invoice(Customer! customer) {
   - a required link from a stored entity blocks removal with `StillReferenced`;
   - an optional link becomes `none`;
   - a list of entities drops it.
-- A removed entity that is still held elsewhere can be read, but its actions fail with `NotAllowed`.
+- A link from an entity that is in no table, such as a window's, never blocks removal.
+- A removed entity that is still held elsewhere can be read, but its actions fail with `NotAllowed`. So does an action
+  that would leave a stored entity linked to a removed one. A removed entity cannot be added again.
 
 ### Checking rules
 - After an action, only the rules it may have affected are checked. The compiler lists the fields each rule reads, and

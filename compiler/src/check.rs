@@ -14,7 +14,7 @@ const LATER_TYPES: &[&str] =
     &["Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic"];
 const LATER_NAMES: &[&str] = &["ui", "hash", "channel", "same"];
 const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open"];
-const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env")];
+pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env")];
 
 pub struct Report {
     pub errors: Vec<Diag>,
@@ -22,7 +22,29 @@ pub struct Report {
     pub skipped: Vec<String>,
 }
 
-pub fn check(file: &File) -> Report {
+/// What the interpreter needs to know about a checked file.
+pub(crate) struct Program<'a> {
+    pub types: Vec<TypeInfo<'a>>,
+    pub type_names: HashMap<String, Option<usize>>,
+    pub functions: Vec<FunctionInfo<'a>>,
+    pub function_names: HashMap<String, usize>,
+    pub attached: Vec<Attached<'a>>,
+    /// The type of each literal, shortened variant, written type and library call, by its place in the source.
+    pub notes: HashMap<Span, Ty>,
+    /// What each name found on a type's own list of functions, by the place of the name.
+    pub targets: HashMap<Span, Target<'a>>,
+}
+
+pub(crate) enum Target<'a> {
+    /// A function or computed property attached to this type.
+    Attached(Ty),
+    /// A trait's function, so the value decides which one runs.
+    Trait(&'a Function),
+    /// `add` or `remove` on a table.
+    Table,
+}
+
+pub(crate) fn check(file: &File) -> (Report, Program<'_>) {
     let mut checker = Checker::new();
     checker.file(file);
     let mut errors = checker.errors;
@@ -30,7 +52,8 @@ pub fn check(file: &File) -> Report {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    Report { errors, skipped: checker.skipped }
+    let Checker { types, type_names, functions, function_names, attached, notes, targets, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names, functions, function_names, attached, notes, targets })
 }
 
 fn prelude() -> &'static File {
@@ -42,71 +65,71 @@ fn prelude() -> &'static File {
     })
 }
 
-fn library(group: &str, name: &str) -> Option<&'static Function> {
+pub(crate) fn library(group: &str, name: &str) -> Option<&'static Function> {
     prelude().items.iter().find_map(|item| match &item.kind {
         ItemKind::Trait { name: n, functions } if n.text == group => functions.iter().find(|f| f.name.text == name),
         _ => None,
     })
 }
 
-fn has_attribute(function: &Function, name: &str) -> bool {
+pub(crate) fn has_attribute(function: &Function, name: &str) -> bool {
     function.attributes.iter().any(|a| a.text == name)
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Bound {
+pub(crate) enum Bound {
     Eq,
     Hash,
     Ord,
     Trait(usize),
 }
 
-type Generics = Vec<(String, Vec<Bound>)>;
+pub(crate) type Generics = Vec<(String, Vec<Bound>)>;
 
 #[derive(Clone, Debug)]
-struct ParamInfo {
-    name: String,
-    ty: Ty,
-    has_default: bool,
+pub(crate) struct ParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub has_default: bool,
 }
 
 /// What a caller needs to know about a function.
 #[derive(Clone, Debug)]
-struct Signature {
-    name: String,
-    generics: Generics,
-    params: Vec<ParamInfo>,
-    result: Ty,
-    fails: Vec<Ty>,
+pub(crate) struct Signature {
+    pub name: String,
+    pub generics: Generics,
+    pub params: Vec<ParamInfo>,
+    pub result: Ty,
+    pub fails: Vec<Ty>,
     /// Library functions pass on the errors of closures given to them.
-    passes_errors: bool,
+    pub passes_errors: bool,
 }
 
-struct FunctionInfo<'a> {
-    decl: &'a Function,
-    public: bool,
-    owner: Option<Ty>,
-    foreign: bool,
+pub(crate) struct FunctionInfo<'a> {
+    pub decl: &'a Function,
+    pub public: bool,
+    pub owner: Option<Ty>,
+    pub foreign: bool,
     /// Implements a trait, so its parameters are fixed and may go unused.
-    in_trait: bool,
+    pub in_trait: bool,
     /// For an action: its `when`, and the place of that condition in the list of effects.
-    action: Option<(Option<&'a Expr>, usize)>,
-    signature: Option<Signature>,
+    pub action: Option<(Option<&'a Expr>, usize)>,
+    pub signature: Option<Signature>,
     /// Known before the body is checked, unlike the rest of an inferred signature.
-    params: Vec<ParamInfo>,
-    state: State,
+    pub params: Vec<ParamInfo>,
+    pub state: State,
     /// Its place in the list of effects.
-    node: usize,
+    pub node: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum State {
+pub(crate) enum State {
     Waiting,
     Checking,
     Done,
 }
 
-enum TypeKindInfo<'a> {
+pub(crate) enum TypeKindInfo<'a> {
     Data(Vec<ParamInfo>),
     Enum(Vec<(String, Vec<ParamInfo>)>),
     Distinct(Ty),
@@ -116,24 +139,24 @@ enum TypeKindInfo<'a> {
 
 /// An entity, or a store, which is an entity that holds tables.
 #[derive(Clone, Default)]
-struct EntityInfo {
-    is_store: bool,
-    has_rules: bool,
-    in_table: bool,
+pub(crate) struct EntityInfo {
+    pub is_store: bool,
+    pub has_rules: bool,
+    pub in_table: bool,
     /// From the header; needed to create one.
-    header: Vec<ParamInfo>,
-    fields: Vec<Field>,
+    pub header: Vec<ParamInfo>,
+    pub fields: Vec<Field>,
     /// Tables, `many ... by` and exposed parts. Each can only be read.
-    views: Vec<(String, Ty)>,
+    pub views: Vec<(String, Ty)>,
     /// The entity type each table holds.
-    tables: Vec<(String, usize)>,
+    pub tables: Vec<(String, usize)>,
 }
 
 #[derive(Clone)]
-struct Field {
-    name: String,
-    ty: Ty,
-    constant: bool,
+pub(crate) struct Field {
+    pub name: String,
+    pub ty: Ty,
+    pub constant: bool,
 }
 
 impl EntityInfo {
@@ -143,24 +166,24 @@ impl EntityInfo {
     }
 }
 
-struct TypeInfo<'a> {
-    name: String,
-    kind: TypeKindInfo<'a>,
+pub(crate) struct TypeInfo<'a> {
+    pub name: String,
+    pub kind: TypeKindInfo<'a>,
 }
 
-struct Computed<'a> {
-    name: &'a Name,
-    ty: Ty,
-    value: &'a Expr,
-    node: usize,
+pub(crate) struct Computed<'a> {
+    pub name: &'a Name,
+    pub ty: Ty,
+    pub value: &'a Expr,
+    pub node: usize,
 }
 
 /// Functions, computed properties and traits that belong to a type.
-struct Attached<'a> {
-    ty: Ty,
-    traits: Vec<(usize, Span)>,
-    computed: Vec<Computed<'a>>,
-    functions: Vec<usize>,
+pub(crate) struct Attached<'a> {
+    pub ty: Ty,
+    pub traits: Vec<(usize, Span)>,
+    pub computed: Vec<Computed<'a>>,
+    pub functions: Vec<usize>,
 }
 
 /// What a function changes or calls, for working out purity at the end.
@@ -251,6 +274,8 @@ struct Checker<'a> {
     must_be_undoable: Vec<(usize, Span, String)>,
     /// Names declared by the entry file's statements, to explain why functions cannot see them.
     top_names: HashSet<String>,
+    notes: HashMap<Span, Ty>,
+    targets: HashMap<Span, Target<'a>>,
     body: Body,
 }
 
@@ -278,6 +303,8 @@ impl<'a> Checker<'a> {
             must_be_pure: Vec::new(),
             must_be_undoable: Vec::new(),
             top_names: HashSet::new(),
+            notes: HashMap::new(),
+            targets: HashMap::new(),
             body: Body::default(),
         };
         for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced"] {
@@ -770,6 +797,12 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ Looking up types
 
     fn resolve(&mut self, ty: &Type) -> Ty {
+        let found = self.resolve_inner(ty);
+        self.notes.insert(ty.span, found.clone());
+        found
+    }
+
+    fn resolve_inner(&mut self, ty: &Type) -> Ty {
         match &ty.kind {
             TypeKind::List(inner) => {
                 let element = self.element(inner, "a list");
@@ -1182,6 +1215,17 @@ impl<'a> Checker<'a> {
 
     /// The signature of a function that has no body, from a trait or the library.
     fn bare_signature(&mut self, function: &Function, library: bool) -> Signature {
+        if library {
+            // Places in the prelude mean nothing in the user's file.
+            let notes = std::mem::take(&mut self.notes);
+            let signature = self.bare_signature_inner(function, true);
+            self.notes = notes;
+            return signature;
+        }
+        self.bare_signature_inner(function, false)
+    }
+
+    fn bare_signature_inner(&mut self, function: &Function, library: bool) -> Signature {
         let outer = self.body.generics.clone();
         if library {
             // The parameters of the receiving type, such as `T` of a list.
@@ -1298,6 +1342,7 @@ impl<'a> Checker<'a> {
                         self.error_help(function.name.span, "a trait function states its result", "replace `func` with the type, or `void`");
                     }
                     self.bare_signature(function, false);
+                    self.check_defaults(node, &function.params);
                 }
             }
             ItemKind::Test { inputs, body, .. } => self.fresh_body(node, None, None, |c| {
@@ -1700,7 +1745,8 @@ impl<'a> Checker<'a> {
                 ExprKind::Index { object, .. } if matches!(self.silent(object), Ty::Map(..)) => ty.clone().optional(),
                 _ => ty.clone(),
             };
-            let right = self.expr(value, Some(current.present()));
+            let scales = matches!(op, BinaryOp::Mul | BinaryOp::Div) && *current.present() == Ty::Money;
+            let right = self.expr(value, Some(if scales { &Ty::Int } else { current.present() }));
             self.arithmetic(op, &current, &right, place.span, value.span)
         };
         if let ExprKind::Name(name) = &place.kind {
@@ -2211,10 +2257,23 @@ impl<'a> Checker<'a> {
 
     /// Works out the type of an expression. `expected` guides literals; it is not enforced here.
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let ty = self.expr_inner(expr, expected);
+        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
+            self.notes.insert(expr.span, ty.clone());
+        }
+        ty
+    }
+
+    fn expr_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(text) => self.whole_number(text, false, expected, span),
-            ExprKind::Float(_) if expected.map(Ty::present) == Some(&Ty::Money) => Ty::Money,
+            ExprKind::Float(text) if expected.map(Ty::present) == Some(&Ty::Money) => {
+                if text.split_once('.').is_some_and(|(_, cents)| cents.len() > 2) {
+                    self.error(span, "money has at most two decimals");
+                }
+                Ty::Money
+            }
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Char(_) => Ty::Char,
             ExprKind::Bool(_) => Ty::Bool,
@@ -2313,11 +2372,13 @@ impl<'a> Checker<'a> {
                     c.body.left = false;
                     c.scoped(|c| {
                         c.declare(error, error_type, Kind::Constant);
-                        if ty == Ty::Void {
+                        // A call that always fails has no value either, but the block may supply one.
+                        let gives_value = matches!(body.stmts.last(), Some(Stmt { kind: StmtKind::Expr(_), .. }));
+                        if ty == Ty::Void || (ty == Ty::Never && !gives_value) {
                             c.block(body);
                             return Ty::Void;
                         }
-                        c.value_block(body, Some(expected.unwrap_or(&ty)))
+                        c.value_block(body, expected.or((ty != Ty::Never).then_some(&ty)))
                     })
                 });
                 self.join(&ty, &result).unwrap_or(ty)
@@ -2470,6 +2531,7 @@ impl<'a> Checker<'a> {
             match self.member(&this, name) {
                 Found::Nothing | Found::Library(..) => {}
                 found => {
+                    self.remember(&this, &found, span);
                     if let Found::Value { computed: true, .. } = found {
                         self.uses_computed(&this, name, span);
                     }
@@ -2546,6 +2608,7 @@ impl<'a> Checker<'a> {
                     param.ty = param.ty.fill(&known);
                 }
                 signature.result = signature.result.fill(&known);
+                self.notes.insert(span, signature.result.clone());
                 signature
             }
         };
@@ -2582,6 +2645,7 @@ impl<'a> Checker<'a> {
         };
         match self.variant(&ty, name) {
             Some((_, fields)) => {
+                self.notes.insert(expr.span, ty.clone());
                 self.build(&name.text, fields, args, expr.span);
                 ty
             }
@@ -3021,6 +3085,7 @@ impl<'a> Checker<'a> {
                     return (Ty::Unknown, stops);
                 }
                 let found = self.member(&ty, &name.text);
+                self.remember(&ty, &found, name.span);
                 match &found {
                     Found::Nothing => {
                         self.no_member(&ty, name);
@@ -3062,6 +3127,16 @@ impl<'a> Checker<'a> {
             ExprKind::Call { function, types, args } => self.call_expr(function, types, args, expr.span, expected),
             _ => (self.expr(expr, None), false),
         }
+    }
+
+    fn remember(&mut self, ty: &Ty, found: &Found<'a>, span: Span) {
+        let target = match found {
+            Found::TraitFunction(function) => Target::Trait(function),
+            Found::Function(id) if self.functions[*id].owner.is_some() => Target::Attached(ty.clone()),
+            Found::Value { computed: true, .. } => Target::Attached(ty.clone()),
+            _ => return,
+        };
+        self.targets.insert(span, target);
     }
 
     fn uses_computed(&mut self, ty: &Ty, name: &str, span: Span) {
@@ -3126,7 +3201,9 @@ impl<'a> Checker<'a> {
                 self.impure(span, format!("uses `{first}.{}`", name.text));
             }
             let signature = self.bare_signature(function, true);
-            return Some(self.call(signature, Known::new(), types, args, span, expected));
+            let ty = self.call(signature, Known::new(), types, args, span, expected);
+            self.notes.insert(name.span, ty.clone());
+            return Some(ty);
         }
         if let Some(Some(id)) = self.type_names.get(first).copied()
             && self.entity(id).is_some_and(|e| e.is_store)
@@ -3222,6 +3299,9 @@ impl<'a> Checker<'a> {
                     },
                 };
                 if !matches!(found, Found::Nothing) {
+                    if let Some(this) = self.body.this.clone() {
+                        self.remember(&this, &found, function.span);
+                    }
                     return (self.call_found(found, name, types, args, span, expected), false);
                 }
             }
@@ -3239,6 +3319,7 @@ impl<'a> Checker<'a> {
                     return (Ty::Unknown, stops);
                 }
                 let found = self.member(&ty, &name.text);
+                self.remember(&ty, &found, name.span);
                 match &found {
                     Found::Nothing => {
                         self.quiet_args(args);
@@ -3267,7 +3348,12 @@ impl<'a> Checker<'a> {
                     }
                     _ => {}
                 }
-                return (self.call_found(found, &name.text, types, args, span, expected), stops);
+                let is_library = matches!(found, Found::Library(..));
+                let ty = self.call_found(found, &name.text, types, args, span, expected);
+                if is_library {
+                    self.notes.insert(name.span, ty.clone());
+                }
+                return (ty, stops);
             }
             _ => {}
         }
@@ -3296,6 +3382,7 @@ impl<'a> Checker<'a> {
             return Some(Ty::Unknown);
         }
         self.changes(span, format!("changes `{table}`"));
+        self.targets.insert(name.span, Target::Table);
         let removes = name.text == "remove";
         let still_used = Ty::Named(self.type_names["StillReferenced"].expect("a built-in type"));
         let signature = Signature {
@@ -3673,7 +3760,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
     }
 }
 
-fn is_real_date(year: u32, month: u32, day: u32) -> bool {
+pub(crate) fn is_real_date(year: u32, month: u32, day: u32) -> bool {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days = match month {
         2 => 28 + u32::from(leap),
