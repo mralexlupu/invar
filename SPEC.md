@@ -88,6 +88,20 @@ The name is a working name until a trademark check is done. So far a parser, mos
 
 - There is no inheritance. Model roles as relationships: an `Employee` has a `person`.
 
+### Objects and references
+- Every value is an object, including numbers, and every type can have members.
+- Names, fields, arguments and results hold references to objects. Assigning or passing one never copies the object.
+- An argument refers to the caller's object, so calling an action on an entity parameter changes the caller's entity.
+  A parameter is constant, so a function cannot make the caller's variable refer to something else.
+- There are no pointers: no address-of, no dereference and no pointer arithmetic. `Pointer` is only a handle for C code.
+- Each object counts the references to it and is freed when the last one goes.
+- The compiler may store small immutable values, such as `Int` and `Bool`, directly and without a counter. A program
+  cannot tell the difference, because they never change and have no identity.
+- Objects that refer to each other in a circle never reach zero. A small collector finds and frees these, some time after
+  they are last used. It looks only at objects that can be part of a circle, such as entities and closures, and never at
+  text, numbers or plain `data`.
+- So a program never manages memory. Files and other resources are closed with `use` or `defer`, not by freeing an object.
+
 ### data and enum
 - `data Payment(Money amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
   default: `data Todo(String text, Bool done = false)`.
@@ -296,6 +310,8 @@ store Books version 3 {
   and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
 - `Mutex<T>` requires a sendable `T`.
+- An entity's counter is used by one domain only, so it needs no locking. Objects shared between domains count atomically.
+- Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.
 - Whether a function can suspend is inferred. For a `pub` function it is part of the module's recorded interface.
 
@@ -326,7 +342,8 @@ The compiler warns when a field is assigned a value computed from what it held b
 - After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched
   by position unless they have a `key:`.
 - The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.
-- The garbage collector must be concurrent. Provisional goal: pauses under 2 ms with a 500 MB heap.
+- Freeing memory must not hold up a window: the circle collector works in small steps or while the program is idle, and
+  a very large structure is freed in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
 
 ## 10. Tests
 - `test "name" { ... }` runs once. `test "name" for Int x, Int y { ... }` runs with many generated inputs and reports
@@ -399,6 +416,9 @@ A single file outside a package needs no declaration.
 - **Declaring by assignment (`x = 5`):** it could not be told apart from changing `x`.
 - **Pipelines, list comprehensions, separate mutable collections:** existing features already cover them.
 - **Checked moves between domains:** they would bring in ownership rules. `freeze` covers the common case.
+- **`weak` references:** a weak link can become empty at any time, so a required link could not be one, and forgetting to
+  write `weak` would leak memory. The circle collector needs nothing from the programmer.
+- **A full garbage collector:** it would have to run alongside the program to avoid pauses, and usually uses more memory.
 - **Loading entities on demand:** it would hide disk reads inside pure functions and views.
 - **Deferred:** units of measure, compile-time evaluation, query syntax.
 
