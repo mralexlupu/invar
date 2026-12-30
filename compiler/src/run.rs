@@ -2,6 +2,7 @@
 //!
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
+mod stores;
 mod windows;
 
 use crate::ast::*;
@@ -12,6 +13,7 @@ use crate::value::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::rc::{Rc, Weak};
+use stores::SavedStore;
 use windows::Window;
 
 /// How much stack a program may use. The thread has more, for the interpreter's own needs.
@@ -133,6 +135,7 @@ pub(crate) struct Machine<'a, 'o> {
     /// Views by the type they belong to and their name, which is empty for an entity's main view.
     views: HashMap<(Option<usize>, &'a str), &'a View>,
     window: Window<'a>,
+    saved: Vec<SavedStore<'a>>,
     next_id: u64,
     stack_base: usize,
 }
@@ -168,6 +171,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             marks: Vec::new(),
             views: program.views.iter().map(|v| ((v.owner, v.name()), v.decl)).collect(),
             window: Window::new(link),
+            saved: Vec::new(),
             next_id: 1,
             stack_base: stack_address(),
         };
@@ -197,6 +201,8 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     /// Forgets everything a test did.
     pub fn reset(&mut self) {
+        // This also saves and closes them.
+        self.saved.clear();
         self.stores.clear();
         self.entities.clear();
         self.wide.clear();
@@ -1013,9 +1019,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                     self.create(id, Vec::new(), span).map(Some)
                 }
                 TypeKindInfo::Entity(info) if info.is_store => {
-                    let message = format!("`{first}.open` cannot run yet, because saving to disk does not exist yet");
-                    let help = format!("`{first}.in_memory()` works, but keeps nothing when the program ends");
-                    Err(Stop::Crash(Box::new(Diag::new(span, message).help(help))))
+                    let [arg] = list else { return unsupported(span, "this") };
+                    let Value::Str(path) = self.expr(&arg.value, env)? else { return unsupported(span, "this") };
+                    self.open_store(id, &path, span).map(Some)
                 }
                 // A constant may be a single capital, like a type.
                 _ => Ok(None),
@@ -1157,6 +1163,12 @@ impl<'a, 'o> Machine<'a, 'o> {
                     return self.table_call(object, name.text == "add", args, span, env).map(Some);
                 }
                 let Some(value) = self.receiver(object, *optional, env)? else { return Ok(None) };
+                if name.text == "saved"
+                    && let Value::Entity(store) = &value
+                    && matches!(&self.program.types[store.ty].kind, TypeKindInfo::Entity(info) if info.is_store)
+                {
+                    return self.wait_until_saved(store).map(Some);
+                }
                 if let Some((id, promised)) = self.target(&value, &name.text, name.span)? {
                     return self.call_with(id, Some(value), promised, args, span, env).map(Some);
                 }
@@ -1341,11 +1353,7 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     fn create(&mut self, id: usize, mut fields: Vec<Value<'a>>, span: Span) -> Eval<'a> {
         for i in 0..self.shapes.get(&id).map_or(0, |s| s.body.len()) {
-            let (ty, value) = self.shapes[&id].body[i];
-            fields.push(match value {
-                Some(value) => self.expr(value, &mut Env::default())?,
-                None => self.default_value(ty)?,
-            });
+            fields.push(self.starting_value(id, i)?);
         }
         let TypeKindInfo::Entity(info) = &self.program.types[id].kind else { return unsupported(span, "this") };
         let entity = Rc::new(Entity {
@@ -1355,9 +1363,11 @@ impl<'a, 'o> Machine<'a, 'o> {
             tables: vec![Rc::default(); info.tables.len()].into(),
             stored: info.is_store.into(),
             removed: false.into(),
+            owner: 0.into(),
         });
         self.next_id += 1;
         if info.is_store {
+            entity.owner.set(key(&entity));
             self.stores.retain(|s| s.strong_count() > 0);
             self.stores.push(Rc::downgrade(&entity));
         }
@@ -1379,6 +1389,15 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
         }
         Ok(Value::Entity(entity))
+    }
+
+    /// What a field in an entity's body starts with.
+    fn starting_value(&mut self, id: usize, i: usize) -> Eval<'a> {
+        let (ty, value) = self.shapes[&id].body[i];
+        match value {
+            Some(value) => self.expr(value, &mut Env::default()),
+            None => self.default_value(ty),
+        }
     }
 
     /// Notes the value a field had before the running action changed it.
@@ -1411,6 +1430,12 @@ impl<'a, 'o> Machine<'a, 'o> {
         {
             result = self.failure(error, message);
         }
+        if result.is_ok() && self.marks.len() == 1 && !self.saved.is_empty() {
+            match self.batches() {
+                Ok(batches) => self.send(batches),
+                Err(problem) => result = self.failure("NotAllowed", problem),
+            }
+        }
         match result {
             // The program ends, so there is nothing to undo.
             Err(Stop::Crash(_)) => return result,
@@ -1437,6 +1462,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                         items.remove(i);
                     }
                     item.stored.set(false);
+                    item.owner.set(0);
                 }
                 Some(Change::Removed(store, table, index, item)) => {
                     Rc::make_mut(&mut store.tables.borrow_mut()[table]).insert(index, Value::Entity(item.clone()));
@@ -1496,6 +1522,16 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let message = format!("a `{}` cannot hold a removed `{}`", name(entity.ty), removed.map_or("entity", |id| name(id)));
                 return Ok(Err(("NotAllowed", message)));
             }
+            let mut foreign = None;
+            let mut is_foreign = |e: &Rc<Entity<'a>>| {
+                foreign = (e.owner.get() != 0 && e.owner.get() != entity.owner.get()).then_some(e.ty);
+                foreign.is_some()
+            };
+            if entity.stored.get() && entity.fields.borrow().iter().any(|v| any_entity(v, &mut is_foreign)) {
+                let name = |id: usize| &self.program.types[id].name;
+                let message = format!("a `{}` cannot hold a `{}` of another store", name(entity.ty), foreign.map_or("entity", |id| name(id)));
+                return Ok(Err(("NotAllowed", message)));
+            }
             let (broken, reads_others) = self.broken_rule(&entity)?;
             if let Some(text) = broken {
                 return Ok(Err(("RuleBroken", text.into())));
@@ -1549,6 +1585,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             Rc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
             item.stored.set(true);
+            item.owner.set(key(&store));
             self.log.push(Change::Added(store.clone(), table, item.clone()));
             return Ok(value);
         }

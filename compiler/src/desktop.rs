@@ -23,6 +23,8 @@ const TEXT_SIZE: f32 = 14.5;
 const HEADING_SIZE: f32 = 21.0;
 /// How often to tell the program that time passes, so that dates stay right.
 const REFRESH: Duration = Duration::from_secs(60);
+/// The first time comes soon after an event, because by then a save may have failed.
+const SETTLE: Duration = Duration::from_secs(1);
 
 pub struct Desktop;
 
@@ -85,6 +87,8 @@ struct App<'s> {
     laid_out: Option<Vec2>,
     is_sized: bool,
     refreshed: Instant,
+    /// How long to wait before the next refresh.
+    pause: Duration,
 }
 
 impl eframe::App for App<'_> {
@@ -98,7 +102,7 @@ impl eframe::App for App<'_> {
 
 impl<'s> App<'s> {
     fn new(session: &'s mut Session, ask: fn(Ask) -> Answer) -> Self {
-        App { session, ask, layout: Layout::default(), laid_out: None, is_sized: false, refreshed: Instant::now() }
+        App { session, ask, layout: Layout::default(), laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -129,10 +133,11 @@ impl<'s> App<'s> {
                     events.push(Event::Refresh);
                 }
             }
-            None if self.refreshed.elapsed() >= REFRESH => events.push(Event::Refresh),
-            None => ctx.request_repaint_after(REFRESH),
+            None if self.refreshed.elapsed() >= self.pause => events.push(Event::Refresh),
+            None => ctx.request_repaint_after(self.pause.saturating_sub(self.refreshed.elapsed())),
         }
         for event in events {
+            self.pause = if event == Event::Refresh { REFRESH } else { SETTLE };
             let ask = self.ask;
             if !self.session.send(event, &mut |question| ask(question)) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

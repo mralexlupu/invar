@@ -1,10 +1,9 @@
 //! The functions of the standard library.
 
 use crate::ast::BinaryOp;
-use crate::check::Program;
 use crate::diag::Span;
 use crate::json;
-use crate::run::{Eval, Machine, Stop, arithmetic, crash};
+use crate::run::{Eval, Machine, arithmetic, crash};
 use crate::types::Ty;
 use crate::value::*;
 use std::cmp::Ordering;
@@ -191,20 +190,13 @@ impl<'a> Machine<'a, '_> {
         let Some(ty) = ty.filter(|t| !t.any(&mut |t| matches!(t, Ty::Param(_) | Ty::Unknown))) else {
             return crash(span, "`json.decode` cannot run here, because the type to read is not known");
         };
-        let program: &'a Program<'a> = self.program;
         let json = match json::parse(text) {
             Ok(json) => json,
             Err(problem) => return self.failure("JsonError", problem),
         };
-        // A default value is Invar code, so it can crash.
-        let mut stopped: Option<Stop<'a>> = None;
-        let result = json::build(program, &json, ty, &mut |id, variant, field| {
-            self.header_default(id, variant, field).map_err(|stop| stopped = Some(stop)).ok()
-        });
-        match (stopped, result) {
-            (Some(stop), _) => Err(stop),
-            (None, Ok(value)) => Ok(value),
-            (None, Err(problem)) => self.failure("JsonError", problem),
+        match self.read_json(&json, ty, None)? {
+            Ok(value) => Ok(value),
+            Err(problem) => self.failure("JsonError", problem),
         }
     }
 }

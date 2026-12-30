@@ -239,6 +239,9 @@ fn an_idle_window_rests() {
         assert!(robot.rest > Duration::from_secs(1), "{:?}: {:?}", robot.rest, robot.ctx.repaint_causes());
         robot.click("a");
         robot.time += 5.0;
+        // Someone who stops using the window is noticed after a while.
+        assert_eq!(robot.app.pause, SETTLE);
+        robot.app.refreshed -= SETTLE;
         robot.wait();
         assert!(robot.rest > Duration::from_secs(1), "{:?}: {:?}", robot.rest, robot.ctx.repaint_causes());
     });

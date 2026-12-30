@@ -603,3 +603,22 @@ fn views() {
         ("var! x = Text(\"a\")\nprint(\"{x}\")", "`Text` is a widget, not a value"),
     ]);
 }
+
+#[test]
+fn saved_stores() {
+    let open = |types: &str, parts: &str| format!("{types}\nstore S {{\n{parts}\n}}\nS! s = try S.open(\"a\")\nprint(\"{{s.id}}\")");
+    accepts(&[
+        &open("entity A(A? other, Id<A>? id_of)", "    table A as\n    A? best"),
+        "store S { }\nvoid f(S s) fails IoError { try s.saved() }",
+        "entity A(() => Int f)\nstore S { table A as }\nS! s = S.in_memory()\nprint(\"{s.id}\")",
+    ]);
+    rejects(&[
+        (&open("entity A(() => Int f)", "    table A as"), "`A.f` cannot be saved, because it holds a function"),
+        (&open("entity A(Int n)\ndata D(A a)", "    D[] ds"), "`D.a` cannot be saved, because `A` is in no table of `S`"),
+        (&open("trait T { pure Int f() }\nentity A(T t)", "    table A as"), "`A.t` cannot be saved, because `T` can be any type"),
+        (&open("entity A(Int nr, Int nR)", "    table A as"), "`nr` and `nR` differ only in capitals"),
+        ("store S { }\nfunc f(S s) { s.saved() }", "this can fail with `IoError`"),
+        ("store S {\n    Int saved\n}", "every store already has `saved`"),
+        ("store S {\n    action a() { try self.saved() }\n}", "cannot be undone"),
+    ]);
+}

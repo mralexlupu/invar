@@ -9,3 +9,4 @@ publish = false
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }

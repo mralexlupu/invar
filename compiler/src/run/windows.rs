@@ -136,6 +136,7 @@ impl<'a> Machine<'a, '_> {
                 },
                 Some(Reply::Answer(_)) => None,
             };
+            let error = error.or_else(|| self.save_problem());
             message = Message::Show(Screen { root: self.draw(shown, span)?, error });
         }
     }

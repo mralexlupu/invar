@@ -2,8 +2,10 @@
 //! It also covers entities, actions, rules, stores and views. Parallel code and imports are recorded as
 //! skipped, never silently accepted.
 
+mod saving;
 mod views;
 
+pub(crate) use saving::{describe_types, saved_types};
 pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 
 use crate::ast::{Body as Body_, *};
@@ -350,35 +352,7 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ Writing types
 
     fn show(&self, ty: &Ty) -> String {
-        let list = |ts: &[Ty], sep: &str| ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(sep);
-        match ty {
-            Ty::Int => "Int".into(),
-            Ty::Sized(name) => name.to_string(),
-            Ty::Float => "Float".into(),
-            Ty::Bool => "Bool".into(),
-            Ty::Str => "String".into(),
-            Ty::Char => "Char".into(),
-            Ty::Money => "Money".into(),
-            Ty::Date => "Date".into(),
-            Ty::Id(id) => format!("Id<{}>", self.types[*id].name),
-            Ty::Void => "void".into(),
-            Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", self.show(t)),
-            Ty::List(t) => format!("{}[]", self.show(t)),
-            Ty::Map(k, v) => format!("Map<{}, {}>", self.show(k), self.show(v)),
-            Ty::Entry(k, v) => format!("Entry<{}, {}>", self.show(k), self.show(v)),
-            Ty::Optional(t) => format!("{}?", self.show(t)),
-            Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
-            Ty::Func { params, result, fails } => {
-                let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
-                format!("({}) => {}{fails}", list(params, ", "), self.show(result))
-            }
-            Ty::Named(id) => self.types[*id].name.clone(),
-            Ty::Param(name) => name.clone(),
-            Ty::Errors(ts) => list(ts, " | "),
-            Ty::None => "none".into(),
-            Ty::Never => "nothing".into(),
-            Ty::Unknown => "unknown".into(),
-        }
+        show_type(&self.types, ty)
     }
     fn show_all(&self, types: &[Ty]) -> String {
         types.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(" | ")
@@ -511,6 +485,10 @@ impl<'a> Checker<'a> {
             self.error_help(param.name.span, "every entity already has an `id`", "choose another name");
         }
         taken.insert("id".into());
+        let is_store = self.type_id(name).and_then(|id| self.entity(id)).is_some_and(|e| e.is_store);
+        if is_store {
+            taken.insert("saved".into());
+        }
         for member in members {
             let name = match &member.kind {
                 MemberKind::Field { ty, constant, name, value } => {
@@ -540,7 +518,7 @@ impl<'a> Checker<'a> {
                 MemberKind::Rule { .. } => continue,
             };
             if !taken.insert(name.text.clone()) {
-                let message = if name.text == "id" { "every entity already has an `id`".into() } else { format!("`{}` is declared twice", name.text) };
+                let message = if name.text == "id" { "every entity already has an `id`".into() } else if is_store && name.text == "saved" { "every store already has `saved`".into() } else { format!("`{}` is declared twice", name.text) };
                 self.error(name.span, message);
             }
         }
@@ -3272,6 +3250,9 @@ impl<'a> Checker<'a> {
                 "open" => {
                     let path = ParamInfo { name: "path".into(), ty: Ty::Str, has_default: false };
                     self.impure(span, format!("opens `{first}`"));
+                    if let Err(problem) = saved_types(&self.types, id) {
+                        self.error_help(name.span, problem, format!("change that, or use `{first}.in_memory()`"));
+                    }
                     (vec![path], vec![Ty::Named(self.type_names["IoError"].expect("a built-in type"))])
                 }
                 "in_memory" => (Vec::new(), Vec::new()),
@@ -3373,6 +3354,12 @@ impl<'a> Checker<'a> {
                     return (ty, false);
                 }
                 let (ty, stops) = self.receiver(object, *optional);
+                if name.text == "saved" && self.entity_of(&ty).is_some_and(|e| e.is_store) {
+                    self.impure(span, "waits for the disk".into());
+                    let fails = vec![Ty::Named(self.type_names["IoError"].expect("a built-in type"))];
+                    let signature = Signature { name: "saved".into(), generics: Vec::new(), params: Vec::new(), result: Ty::Void, fails, passes_errors: false };
+                    return (self.call(signature, Known::new(), &[], args, span, None), stops);
+                }
                 if ty == Ty::Unknown {
                     self.quiet_args(args);
                     self.raise(&[Ty::Unknown], span);
@@ -3790,6 +3777,38 @@ impl Shapes<Ty> for Checker<'_> {
 }
 
 // ---------------------------------------------------------------- Helpers
+
+fn show_type(types: &[TypeInfo], ty: &Ty) -> String {
+    let list = |ts: &[Ty], sep: &str| ts.iter().map(|t| show_type(types, t)).collect::<Vec<_>>().join(sep);
+    match ty {
+        Ty::Int => "Int".into(),
+        Ty::Sized(name) => name.to_string(),
+        Ty::Float => "Float".into(),
+        Ty::Bool => "Bool".into(),
+        Ty::Str => "String".into(),
+        Ty::Char => "Char".into(),
+        Ty::Money => "Money".into(),
+        Ty::Date => "Date".into(),
+        Ty::Id(id) => format!("Id<{}>", types[*id].name),
+        Ty::Void => "void".into(),
+        Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", show_type(types, t)),
+        Ty::List(t) => format!("{}[]", show_type(types, t)),
+        Ty::Map(k, v) => format!("Map<{}, {}>", show_type(types, k), show_type(types, v)),
+        Ty::Entry(k, v) => format!("Entry<{}, {}>", show_type(types, k), show_type(types, v)),
+        Ty::Optional(t) => format!("{}?", show_type(types, t)),
+        Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
+        Ty::Func { params, result, fails } => {
+            let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
+            format!("({}) => {}{fails}", list(params, ", "), show_type(types, result))
+        }
+        Ty::Named(id) => types[*id].name.clone(),
+        Ty::Param(name) => name.clone(),
+        Ty::Errors(ts) => list(ts, " | "),
+        Ty::None => "none".into(),
+        Ty::Never => "nothing".into(),
+        Ty::Unknown => "unknown".into(),
+    }
+}
 
 fn is_jump(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Return(_) | ExprKind::Fail(_) | ExprKind::Break | ExprKind::Continue)

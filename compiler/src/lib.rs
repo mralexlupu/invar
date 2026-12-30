@@ -9,6 +9,7 @@ mod library;
 pub mod parser;
 mod patterns;
 mod run;
+mod storage;
 mod testing;
 mod types;
 pub mod ui;
@@ -53,9 +54,12 @@ pub fn check(source: &str) -> Report {
 /// Otherwise the result says why the program stopped early, if it did.
 /// Windows open on the calling thread, because some systems allow them only on the first one.
 pub fn run(source: &str, args: Vec<String>, out: &mut (dyn Write + Send), frontend: &mut dyn Frontend) -> Result<Option<Diag>, Report> {
-    start(source, args, out, frontend, |file, machine| match machine.entry(file) {
-        Ok(()) => None,
-        Err(stop) => testing::problem(machine, stop, "the program"),
+    start(source, args, out, frontend, |file, machine| {
+        let problem = match machine.entry(file) {
+            Ok(()) => None,
+            Err(stop) => testing::problem(machine, stop, "the program"),
+        };
+        machine.finish(problem)
     })
 }
 

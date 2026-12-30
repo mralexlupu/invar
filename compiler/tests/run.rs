@@ -105,7 +105,6 @@ fn unsupported_programs_are_refused_before_they_start() {
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
     assert!(out.is_empty());
     stops(&[
-        ("store S { }\nS! s = try S.open(\"x.db\")\nprint(\"{s.id}\")", "saving to disk does not exist yet"),
         ("extern \"C\" { Int32 abs(Int32 value) }\nprint(\"{unsafe { abs(-1) }}\")", "foreign code cannot run yet"),
     ]);
 }

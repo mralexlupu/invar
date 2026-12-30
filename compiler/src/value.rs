@@ -95,6 +95,8 @@ pub(crate) struct Entity<'a> {
     /// Kept in a table, or a store itself.
     pub stored: Cell<bool>,
     pub removed: Cell<bool>,
+    /// The address of the store whose table holds it, or 0.
+    pub owner: Cell<usize>,
 }
 
 pub(crate) enum Func<'a> {

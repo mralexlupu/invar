@@ -192,6 +192,8 @@ entity Invoice(Customer! customer) {
 - A table can be read like a list.
 - A store can also have fields, rules and actions, like an entity.
 - `try Books.open("books.db")` opens or creates a saved store. `Books.in_memory()` is for tests.
+- Entities of one store cannot link to those of another; an action that tries fails with `NotAllowed`. Each `id` is
+  unique within its store and is never used again.
 - Removing an entity affects links to it as follows:
   - a required link from a stored entity blocks removal with `StillReferenced`;
   - an optional link becomes `none`;
@@ -209,11 +211,18 @@ entity Invoice(Customer! customer) {
 - Test builds also run every rule and report any that this analysis missed.
 
 ### Saving
-- Each outermost action is saved in the background, in order. The file is a SQLite database.
+- Each outermost action is saved in the background, in order. The file is a SQLite database, with one table per entity
+  type and a column per field. Numbers, text, money, dates and links are stored plainly, and other values as JSON.
+- While a program has a store open, nothing else can open it.
+- `open` checks every link and rule before the program sees the store. If one is broken, it fails with `IoError` and the
+  file stays as it is. It never touches a file that is not a store.
+- A store that is opened cannot hold functions, values of a trait type, or entities that are in none of its tables. The
+  compiler reports these.
 - A normal exit or a panic first writes everything still queued. A power cut or a forced kill can lose the most recent
   actions, but never part of an action or one from the middle. Provisional goal: at most one second of actions.
 - `try books.saved()` waits until every action so far is on disk. It suspends, so it cannot be used inside an action.
-- A failed save goes to `on_error` and is retried. Later saves wait behind it.
+- A failed save is retried, and later saves wait behind it. An open window shows the problem; later, `on_error` can
+  replace that. If the program ends before saving works, it reports what was lost.
 
 ### Size
 - A store is held in memory. Provisional limit: 1 million entities or 500 MB.
@@ -221,6 +230,9 @@ entity Invoice(Customer! customer) {
 - `Blob` holds a large file that stays on disk. Reading one suspends and can fail.
 
 ### Upgrading
+Today, `open` makes the automatic changes below, also for fields with an optional type, and refuses a file that needs any
+of the others. An entity type without saved entities can change freely. Versions and upgrade steps come later.
+
 - A store has a version. Releasing a version records the shape of its saved data in a file that is committed with the
   source. The compiler compares the model with the last recorded shape:
 
