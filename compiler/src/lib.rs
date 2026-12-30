@@ -59,6 +59,11 @@ pub fn release(sources: &Sources) -> Result<(String, Vec<(String, u32)>), Report
     checked(sources, |program| check::release(program, &sources.versions))
 }
 
+/// Whether a program opens a window. Fails with a report if it cannot run.
+pub fn has_window(sources: &Sources) -> Result<bool, Report> {
+    checked(sources, |program| program.has_window)
+}
+
 /// Does something with a program that has no mistakes and uses nothing that is not supported yet.
 fn checked<T: Send>(sources: &Sources, work: impl FnOnce(&check::Program) -> T + Send) -> Result<T, Report> {
     if !sources.errors.is_empty() {

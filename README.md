@@ -19,7 +19,9 @@ entity Book(String title) {
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
 samples. The type checker covers everything except parallel code and a few library types; it says so when a file
 uses them. An interpreter runs programs, their windows and their tests, with the same exceptions. It saves
-stores to disk and upgrades files of older versions, but it cannot call C yet. Tests pass on Linux.
+stores to disk and upgrades files of older versions, but it cannot call C yet. `invar build` makes one executable from a
+program, on Linux and Windows; it contains the interpreter and the source. Tests pass on Linux, and nothing has been run
+on Windows yet.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar) and a
@@ -36,6 +38,7 @@ cargo run -- run ../samples/03_shapes.invar
 cargo run -- run ../samples/08_todo_app.invar
 cargo run -- test ../samples/12_invoicing_app.invar
 cargo run -- check ../samples/12_invoicing_app.invar
+cargo run --release -- build ../samples/12_invoicing_app.invar -o invoicing
 ```
 
 On Windows, Smart App Control blocks programs you compile yourself. WSL is one way to run them, and it can show windows too.

@@ -342,7 +342,20 @@ approves each such package by name, including indirect dependencies. An update t
 until it is approved. This covers memory safety only: a package without `unsafe` can still delete files.
 A single file outside a package needs no declaration.
 
-## 12. Decided against
+## 12. Shipping
+- `invar build app.invar` checks the program and makes one executable, `app` or `app.exe`, for the system it runs on.
+  `-o` chooses another name. It replaces only a file that it made before.
+- The executable needs neither Invar nor the source files. It contains the interpreter and the source, so anyone who
+  has it can read the source. Compiling to machine code comes later.
+- It also contains `app.versions`, so it upgrades the files of its users.
+- All its arguments belong to the program. If the program fails, it names the file and line, but not the folders of
+  whoever built it.
+- On Windows, a program with a window opens no console, and shows a failure in a dialog. The executable is not signed:
+  sign it after building.
+- macOS is not supported yet, because every change to an executable there needs a new signature.
+- On Linux it needs a system with the same or newer basic libraries, so build on the oldest one you support.
+
+## 13. Decided against
 - **Inheritance:** real things have several roles at once; relationships model that better.
 - **Declaring by assignment (`x = 5`):** it could not be told apart from changing `x`.
 - **Pipelines, list comprehensions, separate mutable collections:** existing features already cover them.
@@ -350,6 +363,6 @@ A single file outside a package needs no declaration.
 - **Loading entities on demand:** it would hide disk reads inside pure functions and views.
 - **Deferred:** units of measure, compile-time evaluation, query syntax.
 
-## 13. Open questions
+## 14. Open questions
 1. Windows Smart App Control blocks unsigned programs. How does Invar help developers sign the apps they ship?
 2. What does a package manifest look like? The `unsafe` declaration in section 11 depends on it.

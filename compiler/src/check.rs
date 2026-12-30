@@ -51,6 +51,8 @@ pub(crate) struct Program<'a> {
     pub globals: HashMap<Span, Global>,
     /// The versions of each store that can be saved.
     pub upgrades: HashMap<usize, Upgrades<'a>>,
+    /// Whether it calls `ui.run`.
+    pub has_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,8 +108,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -353,6 +355,7 @@ struct Checker<'a> {
     upgrades: HashMap<usize, Upgrades<'a>>,
     /// Stores that the program opens from a file.
     opened: HashSet<usize>,
+    has_window: bool,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
     body: Body,
@@ -391,6 +394,7 @@ impl<'a> Checker<'a> {
             globals: HashMap::new(),
             upgrades: HashMap::new(),
             opened: HashSet::new(),
+            has_window: false,
             saved_names: HashMap::new(),
             body: Body::default(),
         };
@@ -3518,6 +3522,7 @@ impl<'a> Checker<'a> {
             let ty = self.call(signature, Known::new(), types, args, span, expected);
             if *group == "Ui" && name.text == "run" {
                 self.check_window(args);
+                self.has_window = true;
             }
             self.notes.insert(name.span, ty.clone());
             return Some(ty);

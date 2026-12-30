@@ -16,6 +16,8 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        // A killed program leaves this one.
+        let _ = std::fs::remove_file(format!("{}-journal", self.0));
     }
 }
 

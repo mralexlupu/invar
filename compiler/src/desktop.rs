@@ -26,6 +26,12 @@ const REFRESH: Duration = Duration::from_secs(60);
 /// The first time comes soon after an event, because by then a save may have failed.
 const SETTLE: Duration = Duration::from_secs(1);
 
+/// Shows why a program stopped.
+pub fn show_problem(problem: &str) {
+    let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("The program stopped");
+    dialog.set_description(problem).show();
+}
+
 pub struct Desktop;
 
 impl Frontend for Desktop {

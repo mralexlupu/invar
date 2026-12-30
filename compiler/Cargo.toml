@@ -10,3 +10,11 @@ publish = false
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# Enough to name lines in a crash. More makes the compiler, and so what `invar build` copies in tests, much larger.
+[profile.dev]
+debug = "line-tables-only"
+
+# `invar build` copies the compiler into each program, so its size matters.
+[profile.release]
+strip = true
