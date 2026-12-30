@@ -405,7 +405,11 @@ The compiler warns when a field is assigned a value computed from what it held b
   the compiler can check it: `Ctrl`, `Shift` and `Alt` with a capital letter, a digit, `F1` to `F12`, `Enter`, `Delete` or
   `Escape`. All but function keys and `Escape` need `Ctrl`, which is the command key on a Mac. Keys for editing text and
   quitting are refused. If two enabled buttons share a shortcut, the first one is used.
-- The toolkit draws its own widgets. Input methods and screen readers are also required for 1.0.
+- Input methods, as for Chinese, Japanese and Korean, work in all fields. A bound variable gets the text once it is
+  put together, or when the user goes elsewhere. Until then, Tab, Enter and shortcuts do nothing in the window. Number
+  and date fields also take wide digits, such as `１２`.
+- The toolkit draws its own widgets and brings a font for Latin and Cyrillic letters. For other characters it uses the
+  fonts of the system. Screen readers are also required for 1.0.
 - Freeing memory must not hold up a window: the circle collector works in small steps, most of them while the program
   waits for its user, and frees a very large structure in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
   A very large map or set is still dropped in one go.

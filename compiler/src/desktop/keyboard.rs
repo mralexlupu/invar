@@ -21,6 +21,8 @@ pub(super) struct Keyboard {
     pub scroll: Option<(Option<u64>, f32)>,
     /// What had the focus when an error covered the window.
     covered: Option<Option<Id>>,
+    /// Keys pressed amid a composition. They count in the next frame if it is over by then.
+    held: Vec<(Key, Modifiers)>,
 }
 
 /// The widgets with keys that a screen has.
@@ -77,8 +79,9 @@ impl<'n> Stops<'n> {
 
 impl Keyboard {
     /// Does what the keys of this frame ask for, before anything is drawn.
-    pub fn handle(&mut self, ctx: &Context, screen: &invar::ui::Screen, layout: &Layout, area: Vec2, events: &mut Vec<Event>) {
+    pub fn handle(&mut self, ctx: &Context, screen: &invar::ui::Screen, layout: &Layout, area: Vec2, is_composing: bool, events: &mut Vec<Event>) {
         self.scroll = None;
+        let held = std::mem::take(&mut self.held);
         if screen.error.is_some() {
             // The message has a button of its own.
             if self.covered.is_none() {
@@ -102,8 +105,17 @@ impl Keyboard {
         let is_area = stops.focused.as_ref().is_some_and(|(n, _)| n.kind == Kind::TextArea);
         let pressed: Vec<(Key, Modifiers)> = ctx.input(|i| {
             let keys = i.events.iter().filter_map(|e| if let Input::Key { key, pressed: true, modifiers, .. } = e { Some((*key, *modifiers)) } else { None });
-            keys.collect()
+            held.into_iter().filter(|_| !is_composing).chain(keys).collect()
         });
+        if is_composing {
+            // The text that ends it may be in this frame, and has to reach the field before the focus moves.
+            if !pressed.is_empty() {
+                ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+                ctx.request_repaint();
+            }
+            self.held = pressed;
+            return;
+        }
         let mut target = stops.focused.as_ref().map(|(n, _)| n.id);
         let before = target;
         for (key, modifiers) in pressed {

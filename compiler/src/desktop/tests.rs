@@ -12,6 +12,8 @@ struct Robot<'s> {
     spoken: Vec<String>,
     /// How long the window may wait before it draws itself again.
     rest: Duration,
+    /// Where the window tells an input method that the cursor is.
+    cursor: Option<Rect>,
 }
 
 struct Lab<F>(F);
@@ -22,7 +24,7 @@ impl<F: FnMut(&mut Robot)> Frontend for Lab<F> {
         ctx.enable_accesskit();
         set_style(&ctx);
         let app = App::new(session, |_| Ok(None));
-        let mut robot = Robot { ctx, app, size: vec2(900.0, 640.0), time: 0.0, spoken: Vec::new(), rest: Duration::ZERO };
+        let mut robot = Robot { ctx, app, size: vec2(900.0, 640.0), time: 0.0, spoken: Vec::new(), rest: Duration::ZERO, cursor: None };
         robot.wait();
         (self.0)(&mut robot);
         Ok(())
@@ -62,6 +64,7 @@ impl Robot<'_> {
             self.spoken = update.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(String::from).collect();
         }
         self.rest = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.cursor = output.platform_output.ime.as_ref().map(|i| i.cursor_rect);
         output.drop_without_applying_deltas();
     }
     fn wait(&mut self) {
@@ -480,5 +483,130 @@ fn keys_scroll() {
         let top = pos2(30.0, 30.0);
         robot.key(Key::PageDown);
         assert!((4..=6).contains(&click(robot, top)));
+    });
+}
+
+fn draft(text: &str) -> Input {
+    Input::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+}
+
+fn done(text: &str) -> Input {
+    Input::Ime(egui::ImeEvent::Commit(text.into()))
+}
+
+fn press(key: Key, modifiers: Modifiers) -> Input {
+    Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+fn release(key: Key) -> Input {
+    Input::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }
+}
+
+const COMPOSE: &str = "String s = \"ab\"\nString other\nInt n\nString[] log\nview {\n Button(\"Save\", () => { log += [s] }, shortcut: \"Ctrl+S\")\n TextField(bind: s, hint: \"F\", on_enter: () => { log += [\"enter {s}\"] })\n TextField(bind: other, hint: \"G\")\n NumberField(bind: n, hint: \"N\")\n Text(\"[{s}] [{other}] {n}\")\n Text(\"{log}\")\n}";
+
+/// Starts to write `你` at the end of the first field.
+fn compose(robot: &mut Robot) {
+    robot.click("F");
+    robot.key(Key::End);
+    for text in ["n", "ni", "你"] {
+        robot.frame(vec![draft(text)]);
+        robot.wait();
+    }
+}
+
+#[test]
+fn composed_text_arrives_when_it_is_done() {
+    show(COMPOSE, |robot| {
+        compose(robot);
+        assert_eq!(robot.app.composing.as_ref().map(|c| c.text.as_str()), Some("ab你"));
+        robot.node("[ab] [] 0");
+        // The list of candidates belongs at the cursor.
+        let (cursor, field) = (robot.cursor.unwrap(), robot.rect("F"));
+        assert!(field.contains(cursor.center()), "{cursor:?} {field:?}");
+        // Some systems end it like this, others only with the last event.
+        robot.frame(vec![draft("")]);
+        robot.frame(vec![done("你好")]);
+        robot.wait();
+        robot.node("[ab你好] [] 0");
+        assert!(robot.app.composing.is_none());
+        // Korean: one syllable ends as the next begins.
+        robot.frame(vec![draft("한")]);
+        robot.frame(vec![done("한"), draft("ㄱ")]);
+        robot.wait();
+        robot.node("[ab你好] [] 0");
+        robot.frame(vec![done("글")]);
+        robot.wait();
+        robot.node("[ab你好한글] [] 0");
+        robot.type_text("!");
+        robot.node("[ab你好한글!] [] 0");
+    });
+}
+
+#[test]
+fn a_dropped_composition_changes_nothing() {
+    show(COMPOSE, |robot| {
+        compose(robot);
+        robot.frame(vec![draft("")]);
+        robot.wait();
+        robot.node("[ab] [] 0");
+        assert!(robot.app.composing.is_none());
+        robot.type_text("c");
+        robot.node("[abc] [] 0");
+    });
+}
+
+#[test]
+fn leaving_a_field_keeps_composed_text() {
+    show(COMPOSE, |robot| {
+        compose(robot);
+        // The button is before the field, and still sees the text.
+        robot.click("Save");
+        robot.node("[ab你] [] 0");
+        robot.node("[\"ab你\"]");
+        compose(robot);
+        robot.click("G");
+        robot.type_text("x");
+        robot.node("[ab你你] [x] 0");
+    });
+}
+
+#[test]
+fn keys_amid_a_composition() {
+    show(COMPOSE, |robot| {
+        compose(robot);
+        for (key, modifiers) in [(Key::Enter, Modifiers::NONE), (Key::Tab, Modifiers::NONE), (Key::S, Modifiers::COMMAND)] {
+            robot.frame(vec![press(key, modifiers), release(key)]);
+            robot.wait();
+            assert_eq!(robot.app.composing.as_ref().map(|c| c.text.as_str()), Some("ab你"), "after {key:?}");
+        }
+        robot.node("[]");
+        // A key can also end it, and then does its work with the whole text.
+        robot.frame(vec![done("你"), press(Key::S, Modifiers::COMMAND), release(Key::S)]);
+        robot.wait();
+        robot.node("[\"ab你\"]");
+        robot.frame(vec![draft("好")]);
+        robot.frame(vec![done("好"), press(Key::Enter, Modifiers::NONE), release(Key::Enter)]);
+        robot.wait();
+        robot.node("[\"ab你\", \"enter ab你好\"]");
+        robot.frame(vec![draft("吗")]);
+        robot.frame(vec![done("吗"), press(Key::Tab, Modifiers::NONE), release(Key::Tab)]);
+        robot.wait();
+        robot.node("[ab你好吗] [] 0");
+        robot.type_text("x");
+        robot.node("[ab你好吗] [x] 0");
+    });
+}
+
+#[test]
+fn wide_digits_are_numbers() {
+    show(COMPOSE, |robot| {
+        robot.click("N");
+        robot.frame(vec![draft("−１２")]);
+        robot.wait();
+        assert!(!robot.node("N").invalid);
+        robot.frame(vec![done("−１２")]);
+        robot.wait();
+        robot.node("[ab] [] -12");
+        assert!(!robot.node("N").invalid);
     });
 }

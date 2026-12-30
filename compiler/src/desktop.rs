@@ -89,11 +89,18 @@ fn set_style(ctx: &Context) {
     });
 }
 
+/// The text of a field in which an input method is putting together characters. The program gets it once they are done.
+struct Composing {
+    field: u64,
+    text: String,
+}
+
 struct App<'s> {
     session: &'s mut Session,
     ask: fn(Ask) -> Answer,
     layout: Layout,
     keyboard: keyboard::Keyboard,
+    composing: Option<Composing>,
     /// The size that the layout is for, and `None` when it is out of date.
     laid_out: Option<Vec2>,
     is_sized: bool,
@@ -113,7 +120,7 @@ impl eframe::App for App<'_> {
 
 impl<'s> App<'s> {
     fn new(session: &'s mut Session, ask: fn(Ask) -> Answer) -> Self {
-        App { session, ask, layout: Layout::default(), keyboard: Default::default(), laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
+        App { session, ask, layout: Layout::default(), keyboard: Default::default(), composing: None, laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -140,9 +147,10 @@ impl<'s> App<'s> {
         }
         let mut events = Vec::new();
         let screen = &self.session.screen;
-        self.keyboard.handle(&ctx, screen, &self.layout, area.size(), &mut events);
-        let by_shortcut = events.len();
-        let mut pen = Pen { layout: &self.layout, keyboard: &self.keyboard, events: &mut events };
+        let mut by_shortcut = Vec::new();
+        let is_composing = self.composing.is_some();
+        self.keyboard.handle(&ctx, screen, &self.layout, area.size(), is_composing, &mut by_shortcut);
+        let mut pen = Pen { layout: &self.layout, keyboard: &self.keyboard, composing: &mut self.composing, events: &mut events };
         let mut inside = ui.new_child(UiBuilder::new().max_rect(area).id_salt("window"));
         if self.layout.height > area.height() + 0.5 {
             let size = vec2(area.width() - SCROLL_BAR, self.layout.height);
@@ -151,10 +159,18 @@ impl<'s> App<'s> {
         } else {
             draw(&mut inside, &screen.root, area.min.to_vec2(), &mut pen);
         }
-        for event in &events[by_shortcut..] {
+        // Going elsewhere keeps what was put together so far. This comes before a click on what the user went to.
+        if let Some(left) = self.composing.take_if(|c| !ctx.memory(|m| m.has_focus(Id::unique(c.field)))) {
+            events.insert(0, Event::Write(left.field, left.text));
+        }
+        for event in &events {
             if let Event::Click(id) | Event::Tick(id, _) = event {
                 self.keyboard.used(&screen.root, *id);
             }
+        }
+        // After what was typed in the same moment. Keys pressed amid a composition belong to the input method.
+        if self.composing.is_none() {
+            events.append(&mut by_shortcut);
         }
         match &screen.error {
             Some(error) => {
@@ -413,6 +429,7 @@ fn galley(ctx: &Context, node: &Node, width: f32) -> Arc<Galley> {
 struct Pen<'p> {
     layout: &'p Layout,
     keyboard: &'p keyboard::Keyboard,
+    composing: &'p mut Option<Composing>,
     events: &'p mut Vec<Event>,
 }
 
@@ -466,7 +483,7 @@ fn draw(ui: &mut Ui, node: &Node, origin: Vec2, pen: &mut Pen) {
             egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, rect.min, galley, color, Stroke::NONE);
         }
         Kind::Button | Kind::ListItem | Kind::Checkbox => draw_control(ui, node, rect, id, pen),
-        _ => draw_field(ui, node, rect, id, pen.events),
+        _ => draw_field(ui, node, rect, id, pen),
     }
 }
 
@@ -546,8 +563,22 @@ fn show_focus(ui: &Ui, response: &Response) {
     }
 }
 
-fn draw_field(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<Event>) {
-    let mut text = node.text.clone();
+/// Whether an input method is still putting together characters after the events of this frame.
+fn composes(ui: &Ui, before: bool) -> bool {
+    ui.input(|i| {
+        i.events.iter().fold(before, |now, event| match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) | egui::Event::Text(_) | egui::Event::Paste(_) => false,
+            _ => now,
+        })
+    })
+}
+
+fn draw_field(ui: &mut Ui, node: &Node, rect: Rect, id: Id, pen: &mut Pen) {
+    let begun = pen.composing.as_ref().filter(|c| c.field == node.id).map(|c| c.text.clone());
+    let was_composing = begun.is_some();
+    let had_focus = ui.memory(|m| m.has_focus(id));
+    let mut text = begun.unwrap_or_else(|| node.text.clone());
     let mut inside = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(id));
     let hint = egui::RichText::new(&node.hint);
     let response = if node.kind == Kind::TextArea {
@@ -573,12 +604,21 @@ fn draw_field(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<Eve
             TextEdit::store_state(ui.ctx(), id, state);
         }
     }
-    if response.changed() {
-        events.push(Event::Write(node.id, text));
+    if had_focus && composes(ui, was_composing) {
+        if let Some(left) = pen.composing.replace(Composing { field: node.id, text }).filter(|c| c.field != node.id) {
+            pen.events.push(Event::Write(left.field, left.text));
+        }
+    } else if had_focus && (was_composing || response.changed()) {
+        *pen.composing = None;
+        if text != node.text {
+            pen.events.push(Event::Write(node.id, text));
+        }
+    } else if response.changed() {
+        pen.events.push(Event::Write(node.id, text));
     }
     let is_enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if !modifiers.any());
-    if node.kind != Kind::TextArea && response.has_focus() && ui.input(|i| i.events.iter().any(is_enter)) {
-        events.push(Event::Enter(node.id));
+    if node.kind != Kind::TextArea && pen.composing.is_none() && response.has_focus() && ui.input(|i| i.events.iter().any(is_enter)) {
+        pen.events.push(Event::Enter(node.id));
     }
     if !node.hint.is_empty() && !node.text.is_empty() {
         response.on_hover_text(&node.hint);

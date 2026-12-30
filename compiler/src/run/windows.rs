@@ -663,7 +663,14 @@ fn bind_places<'a>(pattern: &'a Pattern, place: Place<'a>, out: &mut Vec<(&'a st
 
 /// Reads text as a value of the same type as another one. An empty number is zero.
 fn parse_like<'a>(like: &Value<'a>, text: &str) -> Option<Value<'a>> {
-    let text = text.trim();
+    // Input methods also write wide digits and signs.
+    let plain = |c: char| match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        '−' => '-',
+        _ => c,
+    };
+    let text: String = text.trim().chars().map(plain).collect();
+    let text = text.as_str();
     let whole = if text.is_empty() { "0" } else { text };
     // Someone who is typing `12.50` first types `12.`.
     let number = match whole.strip_suffix('.') {
