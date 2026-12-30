@@ -93,6 +93,7 @@ impl Checker<'_> {
                 Ty::Func { sendable, .. } if !sendable => problem = Some(ANY_FUNCTION.to_string()),
                 Ty::Param(name) if !self.satisfies(t, &Bound::Sendable) => problem = Some(format!("`{name}` can be any type unless it is marked `{name}: Sendable`")),
                 Ty::Buffer(_) => problem = Some("a `Buffer` can change; `freeze` it and send the list".into()),
+                Ty::File => problem = Some("a `File` belongs to the task that opened it; open it in the other task".into()),
                 Ty::Pointer => problem = Some("only C knows what a `Pointer` leads to".into()),
                 Ty::Task(..) | Ty::Scope => problem = Some("a task belongs to the scope that started it".into()),
                 _ => {}

@@ -147,7 +147,7 @@ impl<'a> Node<'a> {
             Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => return None,
             Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Id(..) | Value::Pointer(_) => return None,
             // Threads share only copies, so these never lead back to an object of this one.
-            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) => return None,
+            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) | Value::File(_) => return None,
         })
     }
 

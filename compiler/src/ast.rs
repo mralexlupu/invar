@@ -221,7 +221,8 @@ pub struct Stmt {
 pub enum StmtKind {
     /// `ty` is `None` for `var`. `names` has several entries for `var! (a, b) = ...`.
     Declare { ty: Option<Type>, constant: bool, names: Vec<Name>, value: Option<Expr> },
-    Use { name: Name, value: Expr },
+    /// `close` is the call at the end of the block, `name.close()`.
+    Use { name: Name, value: Expr, close: Body },
     Assign { place: Expr, op: AssignOp, value: Expr },
     For { variable: bool, pattern: Pattern, items: Expr, body: Block },
     While { condition: Expr, body: Block },

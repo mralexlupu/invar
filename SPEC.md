@@ -185,7 +185,12 @@ A trait's function counts as impure unless the trait marks it `pure`.
 - An error that leaves a UI event handler is shown in a dialog, using its `message` if it has one. Later, `on_error` can replace this.
   One that leaves the entry file is printed, and the process exits with code 1.
 - A panic means a bug. It runs the crash handler and ends the process; it cannot be caught.
-- `defer` runs at the end of the block. `use f = try fs.open(path)` closes `f` at the end of the block.
+- `defer` runs at the end of the block. `use f = try fs.open(path)` closes `f` at the end of the block, also when an error or
+  `return` leaves it early. It works for every type that has a `close` function without parameters that cannot fail.
+- `fs.open(path)` opens a file to read, `fs.create(path)` an empty one to write, and `fs.append(path)` one to write at its
+  end. A `File` has `read_line()`, which gives `none` at the end, `read_text()` for the rest, `read_bytes(most)`, `write(text)`
+  and `write_bytes(data)`. These fail with `IoError`. Using a closed file, or writing to one that was opened to read, is a
+  bug and stops the program. A file belongs to the task that opened it.
 
 ## 6. Entities
 ```

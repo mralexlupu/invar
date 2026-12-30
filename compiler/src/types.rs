@@ -25,6 +25,8 @@ pub enum Ty {
     Mutex(Box<Ty>),
     /// A shared `Int`.
     Atomic,
+    /// An open file.
+    File,
     /// The identity of an entity.
     Id(usize),
     Void,

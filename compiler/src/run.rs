@@ -363,6 +363,11 @@ impl<'a, 'o> Machine<'a, 'o> {
                     deferred.push((body, env.vars.len()));
                     Ok(Value::Void)
                 }
+                StmtKind::Use { name, value, close } => self.expr(value, env).map(|value| {
+                    bind(env, &name.text, value);
+                    deferred.push((close, env.vars.len()));
+                    Value::Void
+                }),
                 _ => self.stmt(stmt, env),
             };
             if result.is_err() {
@@ -419,7 +424,8 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                 }
             }
-            StmtKind::Defer(_) => {}
+            // `stmts` does these.
+            StmtKind::Defer(_) | StmtKind::Use { .. } => {}
             StmtKind::Assert { value, fails: None } => self.assert(value, env)?,
             StmtKind::Assert { value, fails: Some(wanted) } => {
                 let result = self.expr(value, env);
@@ -438,7 +444,6 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                 }
             }
-            StmtKind::Use { .. } => return unsupported(stmt.span, "`use`"),
             StmtKind::Scope { name, body } => {
                 self.scope(name, body, name.span, env)?;
             }
@@ -1993,6 +1998,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Receiver(_) => "Receiver",
         Value::Mutex(_) => "Mutex",
         Value::Buffer(_) => "Buffer",
+        Value::File(_) => "File",
         Value::Atomic(_) => "Atomic",
         _ => "",
     }

@@ -67,6 +67,22 @@ fn buffers_stay_where_they_are_tracked() {
 }
 
 #[test]
+fn use_needs_something_to_close() {
+    rejects(&[
+        ("use x = 5\nprint(\"{x}\")", "it has no function `close`"),
+        ("use f = fs.open(\"a\")", "this can fail with `IoError`"),
+        ("File? f() => none\nuse x = f()", "it may be `none`"),
+        ("data E(Int n)\nentity D {\n void close() fails E { fail E(1) }\n}\nuse d = D()", "its `close` can fail with `E`"),
+        ("entity D {\n void close(Int n) { print(\"{n}\") }\n}\nuse d = D()", "its `close` needs values"),
+        ("pure void f() fails IoError { use _x = try fs.open(\"a\") }", "fs.open"),
+        ("var! _f = File(\"a\")", "open one with `fs.open`"),
+        ("use f = try fs.open(\"a\")\nscope s { s.spawn(() => f.close()) }", "belongs to the task that opened it"),
+        ("store S {\n Int n\n action go() {\n use f = try fs.create(\"a\")\n try f.write(\"b\")\n }\n}", "cannot be undone"),
+        ("use f = try fs.open(\"a\")\nprint(\"{f}\")", "cannot be written as text"),
+    ]);
+}
+
+#[test]
 fn no_sample_uses_what_is_not_supported() {
     for entry in std::fs::read_dir(format!("{}/../samples", env!("CARGO_MANIFEST_DIR"))).unwrap() {
         let path = entry.unwrap().path();

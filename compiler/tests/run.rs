@@ -99,7 +99,7 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run("use numbers = [1]\nprint(\"a\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = invar::run("print(\"{same}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
@@ -472,6 +472,49 @@ fn buffers() {
         ("var! b = Buffer([1])\nb.swap(0, 3)", "there is no element 3"),
         ("var! b = Buffer([1])\nb.resize(-1, 0)", "0 or more"),
         ("var! b = Buffer([1])\nb.resize(Int.max, 0)", "not enough memory"),
+    ]);
+}
+
+#[test]
+fn files_are_read_and_written() {
+    let file = TempFile::new("lines.txt");
+    let path = &file.0;
+    prints(&[(
+        &format!("void go() fails IoError {{\n use f = try fs.create(\"{path}\")\n try f.write(\"one\\ntwo\\r\\n\")\n try f.write(\"é\\n\\nlast\")\n}}\ntry go()\n\
+                  void more() fails IoError {{\n use f = try fs.append(\"{path}\")\n try f.write(\"!\")\n}}\ntry more()\n\
+                  void lines() fails IoError {{\n use f = try fs.open(\"{path}\")\n while true {{\n String! line = try f.read_line() ?? break\n print(\"[{{line}}]\")\n }}\n print(\"{{try f.read_line()}}\")\n}}\ntry lines()\n\
+                  void parts() fails IoError {{\n use f = try fs.open(\"{path}\")\n var! start = try f.read_bytes(3)\n print(\"{{start.hex()}} {{(try f.read_text()).length}} {{(try f.read_bytes(5)).length}}\")\n}}\ntry parts()"),
+        "[one]\n[two]\n[é]\n[]\n[last!]\nnone\n6f6e65 14 0",
+    )]);
+    // While one task reads, others take their turns.
+    prints(&[(
+        &format!("Int count() fails IoError {{\n use f = try fs.open(\"{path}\")\n var n = 0\n while true {{\n _ = try f.read_line() ?? break\n n += 1\n }}\n return n\n}}\n\
+                  scope s {{\n var! a = s.start(() => try count())\n var! b = s.start(() => try count())\n print(\"{{a.join() catch 0}} {{b.join() catch 0}}\")\n}}"),
+        "5 5",
+    )]);
+    let missing = format!("{path}.missing");
+    stops(&[
+        (&format!("use f = try fs.open(\"{missing}\")\n_ = try f.read_line()"), "cannot open"),
+        (&format!("var! f = try fs.open(\"{path}\")\nf.close()\nf.close()\n_ = try f.read_line()"), "is closed"),
+        (&format!("use f = try fs.open(\"{path}\")\ntry f.write(\"a\")"), "opened for reading"),
+        (&format!("use f = try fs.append(\"{path}\")\n_ = try f.read_text()"), "opened for writing"),
+        (&format!("use f = try fs.open(\"{path}\")\n_ = try f.read_bytes(-1)"), "0 or more"),
+    ]);
+    std::fs::write(path, [0xff, 0xfe]).unwrap();
+    stops(&[(&format!("use f = try fs.open(\"{path}\")\n_ = try f.read_line()"), "not text in UTF-8")]);
+}
+
+#[test]
+fn use_closes_at_the_end_of_the_block() {
+    let door = "entity Door(String name) {\n void close() { print(\"close {name}\") }\n}\ndata Bad(Int n)\n";
+    prints(&[
+        // The last one first, together with `defer`.
+        (&format!("{door}void go() {{\n use _a = Door(\"a\")\n defer print(\"between\")\n use b = Door(\"b\")\n print(\"in {{b.name}}\")\n}}\ngo()\nprint(\"after\")"), "in b\nclose b\nbetween\nclose a\nafter"),
+        // Leaving early closes too.
+        (&format!("{door}void go(Int n) fails Bad {{\n use _a = Door(\"{{n}}\")\n if n == 1 {{ return }}\n fail Bad(n)\n}}\ntry go(1)\ngo(2) catch e {{ print(\"{{e}}\") }}\nfor i in [3, 4] {{\n use _d = Door(\"{{i}}\")\n if i == 3 {{ continue }}\n break\n}}"), "close 1\nclose 2\nBad(n: 2)\nclose 3\nclose 4"),
+        // If opening fails, there is nothing to close.
+        (&format!("{door}Door open() fails Bad {{ fail Bad(1) }}\nvoid go() fails Bad {{ use _a = try open() }}\ngo() catch _e {{ print(\"no\") }}"), "no"),
+        ("var! (to, from) = channel<Int>(capacity: 2)\nvoid fill(Sender<Int> to) {\n use out = to\n out.send(1)\n}\nfill(to)\nprint(\"{from.receive()} {from.receive()}\")", "1 none"),
     ]);
 }
 

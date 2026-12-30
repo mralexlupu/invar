@@ -1083,10 +1083,16 @@ impl Parser {
             return Ok(StmtKind::Scope { name, body: self.block()? });
         }
         if self.is_soft("use") {
-            self.advance();
+            let word = self.advance();
             let name = self.name("a resource")?;
             self.expect("=")?;
-            return Ok(StmtKind::Use { name, value: self.expr()? });
+            let value = self.expr()?;
+            // The word `use` stands for `close`, so that each part has a place of its own.
+            let object = Box::new(Expr { kind: ExprKind::Name(name.text.clone()), span: name.span });
+            let close = Name { text: "close".into(), span: word };
+            let function = Box::new(Expr { kind: ExprKind::Member { object, name: close, optional: false }, span: word.to(name.span) });
+            let call = Expr { kind: ExprKind::Call { function, types: Vec::new(), args: Vec::new() }, span: self.since(word) };
+            return Ok(StmtKind::Use { name, value, close: Body::Expr(Box::new(call)) });
         }
         if let Some(typed) = self.typed_name("a variable") {
             let (ty, constant, name) = typed?;

@@ -25,7 +25,6 @@ use std::sync::OnceLock;
 /// Real parts of the language or library that the checker does not know yet.
 const LATER_TYPES: &[&str] = &["Scope"];
 const LATER_NAMES: &[&str] = &["same"];
-const LATER_FUNCTIONS: &[&str] = &["fs.open"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
@@ -705,7 +704,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer", "File", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1231,6 +1230,7 @@ impl<'a> Checker<'a> {
             "Decimal" => return Ty::Decimal,
             "Date" => return Ty::Date,
             "Pointer" => return Ty::Pointer,
+            "File" => return Ty::File,
             _ => {}
         }
         if let Some((sized, ..)) = SIZED.iter().find(|(n, ..)| n == name) {
@@ -1241,7 +1241,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Set", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Set", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer", "File"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -1328,7 +1328,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -2060,12 +2060,7 @@ impl<'a> Checker<'a> {
     fn stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Declare { ty, constant, names, value } => self.declaration(ty, *constant, names, value),
-            StmtKind::Use { name, value } => {
-                self.skip("`use`");
-                self.quietly(value);
-                self.declare(name, Ty::Unknown, Kind::Constant);
-                self.body.locals.last_mut().unwrap().used = true;
-            }
+            StmtKind::Use { name, value, close } => self.use_resource(name, value, close),
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value),
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body),
             StmtKind::While { condition, body } => {
@@ -2110,9 +2105,31 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Checks code whose surroundings are not supported yet, for the names it uses.
-    fn quietly(&mut self, expr: &Expr) {
-        let (_, _) = self.collect(|c| c.expr(expr, None));
+    /// `use name = value`, which calls `name.close()` at the end of the block.
+    fn use_resource(&mut self, name: &Name, value: &Expr, close: &Body_) {
+        let ty = self.expr(value, None);
+        self.declare(name, ty.clone(), Kind::Constant);
+        self.body.locals.last_mut().expect("just declared").used = true;
+        let Body_::Expr(close) = close else { return };
+        if ty.is_unknown() || ty == Ty::Never {
+            return;
+        }
+        let shown = self.show(&ty);
+        if ty.is_optional() {
+            return self.error_help(value.span, format!("`use` cannot close `{shown}`, because it may be `none`"), "check it first, as in `use f = found ?? return`");
+        }
+        if !matches!(self.member(&ty, "close"), Found::Function(_) | Found::TraitFunction(_) | Found::Library(..)) {
+            return self.error_help(value.span, format!("`use` cannot close `{shown}`, because it has no function `close`"), "use `var!` instead");
+        }
+        let count = self.errors.len();
+        let (_, sink) = self.collect(|c| c.expr(close, None));
+        if self.errors.len() > count {
+            self.errors.truncate(count);
+            self.error_help(value.span, format!("`use` cannot close `{shown}`, because its `close` needs values"), "call it in a `defer`");
+        } else if !sink.fails.is_empty() {
+            let message = format!("`use` cannot close `{shown}`, because its `close` can fail with `{}`", self.show_all(&sink.fails));
+            self.error_help(value.span, message, format!("write `defer {}.close() catch ...` after a `var!`", name.text));
+        }
     }
 
     fn declaration(&mut self, ty: &Option<Type>, constant: bool, names: &[Name], value: &Option<Expr>) {
@@ -2829,7 +2846,7 @@ impl<'a> Checker<'a> {
                     if let StrPart::Expr(value) = part {
                         let ty = self.expr(value, None);
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
-                        if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_)) {
+                        if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_) | Ty::File) {
                             self.error(value.span, message);
                         } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Atomic) {
                             self.error_help(value.span, message, "read its value with `.get()`");
@@ -3624,6 +3641,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Bytes => "Bytes",
             Ty::Atomic => "Atomic",
+            Ty::File => "File",
             Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) | Ty::Mutex(value) => {
                 known.insert("T".into(), (**value).clone());
                 match ty {
@@ -3685,6 +3703,7 @@ impl<'a> Checker<'a> {
             Ty::Receiver(_) => "Receiver",
             Ty::Mutex(_) => "Mutex",
             Ty::Atomic => "Atomic",
+            Ty::File => "File",
             _ => "",
         };
         for item in &prelude().items {
@@ -3812,11 +3831,6 @@ impl<'a> Checker<'a> {
             }
             let Some(function) = library(group, &name.text) else {
                 self.quiet_args(call.map_or(&[], |(_, args, _)| args));
-                let full = format!("{first}.{}", name.text);
-                if LATER_FUNCTIONS.contains(&full.as_str()) {
-                    self.raise(&[Ty::Unknown], span);
-                    return Some(self.skip(&format!("`{full}`")));
-                }
                 self.error(name.span, format!("`{first}` has no `{}`", name.text));
                 return Some(Ty::Unknown);
             };
@@ -4181,6 +4195,7 @@ impl<'a> Checker<'a> {
                     "Set" => "write `[1, 2]` where a set is expected, or use `.to_set()` on a list",
                     "Task" => "start one in a `scope`, with `spawn`",
                     "Sender" | "Receiver" => "write `var! (sender, receiver) = channel<Int>(capacity: 16)`",
+                    "File" => "open one with `fs.open`, `fs.create` or `fs.append`",
                     "Bytes" => "read them from a file with `fs.read_bytes`",
                     _ => "write the value itself, or use `parse`",
                 };
@@ -4460,6 +4475,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
         Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
         Ty::Atomic => "Atomic".into(),
+        Ty::File => "File".into(),
         Ty::Task(t, fails) => {
             let result = if **t == Ty::Void { String::new() } else { format!("<{}>", write_type(t, name)) };
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };

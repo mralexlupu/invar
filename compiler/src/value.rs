@@ -50,6 +50,7 @@ pub(crate) enum Value<'a> {
     Receiver(Arc<ReceiverEnd<'a>>),
     Mutex(Arc<Lock<'a>>),
     Atomic(Arc<AtomicI64>),
+    File(Rc<crate::files::OpenFile>),
 }
 
 /// A list that changes in place. It shares its elements with a frozen list until one of them changes.
@@ -205,6 +206,7 @@ impl PartialEq for Value<'_> {
             (Distinct(s, a), Distinct(t, b)) => s == t && a == b,
             (Entity(a), Entity(b)) => Rc::ptr_eq(a, b),
             (Buffer(a), Buffer(b)) => Rc::ptr_eq(a, b),
+            (File(a), File(b)) => Rc::ptr_eq(a, b),
             (Id(s, a), Id(t, b)) => s == t && a == b,
             (Func(a), Func(b)) => Rc::ptr_eq(a, b),
             (Pointer(a), Pointer(b)) => a == b,
@@ -226,7 +228,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Buffer(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
+            Void | None | Float(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -344,6 +346,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Receiver(_) => "a receiver".into(),
         Value::Mutex(_) => "a mutex".into(),
         Value::Buffer(_) => "a buffer".into(),
+        Value::File(_) => "a file".into(),
         Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),

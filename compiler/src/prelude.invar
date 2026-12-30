@@ -18,6 +18,12 @@ trait Fs {
     @io Bytes read_bytes(String path) fails IoError
     // Every file in a folder and the folders inside it. Folders that cannot be read count as empty.
     @io String[] walk(String folder)
+    // Opens a file to read it from the start.
+    @io File open(String path) fails IoError
+    // Opens an empty file to write to. What was in it is gone.
+    @io File create(String path) fails IoError
+    // Opens a file to write at its end, and makes it if there is none.
+    @io File append(String path) fails IoError
 }
 
 trait Hash {
@@ -62,6 +68,20 @@ trait Text {
 trait Bytes {
     @property Int length()
     String hex()
+}
+
+trait File {
+    // Without the end of the line. `none` at the end of the file.
+    @io String? read_line() fails IoError
+    // Everything that has not been read.
+    @io String read_text() fails IoError
+    // At most this many, and fewer only at the end of the file.
+    @io Bytes read_bytes(Int most) fails IoError
+    // Exactly this text, so a line needs its own `\n`.
+    @io void write(String text) fails IoError
+    @io void write_bytes(Bytes data) fails IoError
+    // Does nothing if it is closed already.
+    @io void close()
 }
 
 // T is the result type. `join` can also fail with the task's own errors.

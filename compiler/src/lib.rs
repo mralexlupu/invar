@@ -4,6 +4,7 @@ pub mod ast;
 pub mod check;
 mod decimal;
 pub mod diag;
+mod files;
 mod foreign;
 mod json;
 pub mod lexer;
