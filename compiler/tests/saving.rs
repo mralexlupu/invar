@@ -62,10 +62,10 @@ enum Mark { Plain, Star(Int size, String? note), Many(Mark[] marks) }
 data Part(String name, Mark mark = .Plain, (Int, Bool) pair = (1, true))
 entity Other(String name)
 entity Thing(
-    String text, Char letter, Bool yes, Int low, Int high, UInt64 big, Int8 small, Float real, Float none_real, Money cost, Date day,
+    String text, Char letter, Bool yes, Int low, Int high, UInt64 big, Int8 small, Float real, Float none_real, Decimal cost, Date day,
     Code code, Level level, Mark mark, Mark plain, Part part, Int? missing, Int? given, String[] words, Part[] parts,
     Map<String, Int> ages, Map<Int, Part> by_number, Map<Other, Bool> flags, Other other, Other? maybe, Other? nobody, Other[] others,
-    Id<Other> other_id, (Other, Money) pair, Map<Code, Date> days, Float[] reals
+    Id<Other> other_id, (Other, Decimal) pair, Map<Code, Date> days, Float[] reals
 ) {
     Int counter = 7
 }
@@ -218,11 +218,27 @@ fn versions(old: &str, new: &str) -> Option<String> {
     problem
 }
 
+/// `Decimal` was called `Money` at first, and always had two decimals.
+#[test]
+fn files_from_before_decimal_still_open() {
+    let source = "type Price = distinct Decimal\nentity Item(Decimal cost, Decimal? extra, Decimal[] parts, Price price)\n\
+                  store Shop {\n    table Item items\n    action fill() { items.add(Item(12.5, 3, [0.05], Price(7.1))) }\n}\n\
+                  Shop! s = try Shop.open(\"FILE\")\nif s.items.is_empty() { try s.fill() }\n\
+                  for i in s.items { print(\"{i.cost} {i.extra} {i.parts} {i.price}\") }";
+    let file = Temp::new("money");
+    prints(source, &file, "12.5 3 [0.05] 7.1");
+    let db = rusqlite::Connection::open(&file.0).unwrap();
+    assert_eq!(db.execute("UPDATE \"invar store\" SET value = replace(value, 'Decimal', 'Money') WHERE key = 'shape'", []), Ok(1));
+    assert_eq!(db.execute("UPDATE Item SET cost = '12.50', extra = '3.00'", []), Ok(1));
+    drop(db);
+    prints(source, &file, "12.5 3 [0.05] 7.1");
+}
+
 #[test]
 fn programs_can_grow() {
     let old = "enum E { X }\ndata D(Int n)\nentity A(String name, E e, D d) { }\nstore S {\n    table A as\n    action make() { as.add(A(\"a\", E.X, D(1))) }\n}";
     let new = "enum E { X, Y(Int n) }\ndata D(Int n, String more = \"m\")\nentity B(Int n)\n\
-               entity A(String name, E e, D d, B? link, Int size = 4) {\n    Money cost = 5\n    rule \"r\": size == 4 and cost == 5 and d.more == \"m\"\n}\n\
+               entity A(String name, E e, D d, B? link, Int size = 4) {\n    Decimal cost = 5\n    rule \"r\": size == 4 and cost == 5 and d.more == \"m\"\n}\n\
                store S {\n    table B bs\n    table A as\n    Int count\n    action make() { as.add(A(\"a\", E.Y(2), D(1), none)) }\n}";
     assert_eq!(versions(old, new), None);
     // An upgraded file is an ordinary file of the new program.
@@ -230,8 +246,8 @@ fn programs_can_grow() {
     let end = "\nS! s = try S.open(\"FILE\")\ntry s.make()\n";
     assert_eq!(run(&format!("{old}{end}"), &file).1, None);
     let show = "print(s.as.map(a => \"{a.name} {a.e} {a.size} {a.cost} {a.d.more}\").join(\", \"))\n";
-    prints(&format!("{new}{end}{show}"), &file, "a X 4 5.00 m, a Y(n: 2) 4 5.00 m".replace("Y(n: 2)", "Y(2)").as_str());
-    prints(&format!("{new}{end}{show}"), &file, "a X 4 5.00 m, a Y(2) 4 5.00 m, a Y(2) 4 5.00 m");
+    prints(&format!("{new}{end}{show}"), &file, "a X 4 5 m, a Y(n: 2) 4 5 m".replace("Y(n: 2)", "Y(2)").as_str());
+    prints(&format!("{new}{end}{show}"), &file, "a X 4 5 m, a Y(2) 4 5 m, a Y(2) 4 5 m");
 }
 
 #[test]

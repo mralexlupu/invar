@@ -122,19 +122,19 @@ fn mouse_and_keyboard_use_buttons() {
 
 #[test]
 fn typing_in_fields() {
-    let body = "String name\nInt count = 20\nMoney price\nview {\n TextField(bind: name, hint: \"Name\")\n NumberField(bind: count, hint: \"Count\")\n MoneyField(bind: price, hint: \"Price\")\n Text(\"{name}/{count}/{price}\")\n}";
+    let body = "String name\nInt count = 20\nDecimal price\nview {\n TextField(bind: name, hint: \"Name\")\n NumberField(bind: count, hint: \"Count\")\n NumberField(bind: price, hint: \"Price\")\n Text(\"{name}/{count}/{price}\")\n}";
     show(body, |robot| {
         robot.click("Name");
         robot.type_text("Ștefan 王");
         robot.key(egui::Key::Backspace);
-        robot.node("Ștefan /20/0.00");
+        robot.node("Ștefan /20/0");
         // Going to a number selects it, so typing replaces it.
         robot.click("Count");
         robot.type_text("35");
-        robot.node("Ștefan /35/0.00");
+        robot.node("Ștefan /35/0");
         robot.key(egui::Key::Tab);
         robot.type_text("12.5");
-        robot.node("Ștefan /35/12.50");
+        robot.node("Ștefan /35/12.5");
         assert_eq!(robot.node("Price").text, "12.5");
         robot.type_text("x");
         assert!(robot.node("Price").invalid);

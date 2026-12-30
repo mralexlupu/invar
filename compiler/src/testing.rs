@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::check::{ParamInfo, Program, TypeKindInfo};
+use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::run::{Machine, Stop, bind};
 use crate::sources::Sources;
@@ -162,7 +163,10 @@ impl<'a> Maker<'a> {
                 }
             }
             Ty::Bool => Value::Bool(size > 0 && self.below(2) == 1),
-            Ty::Money => Value::Money(self.whole(-100_000_000_000, 100_000_000_000, size * 10)),
+            Ty::Decimal => {
+                let digits = self.whole(-100_000_000_000, 100_000_000_000, size * 10);
+                Value::Decimal(Decimal::new(digits, self.below(5) as u32).unwrap_or_default())
+            },
             Ty::Date => {
                 let near = to_days(2000, 1, 1) + self.below(size * 400 + 1) as i64;
                 Value::Date(if size > 0 && self.below(8) == 0 { [*DAYS.start(), *DAYS.end()][self.below(2)] } else { near })
@@ -244,7 +248,13 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
             let (low, high) = sized_range(name);
             whole(*n).into_iter().filter(|n| (low..=high).contains(n)).map(|n| Value::Sized(name, n)).collect()
         }
-        Value::Money(n) => whole(*n).into_iter().map(Value::Money).collect(),
+        Value::Decimal(n) if n.is_whole() => {
+            let near = [n.divide(Decimal::whole(2), 1).map(|n| n.cut(0)), n.subtract(Decimal::whole(if *n < Decimal::default() { -1 } else { 1 }))];
+            let steps = [Some(Decimal::default())].into_iter().chain(near).flatten();
+            steps.filter(|step| step != n && *n != Decimal::default()).map(Value::Decimal).collect()
+        }
+        // Fewer decimals are simpler.
+        Value::Decimal(n) => (0..Decimal::MAX_DECIMALS).map(|d| n.cut(d)).take_while(|step| step != n).map(Value::Decimal).collect(),
         Value::Float(n) if *n != 0.0 => {
             let mut out = vec![Value::Float(0.0)];
             if n.fract() != 0.0 {

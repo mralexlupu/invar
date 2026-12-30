@@ -1,9 +1,10 @@
 //! The functions of the standard library.
 
 use crate::ast::BinaryOp;
+use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
-use crate::run::{Eval, Machine, arithmetic, crash};
+use crate::run::{Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
 use sha2::Digest;
@@ -62,14 +63,9 @@ impl<'a> Machine<'a, '_> {
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
             (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),
             (_, Value::Sized(_, n)) if name == "to_float" => Ok(Value::Float(n as f64)),
-            (_, Value::Money(cents)) => match (name, first) {
-                ("percent", Value::Int(percent)) => match cents.checked_mul(percent.into()) {
-                    // Halves round away from zero, so -0.5 cents becomes -1.
-                    Some(n) => Ok(Value::Money(n / 100 + if n % 100 >= 50 { 1 } else if n % 100 <= -50 { -1 } else { 0 })),
-                    None => crash(span, "the result is too large for its type"),
-                },
-                _ => missing(name),
-            },
+            (_, Value::Int(n)) if name == "to_decimal" => Ok(Value::Decimal(Decimal::whole(n.into()))),
+            (_, Value::Sized(_, n)) if name == "to_decimal" => Ok(Value::Decimal(Decimal::whole(n))),
+            (_, Value::Decimal(n)) => decimal_method(n, name, &first, &second, span)?.map_or_else(|| missing(name), Ok),
             (_, Value::Date(days)) => match (name, first) {
                 ("year", _) => Ok(Value::Int(from_days(days).0)),
                 ("month", _) => Ok(Value::Int(from_days(days).1)),
@@ -223,6 +219,27 @@ impl<'a> Machine<'a, '_> {
             Err(problem) => self.failure("JsonError", problem),
         }
     }
+}
+
+fn decimal_method<'a>(n: Decimal, name: &str, first: &Value<'a>, second: &Value<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    let places = |count: &Value| match count {
+        Value::Int(count) => match u32::try_from(*count) {
+            Ok(count) if count <= Decimal::MAX_DECIMALS => Ok(count),
+            _ => crash(span, format!("a `Decimal` has 0 to {} decimals, not {count}", Decimal::MAX_DECIMALS)),
+        },
+        _ => unsupported(span, "this"),
+    };
+    let result = match (name, first) {
+        ("round", count) => n.round(places(count)?).map(Value::Decimal),
+        ("to_text", count) => n.to_text(places(count)?).map(Value::text),
+        ("divide", Value::Decimal(by)) if *by == Decimal::default() => return crash(span, "this divides by zero"),
+        ("divide", Value::Decimal(by)) => n.divide(*by, places(second)?).map(Value::Decimal),
+        ("percent", Value::Int(percent)) => {
+            Decimal::new((*percent).into(), 2).and_then(|part| n.multiply(part)).map(Value::Decimal)
+        }
+        _ => return Ok(None),
+    };
+    result.map_or_else(|| crash(span, TOO_MANY_DIGITS), |value| Ok(Some(value)))
 }
 
 fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {

@@ -50,7 +50,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 
 | Type | Default |
 |---|---|
-| Numbers, `Money` | `0` |
+| Numbers | `0` |
 | `Bool` | `false` |
 | `String` | `""` |
 | Lists, maps, sets | Empty |
@@ -67,10 +67,14 @@ The name is a working name until a trademark check is done. So far a parser, mos
 
 ## 3. Types
 - `Bool`, `String`, `Char`, `Int` (64-bit), `Float` (64-bit), and sized numbers such as `Int32`, `UInt8`.
-- `Money` is an exact decimal amount. It can be added, subtracted and multiplied by a whole number. `.percent(19)` rounds
-  to the cent. It cannot be divided, because that leaves cents over.
+- `Decimal` is an exact decimal number, for prices, weights and rates. It holds about 38 digits, with at most 28 decimals.
+  - `+`, `-` and `*` give the exact result, also with a whole number in `*`. If that has too many digits, they panic.
+  - There is no `/`, because most divisions never end: `a.divide(3, decimals: 2)` says where to stop.
+  - `.round(2)` rounds. Halves round away from zero, here and in `divide`. `.percent(19)` is exact.
+  - Zeros at the end are not kept: `12.50` is written `12.5`. `.to_text(decimals: 2)` gives `"12.50"`.
+  - `n.to_decimal()` converts a whole number.
 - `Date` is a calendar date: `Date(2027, 1, 15)`. `Date.today()` reads the clock.
-- Number literals take the type the context expects, including `Money`.
+- Number literals take the type the context expects, including `Decimal`.
 - No other implicit conversions and no truthiness. Conversions that can fail return an optional.
 - Integer overflow and dividing by zero panic. Whole-number division drops the remainder: `-7 / 2` is `-3`. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
 - Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
@@ -103,11 +107,11 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - So a program never manages memory. Files and other resources are closed with `use` or `defer`, not by freeing an object.
 
 ### data and enum
-- `data Payment(Money amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
+- `data Payment(Decimal amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
   default: `data Todo(String text, Bool done = false)`.
 - An optional body holds computed properties and functions.
 - `config with { size: 14 }` makes a changed copy.
-- `Money total => net + vat` is a computed property. It states its type and is read without parentheses.
+- `Decimal total => net + vat` is a computed property. It states its type and is read without parentheses.
 - Where the type is known, a variant can be written `.Circle(2.0)`.
 - `==` compares `data` and enums by content, and entities by identity.
 - Comparing two types that can never be equal, such as an `Invoice` and a `Customer`, is a compile error.
@@ -158,7 +162,7 @@ cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means
 
 ### Purity
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
-entity state. `pub pure Money total(...)` promises purity to callers. Views and computed properties must be pure.
+entity state. `pub pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
 A trait's function counts as impure unless the trait marks it `pure`.
 
 ## 5. Errors
@@ -178,9 +182,9 @@ A trait's function counts as impure unless the trait marks it `pure`.
 entity Invoice(Customer! customer) {
     Line[] lines
     Payment[] payments
-    Money balance => total - paid
+    Decimal balance => total - paid
     rule "payments do not exceed the total": paid <= total
-    action pay(Money amount, Date today) when amount > 0 { payments += [Payment(amount, on: today)] }
+    action pay(Decimal amount, Date today) when amount > 0 { payments += [Payment(amount, on: today)] }
 }
 ```
 - The header lists what must be supplied to create one. If forgetting a value would be a bug, put it there.
@@ -235,7 +239,7 @@ entity Invoice(Customer! customer) {
 
 ### Saving
 - Each outermost action is saved in the background, in order. The file is a SQLite database, with one table per entity
-  type and a column per field. Numbers, text, money, dates and links are stored plainly, and other values as JSON.
+  type and a column per field. Numbers, text, dates and links are stored plainly, and other values as JSON.
 - While a program has a store open, nothing else can open it.
 - `open` checks every link and rule before the program sees the store. If one is broken, it fails with `IoError` and the
   file stays as it is. It never touches a file that is not a store.
@@ -295,7 +299,7 @@ store Books version 3 {
   you cannot edit; you must own the type or the trait.
 - A trait can be used as a type, as in `Describe[]`; calls are then dispatched at run time.
 - `data` and enums get equality, hashing and debug output when all their parts support them.
-- Generic code is compiled once per memory layout. All references share one copy; `Int`, `Float` and `Money` have their
+- Generic code is compiled once per memory layout. All references share one copy; `Int`, `Float` and `Decimal` have their
   own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
   Release builds may specialize further.
 
@@ -341,7 +345,7 @@ The compiler warns when a field is assigned a value computed from what it held b
   `Button`, `ListItem` and the input widgets below are the others. Every widget accepts `width`, `height`, `grow` and `key`.
 - `bind: place` connects a widget to a variable field, or part of one, in both directions. If a bound list element
   has been replaced since the view ran, the write is dropped and the view runs again.
-- Input widgets are typed: `TextField` binds a `String`, `NumberField` a number, `MoneyField` a `Money`, `DateField` a
+- Input widgets are typed: `TextField` binds a `String`, `NumberField` a number, `DateField` a
   `Date` and `Checkbox` a `Bool`. Text that is not valid is marked in the field and not written.
   `TextArea` binds a `String` with several lines. An empty number is zero, and a zero in a field with a `hint` shows the hint.
 - `for var` gives names that `bind:` can use. Other code cannot assign them, because it may run after the list has changed.

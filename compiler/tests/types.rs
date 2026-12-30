@@ -371,7 +371,7 @@ fn the_invoicing_model_is_fully_checked() {
     for (from, to, expected) in [
         ("balance == 0", "balance == none", "never `none`"),
         ("payments += [Payment(amount, on: today)]", "payments += [amount]", "expected `Payment`"),
-        ("unit_price * quantity", "unit_price * unit_price", "`*` does not work"),
+        ("unit_price * quantity", "unit_price / quantity", "how many decimals"),
         ("try customers.remove(customer)", "customers.remove(customer)", "can fail with `StillReferenced`"),
         ("many Invoice invoices by customer", "many Invoice invoices by client", "no field `client`"),
         ("table Invoice invoices\n", "Invoice[] invoices\n", "in no table"),
@@ -390,7 +390,7 @@ const SHOP: &str = "entity Customer(String name) {
  rule \"named\": not name.is_blank()
  action rename(String new_name) { name = new_name }
 }
-entity Order(Customer! customer, Money total) {
+entity Order(Customer! customer, Decimal total) {
  expose customer.name
  Bool paid
  action pay() when not paid { paid = true }
@@ -400,7 +400,7 @@ store Shop {
  table Order orders
  Int count
  action add_customer(String name) { return customers.add(Customer(name)) }
- action order(Customer customer, Money total) { return orders.add(Order(customer, total)) }
+ action order(Customer customer, Decimal total) { return orders.add(Order(customer, total)) }
 }
 ";
 
@@ -412,7 +412,7 @@ fn shop(rest: &str) -> String {
 fn entities_and_stores() {
     for good in [
         "test \"t\" {\n Shop! s = Shop.in_memory()\n var! c = try s.add_customer(\"Ana\")\n var! o = try s.order(c, 12.50)\n try o.pay()\n assert o.pay() fails NotAllowed\n assert o.name == \"Ana\" and c.orders.length == 1 and o.customer == c\n}",
-        "Money due(Shop s) => s.orders.filter(o => not o.paid).map(o => o.total).sum()",
+        "Decimal due(Shop s) => s.orders.filter(o => not o.paid).map(o => o.total).sum()",
         "Id<Order>? first_id(Shop s) => s.orders.first?.id",
         "Shop! s = try Shop.open(\"a.db\")\nfor c in s.customers { print(c.name) }",
         "entity Counter {\n Int count\n func add() { count += 1 }\n}\nCounter! c = Counter()\nc.add()\nprint(\"{c.count}\")",
@@ -489,20 +489,23 @@ fn relationships_are_checked() {
 }
 
 #[test]
-fn money_and_dates() {
+fn decimals_and_dates() {
     accepts(&[
-        "Money f(Money a, Int n) => a * n + a.percent(19) - 0.99",
-        "Money f(Money a) => 2 * a",
-        "Bool f(Money a) => a > 0 and a != 9.99",
+        "Decimal f(Decimal a, Int n) => a * n + a.percent(19) - 0.99",
+        "Decimal f(Decimal a) => 2 * a * 0.5",
+        "Decimal f(Decimal a, Int n) => (a * a).divide(n.to_decimal(), decimals: 2)",
+        "String f(Decimal a) => a.round(1).to_text(decimals: 2)",
+        "Bool f(Decimal a) => a > 0 and a != 9.99",
         "Int f(Date a, Date b) => if a < b { a.days_until(b) } else { a.year }",
         "Date! d = Date(2028, 2, 29)\nprint(\"{d.plus_days(1)}\")",
         "Date?! d = Date.parse(\"2027-01-15\")\nprint(\"{d}\")",
     ]);
     rejects(&[
-        ("Money f(Money a, Float b) => a + b", "money is exact"),
-        ("Money f(Money a, Money b) => a * b", "`*` does not work"),
-        ("Money f(Money a) => a / 3", "cents over"),
-        ("Money f(Int a) => a", "expected `Money`"),
+        ("Decimal f(Decimal a, Float b) => a + b", "is exact and"),
+        ("Decimal f(Decimal a, Int b) => a + b", "to_decimal"),
+        ("Decimal f() => 0.12345678901234567890123456789", "does not fit"),
+        ("Decimal f(Decimal a) => a / 3", "how many decimals"),
+        ("Decimal f(Int a) => a", "expected `Decimal`"),
         ("Date! d = Date(2027, 2, 29)\nprint(\"{d}\")", "no such date"),
         ("Date d\nprint(\"{d}\")", "has no default"),
         ("Bool f(Date a) => a > 0", "cannot be compared"),
@@ -525,7 +528,7 @@ fn views() {
         format!(
             "data Item(String name, Bool done = false)\nentity Thing {{\n    Int size\n    rule \"r\": size >= 0\n    \
              action grow(Int by) when by > 0 {{ size += by }}\n    void poke() {{ }}\n}}\nview small(Item item) {{ Text(item.name) }}\n\
-             entity S(Thing! thing) {{\n    Int n\n    String name\n    Money cost\n    Bool on\n    Item[] items\n    Item? chosen\n    \
+             entity S(Thing! thing) {{\n    Int n\n    String name\n    Decimal cost\n    Bool on\n    Item[] items\n    Item? chosen\n    \
              func go() {{ n += 1 }}\n    func add(Int by) {{ n += by }}\n    func risky() {{ try fs.write_text(\"a\", \"b\") }}\n    \
              Int twice => n * 2\n    view {{\n{body}\n    }}\n    view part(Int a, Int b = 2) {{ Text(\"{{a}}{{b}}\") }}\n}}\n"
         )
@@ -535,7 +538,7 @@ fn views() {
         "Row { }\nColumn(spacing: 4, width: 10, height: n, grow: 1) { Text(name) }\nScroll { Text(name) }",
         "Button(\"a\", go)\nButton(\"b\", () => add(2))\nButton(\"c\", on_click: () => { n = 5 })\nButton(\"d\", () => try risky())\nButton(\"e\", risky)",
         "Button(\"a\", action: thing.grow(n + 1))\nButton(\"b\", () => { thing.grow(1) catch e { name = \"{e}\" } })",
-        "TextField(bind: name)\nTextArea(bind: name, hint: \"h\")\nNumberField(bind: n)\nMoneyField(bind: cost)\nCheckbox(\"c\", bind: on)",
+        "TextField(bind: name)\nTextArea(bind: name, hint: \"h\")\nNumberField(bind: n)\nNumberField(bind: cost)\nCheckbox(\"c\", bind: on)",
         "for var item in items { Checkbox(item.name, bind: item.done) }\nfor (i, item) in items.enumerate() { Text(\"{i}{item.name}\") }",
         "part(1)\npart(a: 1, b: n)\nfor item in items { small(item) }",
         "Item! item = chosen ?? return\nText(item.name)",
@@ -568,7 +571,7 @@ fn views() {
         ("Button(\"a\", () => risky())", "this can fail with `IoError`"),
         ("TextField(name)", "a binding needs its label"),
         ("TextField(bind: n)", "`TextField` changes a `String`, and this is `Int` | use `NumberField`"),
-        ("NumberField(bind: cost)", "`NumberField` changes a number, and this is `Money` | use `MoneyField`"),
+        ("DateField(bind: cost)", "`DateField` changes a `Date`, and this is `Decimal` | use `NumberField`"),
         ("NumberField(bind: twice)", "`twice` can only be read"),
         ("NumberField(bind: thing.size)", "only `Thing` can change its `size`"),
         ("for item in items { Checkbox(\"a\", bind: item.done) }", "`item` is constant in this loop | write `for var item`"),

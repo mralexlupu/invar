@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod check;
+mod decimal;
 pub mod diag;
 mod foreign;
 mod json;

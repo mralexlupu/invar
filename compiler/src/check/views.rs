@@ -56,7 +56,6 @@ const WIDGETS: &[WidgetInfo] = &[
     widget("TextField", Widget::TextField, FIELD, 1),
     widget("TextArea", Widget::TextArea, FIELD, 1),
     widget("NumberField", Widget::NumberField, FIELD, 1),
-    widget("MoneyField", Widget::MoneyField, FIELD, 1),
     widget("DateField", Widget::DateField, FIELD, 1),
 ];
 
@@ -375,8 +374,7 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.bound_place(place) else { return };
         let (fits, wanted) = match info.kind {
             Widget::Checkbox => (ty == Ty::Bool, "`Bool`"),
-            Widget::NumberField => (ty.is_whole() || ty == Ty::Float, "number"),
-            Widget::MoneyField => (ty == Ty::Money, "`Money`"),
+            Widget::NumberField => (ty.is_number(), "number"),
             Widget::DateField => (ty == Ty::Date, "`Date`"),
             _ => (ty == Ty::Str, "`String`"),
         };
@@ -386,10 +384,9 @@ impl<'a> Checker<'a> {
         let diag = Diag::new(place.span, format!("`{}` changes a {wanted}, and this is `{}`", info.name, self.show(&ty)));
         let other = match ty {
             Ty::Str => "TextField",
-            Ty::Money => "MoneyField",
             Ty::Date => "DateField",
             Ty::Bool => "Checkbox",
-            Ty::Int | Ty::Sized(_) | Ty::Float => "NumberField",
+            Ty::Int | Ty::Sized(_) | Ty::Float | Ty::Decimal => "NumberField",
             _ => return self.errors.push(diag),
         };
         self.errors.push(diag.help(format!("use `{other}`")));

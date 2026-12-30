@@ -11,6 +11,7 @@ mod windows;
 
 use crate::ast::*;
 use crate::check::{Global, Program, Target, TypeKindInfo, library};
+use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
 use crate::tasks::{Hub, Scope, Token};
@@ -53,7 +54,7 @@ pub(crate) fn crash<'a, T>(span: Span, message: impl Into<String>) -> Eval<'a, T
     Err(Stop::Crash(Box::new(Diag::new(span, message))))
 }
 
-fn unsupported<'a, T>(span: Span, what: &str) -> Eval<'a, T> {
+pub(crate) fn unsupported<'a, T>(span: Span, what: &str) -> Eval<'a, T> {
     crash(span, format!("{what} cannot run yet"))
 }
 
@@ -627,7 +628,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(match &expr.kind {
             ExprKind::Int(text) => self.number(text, false, span)?,
             ExprKind::Float(text) => match self.program.notes.get(&span) {
-                Some(Ty::Money) => parse_money(text).map_or_else(|| crash(span, "this amount is too large"), |m| Ok(Value::Money(m)))?,
+                Some(Ty::Decimal) => Decimal::parse(text).map_or_else(|| crash(span, "this number is too large"), |n| Ok(Value::Decimal(n)))?,
                 _ => Value::Float(text.parse().unwrap_or(f64::INFINITY)),
             },
             ExprKind::Char(c) => Value::Char(*c),
@@ -696,7 +697,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     Value::Float(n) => Value::Float(-n),
                     Value::Int(n) => arithmetic(BinaryOp::Sub, Value::Int(0), &Value::Int(n), span)?,
                     Value::Sized(name, n) => arithmetic(BinaryOp::Sub, Value::Sized(name, 0), &Value::Sized(name, n), span)?,
-                    Value::Money(n) => arithmetic(BinaryOp::Sub, Value::Money(0), &Value::Money(n), span)?,
+                    Value::Decimal(n) => n.negate().map_or_else(|| crash(span, TOO_MANY_DIGITS), |n| Ok(Value::Decimal(n)))?,
                     _ => return unsupported(span, "this `-`"),
                 }
             }
@@ -780,7 +781,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(Ty::Int) => whole().and_then(|n| n.try_into().ok()).map(Value::Int),
             Some(Ty::Sized(name)) => whole().map(|n| Value::Sized(name, n)),
             Some(Ty::Float) => text.parse::<f64>().ok().map(|n| Value::Float(if negative { -n } else { n })),
-            Some(Ty::Money) => whole().and_then(|n| n.checked_mul(100)).map(Value::Money),
+            Some(Ty::Decimal) => whole().map(|n| Value::Decimal(Decimal::whole(n))),
             _ => return unsupported(span, "this code"),
         };
         value.map_or_else(|| crash(span, "this number is too large"), Ok)
@@ -1085,7 +1086,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             };
         }
         let sized = SIZED.iter().find(|(n, ..)| n == first);
-        if sized.is_none() && !["Int", "Float", "Money", "Date"].contains(&first.as_str()) {
+        if sized.is_none() && !["Int", "Float", "Decimal", "Date"].contains(&first.as_str()) {
             return Ok(None);
         }
         let arg = match list {
@@ -1105,7 +1106,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let number = text.parse::<f64>().ok().filter(|n| plain && n.is_finite());
                 present(number.map(Value::Float))
             }
-            ("Money", "parse", Value::Str(text)) => present(parse_money(&text).map(Value::Money)),
+            ("Decimal", "parse", Value::Str(text)) => present(Decimal::parse(&text).map(Value::Decimal)),
             ("Date", "parse", Value::Str(text)) => present(parse_date(&text).map(Value::Date)),
             (_, member, arg) => {
                 let Some(&(sized, low, high)) = sized else { return unsupported(span, "this") };
@@ -1853,6 +1854,8 @@ fn compare<'a>(op: BinaryOp, a: &Value<'a>, b: &Value<'a>) -> bool {
     }
 }
 
+pub(crate) const TOO_MANY_DIGITS: &str = "the exact result has too many digits for a `Decimal`; round it earlier, as in `.round(2)`";
+
 /// `+`, `-` and so on. Results that do not fit are a crash, never a wrong number.
 pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a> {
     use BinaryOp::*;
@@ -1872,6 +1875,15 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
             _ => crash(span, "the result is too large for its type"),
         }
     };
+    let decimal = |a: Decimal, b: Decimal| -> Eval<'a> {
+        let result = match op {
+            Add => a.add(b),
+            Sub => a.subtract(b),
+            Mul => a.multiply(b),
+            _ => return unsupported(span, "this calculation"),
+        };
+        result.map_or_else(|| crash(span, TOO_MANY_DIGITS), |n| Ok(Value::Decimal(n)))
+    };
     Ok(match (a, b) {
         (Value::Int(a), Value::Int(b)) => {
             Value::Int(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64)
@@ -1886,10 +1898,11 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
             Mul => a * b,
             _ => a / b,
         }),
-        (Value::Money(a), Value::Money(b) | Value::Sized(_, b)) => Value::Money(whole(a, *b, i128::MIN, i128::MAX)?),
-        (Value::Money(a), Value::Int(b)) => Value::Money(whole(a, (*b).into(), i128::MIN, i128::MAX)?),
-        (Value::Int(a), Value::Money(b)) => Value::Money(whole(a.into(), *b, i128::MIN, i128::MAX)?),
-        (Value::Sized(_, a), Value::Money(b)) => Value::Money(whole(a, *b, i128::MIN, i128::MAX)?),
+        (Value::Decimal(a), Value::Decimal(b)) => decimal(a, *b)?,
+        (Value::Decimal(a), Value::Int(b)) => decimal(a, Decimal::whole((*b).into()))?,
+        (Value::Decimal(a), Value::Sized(_, b)) => decimal(a, Decimal::whole(*b))?,
+        (Value::Int(a), Value::Decimal(b)) => decimal(Decimal::whole(a.into()), *b)?,
+        (Value::Sized(_, a), Value::Decimal(b)) => decimal(Decimal::whole(a), *b)?,
         (Value::List(mut a), Value::List(b)) => {
             Rc::make_mut(&mut a).extend(b.iter().cloned());
             Value::List(a)
@@ -1903,7 +1916,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
     match value {
         Value::Str(_) => "Text",
         Value::Int(_) | Value::Sized(..) => "Whole",
-        Value::Money(_) => "Amount",
+        Value::Decimal(_) => "Decimal",
         Value::Date(_) => "Day",
         Value::List(_) => "List",
         Value::Map(_) => "Map",

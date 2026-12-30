@@ -70,14 +70,14 @@ fn every_kind_of_value_crosses_unchanged() {
             var! shape = Shape.Line(point, point with { name: \"b\" })
             var! map = [\"a\": [1, 2], \"b\": []]
             var! rest = (Code(\"c\"), 'd', Date(2027, 1, 15), true)
-            Money! price = 12.50
+            Decimal! price = 12.50
             UInt8! small = 200
             var! task = s.spawn(() => (shape, map, rest, price, small))
             var! result = task.join()
             assert result == (shape, map, rest, price, small)
             print(\"{result}\")
         }",
-        "(Line(Point(x: 1, y: 2.5, name: none), Point(x: 1, y: 2.5, name: \"b\")), [\"a\": [1, 2], \"b\": []], (\"c\", 'd', 2027-01-15, true), 12.50, 200)",
+        "(Line(Point(x: 1, y: 2.5, name: none), Point(x: 1, y: 2.5, name: \"b\")), [\"a\": [1, 2], \"b\": []], (\"c\", 'd', 2027-01-15, true), 12.5, 200)",
     );
 }
 

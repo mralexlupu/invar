@@ -655,7 +655,7 @@ fn parse_like<'a>(like: &Value<'a>, text: &str) -> Option<Value<'a>> {
             let plain = number.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
             number.parse::<f64>().ok().filter(|n| plain && n.is_finite()).map(Value::Float)
         }
-        Value::Money(_) => parse_money(number).map(Value::Money),
+        Value::Decimal(_) => Decimal::parse(number).map(Value::Decimal),
         Value::Date(_) => parse_date(text).map(Value::Date),
         _ => None,
     }

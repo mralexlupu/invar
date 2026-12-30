@@ -267,7 +267,6 @@ impl<'c> Measure<'c> {
             Kind::TextField => 180.0,
             Kind::TextArea => 240.0,
             Kind::NumberField => 90.0,
-            Kind::MoneyField => 110.0,
             Kind::DateField => 120.0,
         };
         self.widths.borrow_mut().insert(node.id, width);

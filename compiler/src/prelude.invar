@@ -81,6 +81,7 @@ trait Receiver {
 
 trait Whole {
     Float to_float()
+    Decimal to_decimal()
 }
 
 // T is the element type.
@@ -119,9 +120,14 @@ trait Map {
     Map<K, V> remove(K key)
 }
 
-trait Amount {
-    // Rounded to the cent.
-    Money percent(Int percent)
+// Halves round away from zero.
+trait Decimal {
+    Decimal round(Int decimals)
+    Decimal divide(Decimal by, Int decimals)
+    // Always exact.
+    Decimal percent(Int percent)
+    // With exactly this many decimals: `12.50`.
+    String to_text(Int decimals)
 }
 
 trait Day {

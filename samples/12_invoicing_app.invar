@@ -2,14 +2,16 @@
 
 // ---------------------------------------------------------------- Facts
 
-data Line(String description, Int quantity, Money unit_price, Int vat_percent) {
-    Money net => unit_price * quantity
-    Money vat => net.percent(vat_percent)    // rounded to the cent on each line
-    Money total => net + vat
+data Line(String description, Int quantity, Decimal unit_price, Int vat_percent) {
+    Decimal net => (unit_price * quantity).round(2)
+    Decimal vat => net.percent(vat_percent).round(2)    // rounded to the cent on each line
+    Decimal total => net + vat
 }
 
 data Issue(Int number, Date on, Date due)
-data Payment(Money amount, Date on)
+data Payment(Decimal amount, Date on)
+
+String money(Decimal amount) => amount.to_text(decimals: 2)
 
 enum Status { Draft, Open, Overdue, Paid }
 
@@ -18,7 +20,7 @@ enum Status { Draft, Open, Overdue, Paid }
 entity Customer(String name, String email) {
     many Invoice invoices by customer
 
-    Money owed => invoices.filter(i => i.issue != none).map(i => i.balance).sum()
+    Decimal owed => invoices.filter(i => i.issue != none).map(i => i.balance).sum()
 
     rule "a customer has a name": not name.is_blank()
 }
@@ -28,11 +30,11 @@ entity Invoice(Customer! customer) {
     Issue? issue
     Payment[] payments
 
-    Money net => lines.map(line => line.net).sum()
-    Money vat => lines.map(line => line.vat).sum()
-    Money total => net + vat
-    Money paid => payments.map(payment => payment.amount).sum()
-    Money balance => total - paid
+    Decimal net => lines.map(line => line.net).sum()
+    Decimal vat => lines.map(line => line.vat).sum()
+    Decimal total => net + vat
+    Decimal paid => payments.map(payment => payment.amount).sum()
+    Decimal balance => total - paid
     Bool can_be_issued => issue == none and total > 0
 
     rule "an issued invoice has a positive total": issue == none or total > 0
@@ -58,7 +60,8 @@ entity Invoice(Customer! customer) {
         issue = Issue(number, on: today, due: today.plus_days(30))
     }
 
-    action pay(Money amount, Date today) when issue != none and amount > 0 {
+    action pay(Decimal amount, Date today)
+        when issue != none and amount > 0 and amount == amount.round(2) {
         payments += [Payment(amount, on: today)]
     }
 }
@@ -103,8 +106,8 @@ String title(Invoice invoice) {
 
 String document(Invoice invoice) {
     String[]! heading = [title(invoice), "To: {invoice.customer.name}", ""]
-    String[]! rows = invoice.lines.map(line => "{line.quantity} x {line.description}: {line.total}")
-    String[]! totals = ["", "Net: {invoice.net}", "VAT: {invoice.vat}", "Total: {invoice.total}"]
+    String[]! rows = invoice.lines.map(line => "{line.quantity} x {line.description}: {money(line.total)}")
+    String[]! totals = ["", "Net: {money(invoice.net)}", "VAT: {money(invoice.vat)}", "Total: {money(invoice.total)}"]
     return (heading + rows + totals).join("\n")
 }
 
@@ -118,10 +121,10 @@ entity Screen(Books! books) {
 
     String description
     Int quantity = 1
-    Money price
+    Decimal price
     Int vat_percent = 20
 
-    Money received
+    Decimal received
 
     func add_customer() {
         try books.add_customer(customer_name, customer_email)
@@ -162,7 +165,7 @@ entity Screen(Books! books) {
         Column(width: 260, spacing: 6) {
             for customer in books.customers {
                 Row(key: customer.id) {
-                    Text("{customer.name}, owes {customer.owed}")
+                    Text("{customer.name}, owes {money(customer.owed)}")
                     Spacer()
                     Button("New invoice", () => try start_invoice(customer))
                 }
@@ -185,7 +188,7 @@ entity Screen(Books! books) {
                 Row {
                     Text("{line.quantity} x {line.description}")
                     Spacer()
-                    Text("{line.total}")
+                    Text("{money(line.total)}")
                     Button("Remove", action: invoice.remove_line(index))
                 }
             }
@@ -194,18 +197,18 @@ entity Screen(Books! books) {
                 Row(spacing: 6) {
                     TextField(bind: description, hint: "Description", grow: 1)
                     NumberField(bind: quantity, width: 50)
-                    MoneyField(bind: price, hint: "Price", width: 90)
+                    NumberField(bind: price, hint: "Price", width: 90)
                     NumberField(bind: vat_percent, hint: "VAT %", width: 50)
                     Button("Add line", () => try add_line(invoice))
                 }
             } else {
                 Row(spacing: 6) {
-                    MoneyField(bind: received, hint: "Amount received")
+                    NumberField(bind: received, hint: "Amount received", width: 130)
                     Button("Record payment", () => try take_payment(invoice))
                 }
             }
 
-            Text("Net {invoice.net}   VAT {invoice.vat}   Total {invoice.total}   Due {invoice.balance}")
+            Text("Net {money(invoice.net)}   VAT {money(invoice.vat)}   Total {money(invoice.total)}   Due {money(invoice.balance)}")
 
             Row(spacing: 6) {
                 Button("Issue", action: books.issue(invoice, ui.today))
@@ -240,6 +243,7 @@ test "an overpayment is refused and undone" {
     try books.issue(invoice, DAY)
     assert invoice.pay(121, DAY) fails RuleBroken
     assert invoice.payments.is_empty()
+    assert invoice.pay(0.005, DAY) fails NotAllowed    // not a whole number of cents
     try invoice.pay(120, DAY)
     assert invoice.status(DAY) == .Paid
 }

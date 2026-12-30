@@ -130,12 +130,13 @@ fn numbers() {
 }
 
 #[test]
-fn money_and_dates() {
+fn decimals_and_dates() {
     prints(&[
-        ("Money a = 10\nMoney b = 0.05\nprint(\"{a + b} {b - a} {a * 3} {3 * b}\")", "10.05 -9.95 30.00 0.15"),
-        // 0.5 cents rounds away from zero.
-        ("Money a = 0.10\nprint(\"{a.percent(5)} {(-a).percent(5)} {a.percent(4)} {a.percent(19)}\")", "0.01 -0.01 0.00 0.02"),
-        ("print(\"{Money.parse(\"12.5\")} {Money.parse(\"-0.01\")} {Money.parse(\"1.234\")} {Money.parse(\"\")}\")", "12.50 -0.01 none none"),
+        ("Decimal a = 10\nDecimal b = 0.05\nInt n = 3\nUInt8 u = 2\nprint(\"{a + b} {b - a} {a * n} {u * b} {b * b} {a * 0.5}\")", "10.05 -9.95 30 0.1 0.0025 5"),
+        ("Decimal a = 0.1\na += 0.2\na *= 1.5\nprint(\"{a} {a == 0.450} {-a < 0} {[a: 1][0.45]}\")", "0.45 true true 1"),
+        ("Decimal a = 0.10\nprint(\"{a.percent(5)} {a.percent(5).round(2)} {(-a).percent(5).round(2)} {a.percent(4).round(2)}\")", "0.005 0.01 -0.01 0"),
+        ("Decimal a = 10\nInt n = 4\nprint(\"{a.divide(3, decimals: 2)} {a.divide(n.to_decimal(), decimals: 5)} {a.to_text(decimals: 2)}\")", "3.33 2.5 10.00"),
+        ("print(\"{Decimal.parse(\"12.50\")} {Decimal.parse(\"-0.01\")} {Decimal.parse(\"1.234\")} {Decimal.parse(\"\")} {Decimal.parse(\"1e5\")}\")", "12.5 -0.01 1.234 none none"),
         ("Date! d = Date(2028, 2, 28)\nprint(\"{d.plus_days(1)} {d.plus_days(2)} {d.plus_days(-59)}\")", "2028-02-29 2028-03-01 2027-12-31"),
         ("Date! d = Date(2027, month: 12, day: 31)\nprint(\"{d.year} {d.month} {d.day} {d.days_until(Date(2028, 12, 31))}\")", "2027 12 31 366"),
         ("print(\"{Date.parse(\"2027-02-29\")} {Date.parse(\"2028-02-29\")} {Date.parse(\"2027-1-1\")}\")", "none 2028-02-29 none"),
@@ -143,6 +144,9 @@ fn money_and_dates() {
         ("print(\"{Date.today() >= Date(2026, 1, 1)}\")", "true"),
     ]);
     stops(&[
+        ("Decimal a = 1\nprint(\"{a.divide(0, decimals: 2)}\")", "divides by zero"),
+        ("Decimal a = 1\nprint(\"{a.round(29)}\")", "0 to 28 decimals, not 29"),
+        ("Decimal a = 1.1\nfor _i in [1, 2, 3, 4, 5] { a *= a }\nprint(\"{a}\")", "too many digits"),
         ("Int m = 13\nprint(\"{Date(2027, m, 1)}\")", "there is no date 2027-13-1"),
         ("print(\"{Date(9999, 12, 31).plus_days(1)}\")", "outside the years"),
     ]);
@@ -163,7 +167,7 @@ fn text() {
 fn collections() {
     prints(&[
         ("var! a = [3, 1, 2]\nprint(\"{a.sort_by(x => x)} {a.reverse()} {a.sum()} {a.first} {a.last} {a}\")", "[1, 2, 3] [2, 1, 3] 6 3 2 [3, 1, 2]"),
-        ("Money[] a\nFloat[] b\nprint(\"{a.sum()} {b.sum()} {a.first}\")", "0.00 0.0 none"),
+        ("Decimal[] a\nFloat[] b\nprint(\"{a.sum()} {b.sum()} {a.first}\")", "0 0.0 none"),
         ("var! a = [1, 2, 3, 4]\nprint(\"{a.take(2)} {a.drop(3)} {a.take(9)} {a.remove_at(1)} {a.get(9)}\")", "[1, 2] [4] [1, 2, 3, 4] [1, 3, 4] none"),
         ("var! a = [1, 2, 3]\nprint(\"{a.any(x => x > 2)} {a.all(x => x > 2)} {a.find(x => x > 1)} {a.partition(x => x > 1)}\")", "true false 2 ([2, 3], [1])"),
         ("var! g = [\"a\", \"bb\", \"c\"].group_by(s => s.length)\nprint(\"{g} {g[1]?.length} {g[5]?.length}\")", "[1: [\"a\", \"c\"], 2: [\"bb\"]] 2 none"),
@@ -247,7 +251,7 @@ fn errors_travel_as_written() {
 fn json_and_files() {
     let file = TempFile::new("data.json");
     let source = format!(
-        "data T(String text, Bool done = false, Money cost, Date? due)\nenum S {{ Off, On(Int level) }}\n\
+        "data T(String text, Bool done = false, Decimal cost, Date? due)\nenum S {{ Off, On(Int level) }}\n\
          T[]! all = [T(\"a\\\"b\", true, 1.50, Date(2027, 1, 2)), T(\"é\", cost: 2, due: none)]\n\
          try fs.write_text(\"{0}\", json.encode(all))\nprint(try fs.read_text(\"{0}\"))\n\
          T[]! back = try json.decode(try fs.read_text(\"{0}\"))\nprint(\"{{back == all}}\")\n\
@@ -257,7 +261,7 @@ fn json_and_files() {
     );
     prints(&[(
         &source,
-        "[{\"text\":\"a\\\"b\",\"done\":true,\"cost\":\"1.50\",\"due\":\"2027-01-02\"},{\"text\":\"é\",\"done\":false,\"cost\":\"2.00\",\"due\":null}]\ntrue\n[\"Off\",{\"On\":{\"level\":3}}]\ntrue\nT(text: \"x\", done: false, cost: 3.10, due: none)",
+        "[{\"text\":\"a\\\"b\",\"done\":true,\"cost\":\"1.5\",\"due\":\"2027-01-02\"},{\"text\":\"é\",\"done\":false,\"cost\":\"2\",\"due\":null}]\ntrue\n[\"Off\",{\"On\":{\"level\":3}}]\ntrue\nT(text: \"x\", done: false, cost: 3.1, due: none)",
     )]);
     let decode = |ty: &str, text: &str| format!("data P(Int x)\n{ty}! v = try json.decode(\"{text}\")\nprint(\"{{v}}\")");
     stops(&[
@@ -436,7 +440,7 @@ fn generated_inputs_find_the_simplest_failure() {
          test \"c\" for Int[] xs { assert xs.length < 3 }\n\
          test \"d\" for String s, Bool b { assert s.is_empty() or not b }\n\
          test \"e\" for Int x { assert x + 1 > x }\n\
-         enum T { Leaf, Node(T[] parts) }\ndata D(Money m, Date d, Float f, Map<Char, Int8> cs, (Int, Bool)? o, T t)\n\
+         enum T { Leaf, Node(T[] parts) }\ndata D(Decimal m, Date d, Float f, Map<Char, Int8> cs, (Int, Bool)? o, T t)\n\
          test \"f\" for D x { D! y = try json.decode(json.encode(x))\n assert y == x }",
     );
     assert!(results[0].ends_with("it fails when x = 10; the left side is 10, and the right side is 10"), "{}", results[0]);

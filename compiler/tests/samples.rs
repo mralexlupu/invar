@@ -53,7 +53,7 @@ fn invoicing_app_has_the_expected_parts() {
     assert_eq!(count(|k| matches!(k, ItemKind::Data(_))), 3);
     assert_eq!(count(|k| matches!(k, ItemKind::Entity(_))), 3);
     assert_eq!(count(|k| matches!(k, ItemKind::Store { .. })), 1);
-    assert_eq!(count(|k| matches!(k, ItemKind::Function(_))), 2);
+    assert_eq!(count(|k| matches!(k, ItemKind::Function(_))), 3);
     assert_eq!(count(|k| matches!(k, ItemKind::Const { .. })), 2);
     assert_eq!(count(|k| matches!(k, ItemKind::Stmt(_))), 2);
     assert_eq!(count(|k| matches!(k, ItemKind::Test { .. })), 4);

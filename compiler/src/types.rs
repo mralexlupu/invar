@@ -9,7 +9,7 @@ pub enum Ty {
     Bool,
     Str,
     Char,
-    Money,
+    Decimal,
     Date,
     /// An address that C code gave out. Only C code can do something with it.
     Pointer,
@@ -76,7 +76,7 @@ impl Ty {
         matches!(self, Ty::Int | Ty::Sized(_))
     }
     pub fn is_number(&self) -> bool {
-        self.is_whole() || matches!(self, Ty::Float | Ty::Money)
+        self.is_whole() || matches!(self, Ty::Float | Ty::Decimal)
     }
     pub fn range(&self) -> Option<(i128, i128)> {
         match self {

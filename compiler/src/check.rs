@@ -8,11 +8,12 @@ mod upgrades;
 mod views;
 
 pub(crate) use saving::{describe_types, saved_types};
-pub(crate) use upgrades::release;
+pub(crate) use upgrades::{release, rename_money};
 pub(crate) use upgrades::{EntityStep, Source, Step, StepExpr, Upgrades, ValueStep, VariantStep};
 pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 
 use crate::ast::{Body as Body_, *};
+use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
 use crate::sources::Sources;
@@ -691,7 +692,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Bytes", "Id", "Map", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1194,7 +1195,7 @@ impl<'a> Checker<'a> {
             "Bool" => return Ty::Bool,
             "String" => return Ty::Str,
             "Char" => return Ty::Char,
-            "Money" => return Ty::Money,
+            "Decimal" => return Ty::Decimal,
             "Date" => return Ty::Date,
             "Pointer" => return Ty::Pointer,
             _ => {}
@@ -1207,7 +1208,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Bytes", "Map", "Task", "Sender", "Receiver"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Task", "Sender", "Receiver"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -2209,8 +2210,7 @@ impl<'a> Checker<'a> {
                 ExprKind::Index { object, .. } if matches!(self.silent(object), Ty::Map(..)) => ty.clone().optional(),
                 _ => ty.clone(),
             };
-            let scales = matches!(op, BinaryOp::Mul | BinaryOp::Div) && *current.present() == Ty::Money;
-            let right = self.expr(value, Some(if scales { &Ty::Int } else { current.present() }));
+            let right = self.expr(value, Some(current.present()));
             self.arithmetic(op, &current, &right, place.span, value.span)
         };
         if let ExprKind::Name(name) = &place.kind {
@@ -2614,6 +2614,7 @@ impl<'a> Checker<'a> {
             }
             (Ty::None, _) => diag.help(format!("only `{}?` can be `none`", self.show(expected))),
             (Ty::Int, Ty::Float) => diag.help("convert it with `.to_float()`"),
+            (Ty::Int | Ty::Sized(_), Ty::Decimal) => diag.help("convert it with `.to_decimal()`"),
             (_, Ty::Str) if !matches!(found, Ty::Void | Ty::Func { .. }) => diag.help("put it in a string, as in `\"{value}\"`"),
             (_, Ty::Bool) => diag.help("compare it with something, as in `x > 0`"),
             (Ty::Func { result, .. }, _) if self.fits(result, expected) => diag.help("add `()` to call it"),
@@ -2745,11 +2746,11 @@ impl<'a> Checker<'a> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(text) => self.whole_number(text, false, expected, span),
-            ExprKind::Float(text) if expected.map(Ty::present) == Some(&Ty::Money) => {
-                if text.split_once('.').is_some_and(|(_, cents)| cents.len() > 2) {
-                    self.error(span, "money has at most two decimals");
+            ExprKind::Float(text) if expected.map(Ty::present) == Some(&Ty::Decimal) => {
+                if Decimal::parse(text).is_none() {
+                    self.error_help(span, "this number does not fit in `Decimal`", "it holds about 38 digits, with at most 28 decimals and no exponent");
                 }
-                Ty::Money
+                Ty::Decimal
             }
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Char(_) => Ty::Char,
@@ -3363,15 +3364,12 @@ impl<'a> Checker<'a> {
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
         let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_))) };
         // A literal takes the type of the other side, so look at the other side first.
-        let scales = matches!(op, Mul | Div | Rem);
-        let beside = |ty: &Ty| if scales && *ty == Ty::Money { Ty::Int } else { ty.present().clone() };
-        let guide = guide.filter(|t| !(scales && **t == Ty::Money));
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
-            (self.expr(left, Some(&beside(&b))), b)
+            (self.expr(left, Some(b.present())), b)
         } else {
             let a = self.expr(left, guide);
-            let b = self.expr(right, Some(&beside(&a)));
+            let b = self.expr(right, Some(a.present()));
             (a, b)
         };
         if !compares {
@@ -3439,10 +3437,10 @@ impl<'a> Checker<'a> {
             }
         }
         let whole_only = matches!(op, Rem | AddWrap | SubWrap | MulWrap);
-        if *a == Ty::Money || *b == Ty::Money {
+        if *a == Ty::Decimal || *b == Ty::Decimal {
             match (op, a, b) {
-                (Add | Sub, Ty::Money, Ty::Money) => return Ty::Money,
-                (Mul, Ty::Money, other) | (Mul, other, Ty::Money) if other.is_whole() => return Ty::Money,
+                (Add | Sub | Mul, Ty::Decimal, Ty::Decimal) => return Ty::Decimal,
+                (Mul, Ty::Decimal, other) | (Mul, other, Ty::Decimal) if other.is_whole() => return Ty::Decimal,
                 _ => {}
             }
         } else if a == b && a.is_number() && (!whole_only || a.is_whole()) {
@@ -3458,8 +3456,9 @@ impl<'a> Checker<'a> {
         let diag = Diag::new(left.to(right), message);
         self.errors.push(match (a, b) {
             (Ty::Str, _) | (_, Ty::Str) if op == Add => diag.help("put both in one string, as in `\"{a}{b}\"`"),
-            (Ty::Money, Ty::Float) | (Ty::Float, Ty::Money) => diag.help("money is exact and `Float` is not; use `Money` or `.percent(...)`"),
-            (Ty::Money, _) if op == Div => diag.help("dividing money leaves cents over; use `.percent(...)`"),
+            (Ty::Decimal, Ty::Float) | (Ty::Float, Ty::Decimal) => diag.help("`Decimal` is exact and `Float` is not; use `Decimal` for both"),
+            (Ty::Decimal, _) | (_, Ty::Decimal) if op == Div => diag.help("say how many decimals to keep, as in `a.divide(b, decimals: 2)`"),
+            (Ty::Decimal, other) | (other, Ty::Decimal) if other.is_whole() => diag.help("convert the whole number with `.to_decimal()`"),
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => diag.help("convert the `Int` with `.to_float()`"),
             (Ty::List(element), other) if op == Add && self.fits(other, element) => diag.help("put it in a list, as in `+ [item]`"),
             _ => diag,
@@ -3522,7 +3521,7 @@ impl<'a> Checker<'a> {
         let group = match ty {
             Ty::Str => "Text",
             Ty::Int | Ty::Sized(_) => "Whole",
-            Ty::Money => "Amount",
+            Ty::Decimal => "Decimal",
             Ty::Date => "Day",
             Ty::List(element) => {
                 known.insert("T".into(), (**element).clone());
@@ -3580,7 +3579,7 @@ impl<'a> Checker<'a> {
             Ty::Str => "Text",
             Ty::List(_) => "List",
             Ty::Map(..) => "Map",
-            Ty::Money => "Amount",
+            Ty::Decimal => "Decimal",
             Ty::Date => "Day",
             Ty::Bytes => "Bytes",
             Ty::Task(..) => "Task",
@@ -3780,7 +3779,7 @@ impl<'a> Checker<'a> {
         let ty = match first.as_str() {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
-            "Money" => Ty::Money,
+            "Decimal" => Ty::Decimal,
             "Date" => Ty::Date,
             _ => match SIZED.iter().find(|(n, ..)| n == first) {
                 Some((sized, ..)) => Ty::Sized(sized),
@@ -4324,7 +4323,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Bool => "Bool".into(),
         Ty::Str => "String".into(),
         Ty::Char => "Char".into(),
-        Ty::Money => "Money".into(),
+        Ty::Decimal => "Decimal".into(),
         Ty::Date => "Date".into(),
         Ty::Pointer => "Pointer".into(),
         Ty::Bytes => "Bytes".into(),

@@ -107,7 +107,7 @@ entity Customer(String name, String email) {
     many Invoice invoices by customer
 }
 entity Invoice(Customer customer, Date issued_on, Date due) {
-    Money paid = 5
+    Decimal paid = 5
     rule \"due later\": due > issued_on
 }
 store Books version 3 {
@@ -127,7 +127,7 @@ for i in books.invoices { print(\"{i.id} {i.customer.name} {i.issued_on} {i.due}
 #[test]
 fn the_example_in_the_specification_works() {
     upgrades("spec2", &[FIRST, SECOND], "ana@example.com, bob@example.com");
-    let expected = "2 Ana ana@example.com 1\n3 Bob bob@example.com 0\n4 Ana 2027-01-31 2027-03-02 5.00";
+    let expected = "2 Ana ana@example.com 1\n3 Bob bob@example.com 0\n4 Ana 2027-01-31 2027-03-02 5";
     upgrades("spec3", &[FIRST, SECOND, THIRD], expected);
     // A file of the version in between.
     let file = Temp::new("spec_between");
@@ -377,4 +377,18 @@ fn the_release_command_writes_the_file() {
     assert_eq!(std::fs::read_to_string(&versions).unwrap(), first);
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&versions).unwrap();
+}
+
+#[test]
+fn versions_released_before_decimal_still_count() {
+    let own = |amount: &str| format!("{amount}entity A(Money n)\nstore S {{ table A as }}\nS! s = try S.open(\"FILE\")\nprint(\"{{s.as.length}}\")");
+    let source = own("").replace("Money", "Decimal");
+    let old = release(&source, "").replace("Decimal", "Money");
+    assert!(old.contains("A.n: Money"), "{old}");
+    assert_eq!(errors(&source, &old), Vec::<String>::new());
+    // A program may have its own `Money`, which stays what it is.
+    let source = own("type Money = distinct Decimal\n");
+    let versions = release(&source, "");
+    assert!(versions.contains("A.n: Money"), "{versions}");
+    assert_eq!(errors(&source, &versions), Vec::<String>::new());
 }

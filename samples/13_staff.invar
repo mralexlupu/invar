@@ -1,7 +1,7 @@
 entity Person(String name, String email)
 
 // An employee has a person; it is not a kind of person.
-entity Employee(Person! person, String team, Money salary) {
+entity Employee(Person! person, String team, Decimal salary) {
     expose person.name, person.email
 
     action move_to(String new_team) when new_team != team {
@@ -13,7 +13,7 @@ store Company {
     table Person people
     table Employee employees
 
-    action hire(String name, String email, String team, Money salary) {
+    action hire(String name, String email, String team, Decimal salary) {
         var! person = people.add(Person(name, email))
         return employees.add(Employee(person, team, salary))
     }
@@ -21,7 +21,7 @@ store Company {
 
 func payroll(Company company) {
     for entry in company.employees.group_by(e => e.team).entries() {
-        print("{entry.key}: {entry.value.map(e => e.salary).sum()}")
+        print("{entry.key}: {entry.value.map(e => e.salary).sum().to_text(decimals: 2)}")
     }
 }
 

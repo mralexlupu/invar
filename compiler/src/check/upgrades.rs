@@ -242,7 +242,7 @@ impl TypeReader<'_> {
                 "Bool" => Ty::Bool,
                 "String" => Ty::Str,
                 "Char" => Ty::Char,
-                "Money" => Ty::Money,
+                "Decimal" => Ty::Decimal,
                 "Date" => Ty::Date,
                 "Map" | "Entry" => {
                     self.eat("<").then_some(())?;
@@ -303,7 +303,21 @@ fn read_versions(text: &str) -> Result<Vec<Record>, usize> {
         }
         out.push(Record { store: store.to_string(), version, lines: Vec::new() });
     }
+    out.iter_mut().for_each(|record| rename_money(&mut record.lines));
     Ok(out)
+}
+
+/// `Decimal` was called `Money` at first. This changes older descriptions, unless they have their own `Money`.
+pub(crate) fn rename_money(lines: &mut [String]) {
+    if lines.iter().any(|l| ["entity Money", "data Money", "enum Money"].contains(&l.as_str()) || l.starts_with("distinct Money: ")) {
+        return;
+    }
+    let names = HashMap::from([("Money".to_string(), "Decimal".to_string())]);
+    for line in lines.iter_mut().filter(|l| !l.starts_with("rule ")) {
+        if let Some((path, ty)) = line.split_once(": ") {
+            *line = format!("{path}: {}", rename_words(ty, &names));
+        }
+    }
 }
 
 /// Adds the current versions to the text of the versions file.

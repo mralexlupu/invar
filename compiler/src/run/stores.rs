@@ -322,7 +322,7 @@ pub(super) fn to_cell(program: &Program, value: &Value) -> Result<Cell, String> 
         Value::Entity(entity) => Cell::Integer(entity.id as i64),
         Value::Id(_, id) => Cell::Integer(*id as i64),
         Value::Distinct(_, inner) => to_cell(program, inner)?,
-        Value::Str(_) | Value::Char(_) | Value::Money(_) | Value::Date(_) => Cell::Text(show(program, value, false)),
+        Value::Str(_) | Value::Char(_) | Value::Decimal(_) | Value::Date(_) => Cell::Text(show(program, value, false)),
         Value::Enum(_, _, fields) if fields.is_empty() => Cell::Text(show(program, value, false)),
         _ => Cell::Text(json::encode_stored(program, value)?),
     })
@@ -342,7 +342,7 @@ fn from_cell(program: &Program, cell: Cell, ty: &Ty) -> Result<Json, String> {
         Cell::Integer(n) => Json::Number(n.to_string()),
         Cell::Real(n) => Json::Number(format!("{n:?}")),
         Cell::Text(text) => match base {
-            Ty::Str | Ty::Char | Ty::Money | Ty::Date | Ty::Float => Json::Text(text),
+            Ty::Str | Ty::Char | Ty::Decimal | Ty::Date | Ty::Float => Json::Text(text),
             Ty::Int | Ty::Sized(_) => Json::Number(text),
             _ if is_enum && !text.starts_with('{') => Json::Text(text),
             _ => json::parse_stored(&text)?,

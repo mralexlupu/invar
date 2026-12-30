@@ -78,7 +78,7 @@ fn what_c_does_not_have_is_refused() {
         ("Int32 f(Int x)", "C's `int` is `Int32`"),
         ("Int f()", "cannot take or give `Int`"),
         ("void f(Int32[] x)", "cannot take or give `Int32[]`"),
-        ("void f(Money x)", "cannot take or give `Money`"),
+        ("void f(Decimal x)", "cannot take or give `Decimal`"),
         ("void f(Int32? x)", "a function can be missing in C"),
         ("func f()", "states its result"),
         ("void f() fails IoError", "cannot fail with an error"),

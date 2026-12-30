@@ -2,7 +2,8 @@
 
 use crate::check::{Program, TypeKindInfo};
 use crate::types::Ty;
-use crate::value::{Entity, Table, Value, parse_date, parse_money, parts, show_date, show_money, sized_range};
+use crate::decimal::Decimal;
+use crate::value::{Entity, Table, Value, parse_date, parts, show_date, sized_range};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -67,7 +68,7 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Float(n) if stored.is_some() => quote(&n.to_string()),
         Value::Float(_) => return Err("a number that is not finite".into()),
         // As text, because many programs read JSON numbers inexactly.
-        Value::Money(cents) => quote(&show_money(*cents)),
+        Value::Decimal(n) => quote(&n.to_string()),
         Value::Date(days) => quote(&show_date(*days)),
         Value::Str(text) => quote(text),
         Value::Char(c) => quote(&c.to_string()),
@@ -143,9 +144,9 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             }
         }
         (Ty::Float, Json::Number(text)) => Value::Float(text.parse().map_err(|_| format!("`{text}` is not a number"))?),
-        (Ty::Money, Json::Number(text) | Json::Text(text)) => match parse_money(text) {
-            Some(cents) => Value::Money(cents),
-            None => return Err(format!("`{text}` is not an amount of money")),
+        (Ty::Decimal, Json::Number(text) | Json::Text(text)) => match Decimal::parse(text) {
+            Some(n) => Value::Decimal(n),
+            None => return Err(format!("`{text}` is not a `Decimal`")),
         },
         (Ty::Date, Json::Text(text)) => match parse_date(text) {
             Some(days) => Value::Date(days),
@@ -222,7 +223,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         },
         (Ty::Int | Ty::Sized(_) | Ty::Float, _) => return wrong("a number"),
         (Ty::Bool, _) => return wrong("true or false"),
-        (Ty::Str | Ty::Char | Ty::Money | Ty::Date, _) => return wrong("text"),
+        (Ty::Str | Ty::Char | Ty::Decimal | Ty::Date, _) => return wrong("text"),
         (Ty::List(_) | Ty::Tuple(_), _) => return wrong("a list"),
         (Ty::Map(..), _) => return wrong("an object"),
         _ => return Err("this type cannot be read from JSON".into()),

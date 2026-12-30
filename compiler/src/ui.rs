@@ -23,13 +23,12 @@ pub enum Kind {
     TextField,
     TextArea,
     NumberField,
-    MoneyField,
     DateField,
 }
 
 impl Kind {
     pub fn is_field(self) -> bool {
-        matches!(self, Kind::TextField | Kind::TextArea | Kind::NumberField | Kind::MoneyField | Kind::DateField)
+        matches!(self, Kind::TextField | Kind::TextArea | Kind::NumberField | Kind::DateField)
     }
     pub fn holds_widgets(self) -> bool {
         matches!(self, Kind::Column | Kind::Row | Kind::Scroll)

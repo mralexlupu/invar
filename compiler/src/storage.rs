@@ -106,11 +106,13 @@ impl File {
         if info("format")? != FORMAT {
             return Err("it was made by a newer version of Invar".into());
         }
+        let mut shape: Vec<String> = info("shape")?.lines().map(String::from).collect();
+        crate::check::rename_money(&mut shape);
         Ok(Some(Header {
             store: info("store")?,
             // Early files do not say.
             version: info("version").unwrap_or_else(|_| "1".into()).parse().map_err(|_| "it is damaged")?,
-            shape: info("shape")?.lines().map(String::from).collect(),
+            shape,
             next_id: info("next id")?.parse().map_err(|_| "it is damaged")?,
         }))
     }

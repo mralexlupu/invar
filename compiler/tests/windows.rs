@@ -243,14 +243,14 @@ entity Form {
     Int count = 5
     UInt8 small
     Float size = 1.5
-    Money price
+    Decimal price
     Date day = Date(2027, 1, 15)
     func reset() { count = 0 }
     view {
         NumberField(bind: count)
         NumberField(bind: small, hint: "Small")
         NumberField(bind: size)
-        MoneyField(bind: price)
+        NumberField(bind: price)
         DateField(bind: day)
         Text("{count} {small} {size} {price} {day}")
         Button("Reset", reset)
@@ -266,22 +266,22 @@ try ui.run("Form", Form())
             assert_eq!((nodes[field].text.as_str(), !nodes[field].invalid, nodes[5].text.as_str()), (text, valid, values));
         };
         user.sees(
-            r#"Column (NumberField "5", NumberField "", NumberField "1.5", MoneyField "0.00", DateField "2027-01-15", Text "5 0 1.5 0.00 2027-01-15", Button "Reset")"#,
+            r#"Column (NumberField "5", NumberField "", NumberField "1.5", NumberField "0", DateField "2027-01-15", Text "5 0 1.5 0 2027-01-15", Button "Reset")"#,
         );
-        check(user, 0, "7x", false, "5 0 1.5 0.00 2027-01-15");
-        check(user, 0, " 007", true, "7 0 1.5 0.00 2027-01-15");
-        check(user, 0, "99999999999999999999", false, "7 0 1.5 0.00 2027-01-15");
-        check(user, 0, "", true, "0 0 1.5 0.00 2027-01-15");
-        check(user, 1, "256", false, "0 0 1.5 0.00 2027-01-15");
-        check(user, 1, "255", true, "0 255 1.5 0.00 2027-01-15");
-        check(user, 2, "inf", false, "0 255 1.5 0.00 2027-01-15");
-        check(user, 2, "2.", true, "0 255 2.0 0.00 2027-01-15");
-        check(user, 3, "12.", true, "0 255 2.0 12.00 2027-01-15");
-        check(user, 3, "12.505", false, "0 255 2.0 12.00 2027-01-15");
-        check(user, 4, "2027-02-30", false, "0 255 2.0 12.00 2027-01-15");
-        check(user, 4, "2028-02-29", true, "0 255 2.0 12.00 2028-02-29");
+        check(user, 0, "7x", false, "5 0 1.5 0 2027-01-15");
+        check(user, 0, " 007", true, "7 0 1.5 0 2027-01-15");
+        check(user, 0, "99999999999999999999", false, "7 0 1.5 0 2027-01-15");
+        check(user, 0, "", true, "0 0 1.5 0 2027-01-15");
+        check(user, 1, "256", false, "0 0 1.5 0 2027-01-15");
+        check(user, 1, "255", true, "0 255 1.5 0 2027-01-15");
+        check(user, 2, "inf", false, "0 255 1.5 0 2027-01-15");
+        check(user, 2, "2.", true, "0 255 2.0 0 2027-01-15");
+        check(user, 3, "12.", true, "0 255 2.0 12 2027-01-15");
+        check(user, 3, "12,5", false, "0 255 2.0 12 2027-01-15");
+        check(user, 4, "2027-02-30", false, "0 255 2.0 12 2027-01-15");
+        check(user, 4, "2028-02-29", true, "0 255 2.0 12 2028-02-29");
         // When the program changes the value, that is what the field shows.
-        check(user, 0, "12", true, "12 255 2.0 12.00 2028-02-29");
+        check(user, 0, "12", true, "12 255 2.0 12 2028-02-29");
         user.click("Reset");
         assert_eq!(user.session.screen.root.children[0].text, "0");
     });

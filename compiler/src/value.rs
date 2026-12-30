@@ -2,6 +2,7 @@
 
 use crate::ast::{Body, Name};
 use crate::check::{FunctionInfo, Program, TypeKindInfo};
+use crate::decimal::Decimal;
 use crate::tasks::{ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
 use std::cell::{Cell, RefCell};
@@ -21,8 +22,7 @@ pub(crate) enum Value<'a> {
     Int(i64),
     Sized(&'static str, i128),
     Float(f64),
-    /// In cents.
-    Money(i128),
+    Decimal(Decimal),
     /// Days since 1970-01-01.
     Date(i64),
     Str(Rc<str>),
@@ -170,7 +170,7 @@ impl PartialEq for Value<'_> {
             (Int(a), Int(b)) => a == b,
             (Sized(_, a), Sized(_, b)) => a == b,
             (Float(a), Float(b)) => a == b,
-            (Money(a), Money(b)) => a == b,
+            (Decimal(a), Decimal(b)) => a == b,
             (Date(a), Date(b)) => a == b,
             (Str(a), Str(b)) => a == b,
             (Char(a), Char(b)) => a == b,
@@ -205,7 +205,8 @@ impl Hash for Value<'_> {
             Void | None | Float(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
-            Sized(_, a) | Money(a) => a.hash(state),
+            Sized(_, a) => a.hash(state),
+            Decimal(a) => a.hash(state),
             Str(a) => a.hash(state),
             Bytes(a) => a.hash(state),
             Char(a) => a.hash(state),
@@ -241,7 +242,8 @@ impl<'a> Value<'a> {
         use Value::*;
         match (self, other) {
             (Int(a), Int(b)) | (Date(a), Date(b)) => Some(a.cmp(b)),
-            (Sized(_, a), Sized(_, b)) | (Money(a), Money(b)) => Some(a.cmp(b)),
+            (Sized(_, a), Sized(_, b)) => Some(a.cmp(b)),
+            (Decimal(a), Decimal(b)) => Some(a.cmp(b)),
             (Float(a), Float(b)) => a.partial_cmp(b),
             (Str(a), Str(b)) => Some(a.cmp(b)),
             (Char(a), Char(b)) => Some(a.cmp(b)),
@@ -253,7 +255,7 @@ impl<'a> Value<'a> {
     pub fn has_type(&self, ty: &Ty) -> bool {
         match (self, ty) {
             (Value::Void, Ty::Void) | (Value::Bool(_), Ty::Bool) | (Value::Int(_), Ty::Int) => true,
-            (Value::Float(_), Ty::Float) | (Value::Money(_), Ty::Money) | (Value::Date(_), Ty::Date) => true,
+            (Value::Float(_), Ty::Float) | (Value::Decimal(_), Ty::Decimal) | (Value::Date(_), Ty::Date) => true,
             (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) | (Value::Pointer(_), Ty::Pointer) | (Value::Bytes(_), Ty::Bytes) => true,
             (Value::Sized(a, _), Ty::Sized(b)) => a == b,
             (Value::None, Ty::Optional(_)) => true,
@@ -276,7 +278,7 @@ impl<'a> Value<'a> {
             Ty::Int => Value::Int(0),
             Ty::Sized(name) => Value::Sized(name, 0),
             Ty::Float => Value::Float(0.0),
-            Ty::Money => Value::Money(0),
+            Ty::Decimal => Value::Decimal(Decimal::default()),
             Ty::Bool => Value::Bool(false),
             Ty::Str => Value::text(""),
             Ty::List(_) => Value::list(Vec::new()),
@@ -297,7 +299,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Int(n) => n.to_string(),
         Value::Sized(_, n) => n.to_string(),
         Value::Float(n) => format!("{n:?}"),
-        Value::Money(cents) => show_money(*cents),
+        Value::Decimal(n) => n.to_string(),
         Value::Date(days) => show_date(*days),
         Value::Str(text) if quoted => format!("{text:?}"),
         Value::Str(text) => text.to_string(),
@@ -348,28 +350,6 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub(crate) fn show_money(cents: i128) -> String {
-    let sign = if cents < 0 { "-" } else { "" };
-    let cents = cents.unsigned_abs();
-    format!("{sign}{}.{:02}", cents / 100, cents % 100)
-}
-
-/// Reads `12`, `12.5` or `-12.50`.
-pub(crate) fn parse_money(text: &str) -> Option<i128> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
-    let is_number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    if !is_number(whole) || !is_number(part) || part.len() > 2 {
-        return None;
-    }
-    let part: i128 = format!("{part:0<2}").parse().ok()?;
-    let cents = whole.parse::<i128>().ok()?.checked_mul(100)?.checked_add(part)?;
-    Some(if negative { -cents } else { cents })
 }
 
 /// The first and last day that a `Date` can hold: years 1 to 9999.

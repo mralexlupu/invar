@@ -4,6 +4,7 @@
 //! can change is ever shared. Everything here is guarded by one lock, the hub's. A task waits until something changes
 //! and then looks again whether it can go on.
 
+use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::value::{Table, Value, parts};
 use std::collections::VecDeque;
@@ -21,7 +22,7 @@ pub(crate) enum Parcel {
     Int(i64),
     Sized(&'static str, i128),
     Float(f64),
-    Money(i128),
+    Decimal(Decimal),
     Date(i64),
     Str(Arc<str>),
     Bytes(Arc<[u8]>),
@@ -49,7 +50,7 @@ impl Parcel {
             Value::Int(n) => Parcel::Int(*n),
             Value::Sized(name, n) => Parcel::Sized(name, *n),
             Value::Float(n) => Parcel::Float(*n),
-            Value::Money(n) => Parcel::Money(*n),
+            Value::Decimal(n) => Parcel::Decimal(*n),
             Value::Date(n) => Parcel::Date(*n),
             Value::Str(text) => Parcel::Str(Arc::from(&**text)),
             Value::Bytes(bytes) => Parcel::Bytes(Arc::from(&**bytes)),
@@ -77,7 +78,7 @@ impl Parcel {
             Parcel::Int(n) => Value::Int(*n),
             Parcel::Sized(name, n) => Value::Sized(name, *n),
             Parcel::Float(n) => Value::Float(*n),
-            Parcel::Money(n) => Value::Money(*n),
+            Parcel::Decimal(n) => Value::Decimal(*n),
             Parcel::Date(n) => Value::Date(*n),
             Parcel::Str(text) => Value::text(&**text),
             Parcel::Bytes(bytes) => Value::Bytes(Rc::from(&**bytes)),

@@ -65,7 +65,7 @@ fn known_type(word: &str) -> Option<&'static str> {
         "string" | "str" => "String",
         "bool" | "boolean" => "Bool",
         "char" => "Char",
-        "decimal" => "Money",
+        "decimal" => "Decimal",
         _ => return None,
     })
 }
