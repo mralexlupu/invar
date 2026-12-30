@@ -14,6 +14,8 @@ struct Robot<'s> {
     rest: Duration,
     /// Where the window tells an input method that the cursor is.
     cursor: Option<Rect>,
+    /// What was last copied.
+    copied: Option<String>,
 }
 
 struct Lab<F>(F);
@@ -24,7 +26,7 @@ impl<F: FnMut(&mut Robot)> Frontend for Lab<F> {
         ctx.enable_accesskit();
         set_style(&ctx);
         let app = App::new(session, |_| Ok(None));
-        let mut robot = Robot { ctx, app, size: vec2(900.0, 640.0), time: 0.0, spoken: Vec::new(), rest: Duration::ZERO, cursor: None };
+        let mut robot = Robot { ctx, app, size: vec2(900.0, 640.0), time: 0.0, spoken: Vec::new(), rest: Duration::ZERO, cursor: None, copied: None };
         robot.wait();
         (self.0)(&mut robot);
         Ok(())
@@ -65,6 +67,11 @@ impl Robot<'_> {
         }
         self.rest = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.cursor = output.platform_output.ime.as_ref().map(|i| i.cursor_rect);
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         output.drop_without_applying_deltas();
     }
     fn wait(&mut self) {
@@ -608,5 +615,33 @@ fn wide_digits_are_numbers() {
         robot.wait();
         robot.node("[ab] [] -12");
         assert!(!robot.node("N").invalid);
+    });
+}
+
+#[test]
+fn cut_copy_and_paste() {
+    show(COMPOSE, |robot| {
+        robot.click("F");
+        robot.keys(Modifiers::COMMAND, Key::A);
+        robot.frame(vec![Input::Copy]);
+        assert_eq!(robot.copied.take().as_deref(), Some("ab"));
+        robot.frame(vec![Input::Cut]);
+        robot.wait();
+        assert_eq!(robot.copied.take().as_deref(), Some("ab"));
+        robot.node("[] [] 0");
+        robot.click("G");
+        // Lines from elsewhere fit in a field with one line.
+        robot.frame(vec![Input::Paste("x 王\ny".into())]);
+        robot.wait();
+        robot.node("[] [x 王 y] 0");
+        robot.click("N");
+        robot.frame(vec![Input::Paste(" 42\n".into())]);
+        robot.wait();
+        robot.node("[] [x 王 y] 42");
+        // It is stored before a shortcut in the same moment runs.
+        robot.click("F");
+        robot.frame(vec![Input::Paste("new".into()), press(Key::S, Modifiers::COMMAND), release(Key::S)]);
+        robot.wait();
+        robot.node("[\"new\"]");
     });
 }

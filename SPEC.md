@@ -408,6 +408,7 @@ The compiler warns when a field is assigned a value computed from what it held b
 - Input methods, as for Chinese, Japanese and Korean, work in all fields. A bound variable gets the text once it is
   put together, or when the user goes elsewhere. Until then, Tab, Enter and shortcuts do nothing in the window. Number
   and date fields also take wide digits, such as `１２`.
+- Fields cut, copy and paste with the clipboard of the system. A line break pasted into a field with one line becomes a space.
 - The toolkit draws its own widgets and brings a font for Latin and Cyrillic letters. For other characters it uses the
   fonts of the system. Screen readers are also required for 1.0.
 - Freeing memory must not hold up a window: the circle collector works in small steps, most of them while the program
