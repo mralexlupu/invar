@@ -8,8 +8,15 @@ publish = false
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+libffi = "5.3.0"
+libloading = "0.9.1"
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# A library that the tests call as if it were written in C.
+[[example]]
+name = "c_library"
+crate-type = ["cdylib"]
 
 # Enough to name lines in a crash. More makes the compiler, and so what `invar build` copies in tests, much larger.
 [profile.dev]

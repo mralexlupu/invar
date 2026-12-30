@@ -136,6 +136,7 @@ pub(crate) struct Machine<'a, 'o> {
     marks: Vec<Mark>,
     window: Window<'a>,
     saved: Vec<SavedStore<'a>>,
+    foreign: crate::foreign::Foreign,
     next_id: u64,
     stack_base: usize,
 }
@@ -171,6 +172,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             marks: Vec::new(),
             window: Window::new(link),
             saved: Vec::new(),
+            foreign: crate::foreign::Foreign::new(sources.folder.clone()),
             next_id: 1,
             stack_base: stack_address(),
         };
@@ -1289,8 +1291,11 @@ impl<'a, 'o> Machine<'a, 'o> {
     fn call_declared(&mut self, id: usize, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
         self.guard_stack(span)?;
         let info = &self.program.functions[id];
-        let Some(body) = info.decl.body.as_ref().filter(|_| !info.foreign) else {
-            return unsupported(span, "foreign code");
+        if info.foreign.is_some() {
+            return self.call_foreign(id, &args, span);
+        }
+        let Some(body) = &info.decl.body else {
+            return unsupported(span, "this function");
         };
         let mut env = Env { vars: Vec::with_capacity(args.len() + 4), this };
         for (param, value) in info.decl.params.iter().zip(args) {
@@ -1300,6 +1305,24 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some((when, _)) => self.action(&info.decl.name.text, when, body, &mut env),
             None => self.body(body, &mut env),
         }
+    }
+
+    fn call_foreign(&mut self, id: usize, args: &[Value<'a>], span: Span) -> Eval<'a> {
+        let program = self.program;
+        let info = &program.functions[id];
+        let (Some(from), Some(signature)) = (info.foreign, &info.signature) else {
+            return unsupported(span, "this function");
+        };
+        let name = &info.decl.name.text;
+        let wanted = || crate::foreign::Wanted {
+            library: from.library,
+            symbol: info.decl.symbol.as_ref().map_or(name, |s| &s.text),
+            params: signature.params.iter().map(|p| &p.ty).collect(),
+            result: &signature.result,
+        };
+        // C code may print too, or end the program.
+        let _ = self.out.flush();
+        self.foreign.call(id, &program.types, wanted, args).or_else(|problem| crash(span, format!("`{name}` cannot be used: {problem}")))
     }
 
     /// Runs the body of a function. An error that leaves it becomes a failed call.

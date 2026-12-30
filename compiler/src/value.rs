@@ -35,6 +35,8 @@ pub(crate) enum Value<'a> {
     Entity(Rc<Entity<'a>>),
     Id(usize, u64),
     Func(Rc<Func<'a>>),
+    /// Never zero.
+    Pointer(usize),
 }
 
 /// The values inside another value.
@@ -169,6 +171,7 @@ impl PartialEq for Value<'_> {
             (Entity(a), Entity(b)) => Rc::ptr_eq(a, b),
             (Id(s, a), Id(t, b)) => s == t && a == b,
             (Func(a), Func(b)) => Rc::ptr_eq(a, b),
+            (Pointer(a), Pointer(b)) => a == b,
             _ => false,
         }
     }
@@ -194,6 +197,7 @@ impl Hash for Value<'_> {
             Distinct(_, a) => a.hash(state),
             Entity(a) => (a.ty, a.id).hash(state),
             Id(ty, a) => (ty, a).hash(state),
+            Pointer(a) => a.hash(state),
         }
     }
 }
@@ -230,7 +234,7 @@ impl<'a> Value<'a> {
         match (self, ty) {
             (Value::Void, Ty::Void) | (Value::Bool(_), Ty::Bool) | (Value::Int(_), Ty::Int) => true,
             (Value::Float(_), Ty::Float) | (Value::Money(_), Ty::Money) | (Value::Date(_), Ty::Date) => true,
-            (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) => true,
+            (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) | (Value::Pointer(_), Ty::Pointer) => true,
             (Value::Sized(a, _), Ty::Sized(b)) => a == b,
             (Value::None, Ty::Optional(_)) => true,
             (value, Ty::Optional(inner)) => value.has_type(inner),
@@ -279,6 +283,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Str(text) => text.to_string(),
         Value::Char(c) if quoted => format!("{c:?}"),
         Value::Char(c) => c.to_string(),
+        Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),
         Value::Map(map) if map.entries.is_empty() => "[:]".into(),
         Value::Map(map) => {

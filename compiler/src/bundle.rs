@@ -90,7 +90,9 @@ fn find(file: &mut File) -> std::io::Result<Option<Vec<u8>>> {
 /// The program inside the one that is running, if there is one.
 pub fn own() -> Option<Packed> {
     let mut file = File::open(std::env::current_exe().ok()?).ok()?;
-    unpack(&find(&mut file).ok()??)
+    let mut packed = unpack(&find(&mut file).ok()??)?;
+    packed.sources.folder = std::env::current_exe().ok()?.parent()?.into();
+    Some(packed)
 }
 
 /// Prepares a Windows program: without its signature, which no longer fits, and without a console if it has a window.

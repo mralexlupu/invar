@@ -22,6 +22,8 @@ pub struct Sources {
     pub modules: Vec<Module>,
     /// The released versions of its stores, as `release` wrote them. Empty if there are none.
     pub versions: String,
+    /// Where libraries that come with the program are. It starts as the folder of the entry file.
+    pub folder: std::path::PathBuf,
     /// What is wrong with how the files are written, or with finding them.
     pub(crate) errors: Vec<Diag>,
 }
@@ -35,7 +37,7 @@ impl Sources {
         let entry = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let entry = entry.strip_suffix(".invar").unwrap_or(entry).to_string();
         let folder = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
-        let mut sources = Sources { modules: Vec::new(), versions, errors: Vec::new() };
+        let mut sources = Sources { modules: Vec::new(), versions, folder: folder.into(), errors: Vec::new() };
         sources.add(entry.clone(), path.into(), text);
         let mut next = 0;
         while next < sources.modules.len() {

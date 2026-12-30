@@ -29,6 +29,7 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<usize>
             ty.any(&mut |part| {
                 match part {
                     Ty::Func { .. } => problem = Some("it holds a function".to_string()),
+                    Ty::Pointer => problem = Some("a `Pointer` means nothing once the program has ended".into()),
                     Ty::Named(id) => match &types[*id].kind {
                         TypeKindInfo::Trait(_) => problem = Some(format!("`{}` can be any type", types[*id].name)),
                         TypeKindInfo::Entity(info) if info.is_store => problem = Some("it holds a store".into()),

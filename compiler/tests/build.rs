@@ -111,3 +111,20 @@ fn building_replaces_only_what_it_made() {
         assert_eq!(folder.invar(wrong).0, Some(2));
     }
 }
+
+#[test]
+fn a_built_program_finds_the_library_next_to_it() {
+    let folder = Folder::new("library");
+    let name = format!("{}c_library{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    let made = Path::new(env!("CARGO_BIN_EXE_invar")).with_file_name("examples").join(&name);
+    folder.write("app.invar", "extern \"C\" from \"c_library\" { Int32 same_i32(Int32 value) }\nprint(\"{unsafe { same_i32(3) }}\")");
+    assert_eq!(folder.invar(&["build", "app.invar"]).0, Some(0));
+    let (built, elsewhere) = (folder.0.join(program("app")), folder.0.join("elsewhere"));
+    std::fs::create_dir(&elsewhere).unwrap();
+    // The folder that the program is started from does not count: anyone may have put something there.
+    std::fs::copy(&made, elsewhere.join(&name)).unwrap();
+    let (code, _, problem) = start(&built, &[], &elsewhere);
+    assert!(code == Some(1) && problem.contains("cannot load the library `c_library`"), "{problem}");
+    std::fs::copy(&made, folder.0.join(&name)).unwrap();
+    assert_eq!(start(&built, &[], &elsewhere), (Some(0), "3\n".into(), String::new()));
+}

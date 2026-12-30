@@ -90,6 +90,8 @@ enum ParamsOf {
 enum BodyRule {
     Required,
     Forbidden,
+    /// The name in C may follow, as in `= "MessageBoxW"`.
+    Foreign,
 }
 
 struct Parser {
@@ -349,6 +351,11 @@ impl Parser {
         Ok(text)
     }
 
+    fn text(&mut self, what: &str) -> Parsed<Text> {
+        let span = self.span();
+        Ok(Name { text: self.plain_text(what)?, span })
+    }
+
     // ------------------------------------------------------------ Items
 
     fn file(&mut self) -> File {
@@ -434,7 +441,7 @@ impl Parser {
             self.advance();
             let name = self.type_name("a trait")?;
             let open = self.expect("{")?;
-            return Ok(ItemKind::Trait { name, functions: self.signatures(open) });
+            return Ok(ItemKind::Trait { name, functions: self.signatures(open, BodyRule::Forbidden) });
         }
         if self.is_soft("extend") {
             self.advance();
@@ -444,9 +451,10 @@ impl Parser {
         }
         if self.is_soft_text("extern") {
             self.advance();
-            let abi = self.plain_text("the kind of foreign code")?;
+            let abi = self.text("the kind of foreign code")?;
+            let library = if self.eat_word("from") { Some(self.text("the name of the library")?) } else { None };
             let open = self.expect("{")?;
-            return Ok(ItemKind::Extern { abi, functions: self.signatures(open) });
+            return Ok(ItemKind::Extern { abi, library, functions: self.signatures(open, BodyRule::Foreign) });
         }
         if self.is_soft_text("test") {
             return self.test();
@@ -454,7 +462,7 @@ impl Parser {
         if self.is_soft("view") {
             return Ok(ItemKind::View(self.view()?));
         }
-        if let Some(function) = self.function_start(false)? {
+        if let Some(function) = self.function_start(BodyRule::Required)? {
             return Ok(ItemKind::Function(function));
         }
         if public {
@@ -591,6 +599,7 @@ impl Parser {
                 params,
                 fails: Vec::new(),
                 body: Some(Body::Block(self.block()?)),
+                symbol: None,
             };
             return Ok(MemberKind::Action { function, when });
         }
@@ -623,7 +632,7 @@ impl Parser {
         if self.is_word("view") && (self.ahead_is(1, "{") || self.name_ahead(1).is_some()) {
             return Ok(MemberKind::View(self.view()?));
         }
-        if let Some(function) = self.function_start(false)? {
+        if let Some(function) = self.function_start(BodyRule::Required)? {
             return Ok(MemberKind::Function(function));
         }
         if self.is_word("var") {
@@ -716,9 +725,9 @@ impl Parser {
 
     // ------------------------------------------------------------ Functions
 
-    fn signatures(&mut self, open: Span) -> Vec<Function> {
+    fn signatures(&mut self, open: Span, rule: BodyRule) -> Vec<Function> {
         self.entries(open, |p| {
-            let Some(function) = p.function_start(true)? else {
+            let Some(function) = p.function_start(rule)? else {
                 return Err(p.expected("a function"));
             };
             p.end_of_line()?;
@@ -727,7 +736,7 @@ impl Parser {
     }
 
     /// Reads a function if one starts here. Otherwise reads nothing.
-    fn function_start(&mut self, signature: bool) -> Parsed<Option<Function>> {
+    fn function_start(&mut self, rule: BodyRule) -> Parsed<Option<Function>> {
         let mut attributes = Vec::new();
         while self.eat("@") {
             attributes.push(self.name("an attribute")?);
@@ -754,7 +763,6 @@ impl Parser {
                 None => return Ok(None),
             }
         };
-        let rule = if signature { BodyRule::Forbidden } else { BodyRule::Required };
         self.function(pure, attributes, result, rule).map(Some)
     }
 
@@ -783,11 +791,12 @@ impl Parser {
                     .help("remove `fails`, or replace `func` with the return type"),
             );
         }
-        if rule == BodyRule::Forbidden {
+        if rule != BodyRule::Required {
             if self.is("{") || self.is("=>") {
                 return Err(Diag::new(self.span(), "only the signature belongs here").help("remove the body"));
             }
-            return Ok(Function { pure, attributes, result, name, generics, params, fails, body: None });
+            let symbol = if rule == BodyRule::Foreign && self.eat("=") { Some(self.text("the name in C")?) } else { None };
+            return Ok(Function { pure, attributes, result, name, generics, params, fails, body: None, symbol });
         }
         let body = if self.eat("=>") {
             Body::Expr(Box::new(self.expr()?))
@@ -796,7 +805,7 @@ impl Parser {
         } else {
             return Err(self.expected("`{` or `=>`"));
         };
-        Ok(Function { pure, attributes, result, name, generics, params, fails, body: Some(body) })
+        Ok(Function { pure, attributes, result, name, generics, params, fails, body: Some(body), symbol: None })
     }
 
     fn fails(&mut self) -> Parsed<Vec<Type>> {

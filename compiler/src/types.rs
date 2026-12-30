@@ -11,6 +11,8 @@ pub enum Ty {
     Char,
     Money,
     Date,
+    /// An address that C code gave out. Only C code can do something with it.
+    Pointer,
     /// The identity of an entity.
     Id(usize),
     Void,

@@ -16,12 +16,12 @@ entity Book(String title) {
 }
 ```
 
-**Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
-samples. The type checker covers everything except parallel code and a few library types; it says so when a file
-uses them. An interpreter runs programs, their windows and their tests, with the same exceptions. It saves
-stores to disk and upgrades files of older versions, but it cannot call C yet. `invar build` makes one executable from a
-program, on Linux and Windows; it contains the interpreter and the source. Tests run on Linux and Windows for
-every push, but no window has been opened on Windows yet.
+**Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the samples.
+The type checker covers everything except parallel code and a few library types; it says so when a file uses them. An
+interpreter runs programs, their windows and their tests, with the same exceptions. It saves stores to disk and
+upgrades files of older versions, and calls C functions that take numbers, text and handles. `invar build` makes one
+executable from a program, on Linux and Windows; it contains the interpreter and the source. Tests run on Linux and
+Windows for every push, but no window has been opened on Windows yet.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar) and a

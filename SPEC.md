@@ -76,6 +76,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
 - A `Char` is written `'a'`.
 - Strings are immutable and interpolate: `"Hello {name}"`. A literal brace is `\{`.
+- `Pointer` is an address that C code gave out (section 11).
 - `type UserId = distinct Int` creates a separate type. Build it with `UserId(5)` and read it with `.value`.
 
 | Declaration | Meaning | Use for |
@@ -334,8 +335,46 @@ The compiler warns when a field is assigned a value computed from what it held b
 - An error that leaves a test fails it.
 
 ## 11. C interop
-`extern "C"` declares foreign functions. Calling one requires `unsafe`, and the guarantees above then depend on the
-wrapper being correct. Foreign calls that may block are marked `@blocking` and run on a separate thread.
+```
+type Tree = distinct Pointer
+
+extern "C" from "cjson" {
+    Tree? parse(String text) = "cJSON_Parse"
+    Int32 size(Tree tree) = "cJSON_GetArraySize"
+    void free(Tree tree) = "cJSON_Delete"
+}
+
+// How many items a JSON list has, or none if the text is not JSON.
+pub Int32? count_items(String json) {
+    Tree! tree = unsafe { parse(json) } ?? return none
+    defer unsafe { free(tree) }
+    return unsafe { size(tree) }
+}
+```
+- `extern "C"` declares foreign functions. Calling one requires `unsafe`, and the guarantees above then depend on the
+  declaration and the wrapper being correct. A wrong type in a declaration is not noticed.
+- `= "cJSON_Parse"` gives the name in C, if it differs. Without `from`, a function is in C's standard library.
+- `from "sqlite3"` finds `sqlite3.dll`, `libsqlite3.so` or `libsqlite3.dylib`: first next to the program, then where the
+  system keeps its libraries, but never in the folder that the program happens to be started from. A name that already
+  has such an ending is used as it is. `invar build` does not copy libraries.
+- A library is loaded when one of its functions is first called, so one program can declare libraries of several systems.
+  If the library or the function is missing, the program panics.
+
+| Invar | C |
+|---|---|
+| `Int8` to `Int64`, `UInt8` to `UInt64` | The integer of that size. `int` is `Int32`, so `Int` is refused |
+| `Float`, `Bool` | `double`, `bool` |
+| `String` | `const char*`, in UTF-8. An argument is valid only during the call. A result is copied, and never freed |
+| `Pointer` | Any address, such as a handle. Invar can only compare it and give it back |
+| `String?`, `Pointer?` | The same, where NULL is `none`. A NULL without the `?` is a panic |
+| A `distinct` type of one of these | The same. It keeps different handles apart |
+
+- Foreign functions cannot be passed around as values. Undoing an action does not undo what foreign code did.
+- If foreign code crashes, the program ends at once, which loses as much as a power cut.
+- Foreign calls that may block are marked `@blocking` and will run on a separate thread. For now they hold up the program.
+- Many Windows functions take text in UTF-16, which is not possible yet. Those that end in `A` read other letters than
+  A to Z wrongly.
+- Not possible yet: C's `float` and `long`, structs, arrays, pointers to fill in, callbacks, and functions with `...`.
 
 A package that contains `unsafe` or `extern` must declare it in its manifest; otherwise it does not compile. The app
 approves each such package by name, including indirect dependencies. An update that starts using `unsafe` stops the build

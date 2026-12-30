@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod check;
 pub mod diag;
+mod foreign;
 mod json;
 pub mod lexer;
 mod library;

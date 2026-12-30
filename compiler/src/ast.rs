@@ -32,7 +32,8 @@ pub enum ItemKind {
     Store { name: Name, version: Option<Version>, members: Vec<Member> },
     Trait { name: Name, functions: Vec<Function> },
     Extend { ty: Type, traits: Vec<Type>, members: Vec<Member> },
-    Extern { abi: String, functions: Vec<Function> },
+    /// `library` is what follows `from`.
+    Extern { abi: Text, library: Option<Text>, functions: Vec<Function> },
     Function(Function),
     View(View),
     Test { name: String, inputs: Vec<Param>, body: Block },
@@ -121,7 +122,12 @@ pub struct Function {
     pub params: Vec<Param>,
     pub fails: Vec<Type>,
     pub body: Option<Body>,
+    /// The name that C knows it by, if that is another one.
+    pub symbol: Option<Text>,
 }
+
+/// A piece of plain text and its place.
+pub type Text = Name;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResultType {

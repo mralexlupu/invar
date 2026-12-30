@@ -107,6 +107,7 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Id(_, id) if stored.is_some() => id.to_string(),
         Value::Entity(_) | Value::Id(..) => return Err("an entity".into()),
         Value::Func(_) => return Err("a function".into()),
+        Value::Pointer(_) => return Err("a pointer".into()),
     })
 }
 

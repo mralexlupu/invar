@@ -167,7 +167,7 @@ pub(crate) struct FunctionInfo<'a> {
     module: usize,
     pub public: bool,
     pub owner: Option<Ty>,
-    pub foreign: bool,
+    pub foreign: Option<Foreign<'a>>,
     /// Implements a trait, so its parameters are fixed and may go unused.
     pub in_trait: bool,
     /// For an action: its `when`, and the place of that condition in the list of effects.
@@ -178,6 +178,12 @@ pub(crate) struct FunctionInfo<'a> {
     pub state: State,
     /// Its place in the list of effects.
     pub node: usize,
+}
+
+/// Where a C function comes from.
+#[derive(Clone, Copy)]
+pub(crate) struct Foreign<'a> {
+    pub library: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -663,7 +669,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Id", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Id", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -954,13 +960,13 @@ impl<'a> Checker<'a> {
                     name
                 }
                 MemberKind::Function(function) => {
-                    let id = self.add_function(function, false, Some(attached.ty.clone()), false);
+                    let id = self.add_function(function, false, Some(attached.ty.clone()), None);
                     self.functions[id].in_trait = !traits.is_empty();
                     attached.functions.push(id);
                     &function.name
                 }
                 MemberKind::Action { function, when } if is_entity => {
-                    let id = self.add_function(function, false, Some(attached.ty.clone()), false);
+                    let id = self.add_function(function, false, Some(attached.ty.clone()), None);
                     let when_node = self.node();
                     self.functions[id].action = Some((when.as_ref(), when_node));
                     let what = format!("the action `{}`", function.name.text);
@@ -992,9 +998,9 @@ impl<'a> Checker<'a> {
         self.attached.push(attached);
     }
 
-    fn add_function(&mut self, decl: &'a Function, public: bool, owner: Option<Ty>, foreign: bool) -> usize {
+    fn add_function(&mut self, decl: &'a Function, public: bool, owner: Option<Ty>, foreign: Option<Foreign<'a>>) -> usize {
         let node = self.node();
-        if foreign {
+        if foreign.is_some() {
             self.effects[node].outside = Some((decl.name.span, "calls foreign code".into()));
         }
         if decl.pure {
@@ -1025,16 +1031,26 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Function(function) => {
                 taken(self, &function.name);
-                let id = self.add_function(function, item.public, None, false);
+                let id = self.add_function(function, item.public, None, None);
                 self.names.functions.insert(function.name.text.clone(), id);
                 self.export(&function.name, item.public, Global::Function(id));
             }
-            ItemKind::Extern { functions, .. } => {
+            ItemKind::Extern { abi, library, functions } => {
+                if abi.text != "C" {
+                    self.error_help(abi.span, format!("foreign code of the kind `{}` is not known", abi.text), "write `extern \"C\"`");
+                }
+                if let Some(library) = library
+                    && (library.text.is_empty() || library.text.contains(['/', '\\', '\0']))
+                {
+                    let help = "write a name such as `sqlite3`, and put the library next to the program if the system does not have it";
+                    self.error_help(library.span, "this is not the name of a library", help);
+                }
+                let foreign = Foreign { library: library.as_ref().map(|l| l.text.as_str()) };
                 for function in functions {
                     taken(self, &function.name);
-                    let id = self.add_function(function, item.public, None, true);
+                    let id = self.add_function(function, item.public, None, Some(foreign));
                     self.names.functions.insert(function.name.text.clone(), id);
-                self.export(&function.name, item.public, Global::Function(id));
+                    self.export(&function.name, item.public, Global::Function(id));
                 }
             }
             ItemKind::View(view) => {
@@ -1155,6 +1171,7 @@ impl<'a> Checker<'a> {
             "Char" => return Ty::Char,
             "Money" => return Ty::Money,
             "Date" => return Ty::Date,
+            "Pointer" => return Ty::Pointer,
             _ => {}
         }
         if let Some((sized, ..)) = SIZED.iter().find(|(n, ..)| n == name) {
@@ -1165,7 +1182,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Map"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Map"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -1344,6 +1361,38 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ Functions
 
     /// Checks a function's body, once.
+    /// A C function has only what C has.
+    fn check_foreign(&mut self, decl: &Function, signature: &Signature) {
+        let span = decl.name.span;
+        for attribute in decl.attributes.iter().filter(|a| a.text != "blocking") {
+            self.error(attribute.span, format!("there is no attribute `@{}` for foreign code", attribute.text));
+        }
+        if decl.result == ResultType::Inferred {
+            self.error_help(span, "foreign code states its result", "replace `func` with the type, or `void`");
+        }
+        if !decl.generics.is_empty() {
+            self.error(span, "foreign code cannot have type parameters");
+        }
+        if !decl.fails.is_empty() {
+            self.error_help(span, "foreign code cannot fail with an error", "write a function that calls it and checks the result");
+        }
+        for param in decl.params.iter().filter(|p| p.default.is_some()) {
+            self.error(param.name.span, "a parameter of foreign code cannot have a default");
+        }
+        if let Some(symbol) = &decl.symbol
+            && (symbol.text.is_empty() || symbol.text.contains('\0'))
+        {
+            self.error(symbol.span, "this is not the name of a C function");
+        }
+        let params = decl.params.iter().zip(&signature.params).map(|(p, info)| (p.ty.span, &info.ty));
+        let result = if let ResultType::Type(t) = &decl.result { Some((t.span, &signature.result)) } else { None };
+        for (span, ty) in params.chain(result) {
+            if let Err(help) = crate::foreign::c_type(&self.types, ty) {
+                self.error_help(span, format!("C has no `{}`", self.show(ty)), help);
+            }
+        }
+    }
+
     fn complete(&mut self, id: usize) {
         if self.functions[id].state != State::Waiting {
             return;
@@ -1378,6 +1427,9 @@ impl<'a> Checker<'a> {
         };
         if stated.is_some() {
             self.functions[id].signature = Some(signature.clone());
+        }
+        if self.functions[id].foreign.is_some() {
+            self.check_foreign(decl, &signature);
         }
         let action = self.functions[id].action;
         if action.is_some() {
@@ -2650,7 +2702,9 @@ impl<'a> Checker<'a> {
                 ty
             }
             ExprKind::Fallback { value, fallback } => {
-                let ty = self.expr(value, expected);
+                // A block states what it gives, and here that may be `none`.
+                let wanted = expected.map(|t| t.clone().optional());
+                let ty = self.expr(value, wanted.as_ref());
                 if !ty.is_optional() && !matches!(ty, Ty::Unknown | Ty::Never) {
                     let message = format!("this `{}` is never `none`, so `??` does nothing", self.show(&ty));
                     self.error_help(value.span, message, "remove the `??` and what follows it");
@@ -2903,6 +2957,10 @@ impl<'a> Checker<'a> {
             Found::Nothing => return Ty::Unknown,
             Found::Function(id) => {
                 self.calls(id, span);
+                if self.functions[id].foreign.is_some() && self.body.in_unsafe {
+                    // Otherwise it could be called outside `unsafe`.
+                    self.error_help(span, format!("`{name}` is foreign code, so it cannot be passed around"), "write a function that calls it");
+                }
                 self.signature(id, span)
             }
             Found::TraitFunction(function) => {
@@ -2932,7 +2990,7 @@ impl<'a> Checker<'a> {
 
     fn calls(&mut self, id: usize, span: Span) {
         let info = &self.functions[id];
-        let (node, name, foreign) = (info.node, info.decl.name.text.clone(), info.foreign);
+        let (node, name, foreign) = (info.node, info.decl.name.text.clone(), info.foreign.is_some());
         if foreign && !self.body.in_unsafe {
             self.error_help(span, format!("`{name}` is foreign code"), "call it inside `unsafe { ... }`");
         }
@@ -4088,6 +4146,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Char => "Char".into(),
         Ty::Money => "Money".into(),
         Ty::Date => "Date".into(),
+        Ty::Pointer => "Pointer".into(),
         Ty::Id(id) => format!("Id<{}>", name(*id)),
         Ty::Void => "void".into(),
         Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", write_type(t, name)),
