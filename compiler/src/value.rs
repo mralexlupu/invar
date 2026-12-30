@@ -146,6 +146,10 @@ impl<'a> Table<'a> {
             }
         }
     }
+    /// Every value it refers to. Keys come twice, because it keeps them in two places.
+    pub fn held(&self) -> impl Iterator<Item = &Value<'a>> {
+        self.entries.iter().flat_map(|(k, v)| [k, v]).chain(self.places.keys())
+    }
     pub fn remove(&mut self, key: &Value<'a>) {
         if let Some(i) = self.places.remove(key) {
             self.entries.remove(i);

@@ -130,8 +130,10 @@ impl<'a> Machine<'a, '_> {
     fn run_window(&mut self, title: &str, shown: &Value<'a>, span: Span) -> Eval<'a> {
         let mut message = Message::Open(title.into(), Screen { root: self.draw(shown, span)?, error: None });
         loop {
-            let link = &self.window.link;
-            let reply = link.to.send(message).ok().and_then(|()| link.from.recv().ok());
+            let sent = self.window.link.to.send(message).is_ok();
+            // The user sees the new screen by now, and the program has nothing else to do.
+            self.free_circles_while_idle();
+            let reply = if sent { self.window.link.from.recv().ok() } else { None };
             let error = match reply {
                 Some(Reply::Event(Event::Close)) | None => return Ok(Value::Void),
                 Some(Reply::Failed(problem)) => return self.failure("UiError", problem),

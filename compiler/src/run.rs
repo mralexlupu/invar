@@ -2,6 +2,7 @@
 //!
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
+mod circles;
 mod parallel;
 mod stores;
 mod upgrades;
@@ -19,6 +20,7 @@ use std::io::Write;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use circles::Circles;
 use stores::SavedStore;
 use windows::Window;
 
@@ -137,8 +139,7 @@ pub(crate) struct Machine<'a, 'o> {
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
     stores: Vec<Weak<Entity<'a>>>,
     entities: Vec<Weak<Entity<'a>>>,
-    /// Removes entities that no longer exist from the list above once it has grown this long.
-    tidy_at: usize,
+    circles: Circles<'a>,
     /// Entities with rules that read other entities, so any change may affect them.
     wide: Vec<Weak<Entity<'a>>>,
     /// While checking a rule: whose rule it is, and whether it has read another entity.
@@ -189,7 +190,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             implementations: HashMap::new(),
             stores: Vec::new(),
             entities: Vec::new(),
-            tidy_at: 1024,
+            circles: Circles::new(),
             wide: Vec::new(),
             reading: None,
             log: Vec::new(),
@@ -236,6 +237,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.saved.clear();
         self.stores.clear();
         self.entities.clear();
+        self.circles = Circles::new();
         self.wide.clear();
         self.log.clear();
         self.marks.clear();
@@ -730,7 +732,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 result => result?,
             },
-            ExprKind::Closure { params, body } => Value::Func(Rc::new(Func::Closure { params, body, env: env.clone() })),
+            ExprKind::Closure { params, body } => self.closure(params, body, env.clone()),
             ExprKind::If { condition, then, otherwise } => {
                 if self.expr(condition, env)?.is_true() {
                     self.block(then, env)?
@@ -1489,11 +1491,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             self.stores.retain(|s| s.strong_count() > 0);
             self.stores.push(Rc::downgrade(&entity));
         }
-        if self.entities.len() >= self.tidy_at {
-            self.entities.retain(|e| e.strong_count() > 0);
-            self.tidy_at = 1024.max(self.entities.len() * 2);
-        }
-        self.entities.push(Rc::downgrade(&entity));
+        self.track_entity(&entity);
         if !self.marks.is_empty() {
             self.log.push(Change::Created(entity.clone(), span));
         } else if info.has_rules {
