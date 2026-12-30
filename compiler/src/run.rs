@@ -21,7 +21,7 @@ use std::io::Write;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use circles::Circles;
+use circles::{Circles, Herd};
 use stores::SavedStore;
 use windows::Window;
 
@@ -139,7 +139,7 @@ pub(crate) struct Machine<'a, 'o> {
     /// For each function of a trait, the types that have it.
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
     stores: Vec<Weak<Entity<'a>>>,
-    entities: Vec<Weak<Entity<'a>>>,
+    entities: Herd<Entity<'a>>,
     circles: Circles<'a>,
     /// Entities with rules that read other entities, so any change may affect them.
     wide: Vec<Weak<Entity<'a>>>,
@@ -193,7 +193,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             attached: HashMap::new(),
             implementations: HashMap::new(),
             stores: Vec::new(),
-            entities: Vec::new(),
+            entities: Herd::new(),
             circles: Circles::new(),
             wide: Vec::new(),
             reading: None,
@@ -970,7 +970,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(Part::Table(table)) => Value::List(entity.tables.borrow()[table].clone()),
             Some(Part::Many(target, field)) => {
                 let mut found = Vec::new();
-                for store in self.stores.iter().filter_map(Weak::upgrade) {
+                for store in self.stores.iter().filter_map(Weak::upgrade).filter(|s| !s.removed.get()) {
                     let TypeKindInfo::Entity(info) = &self.program.types[store.ty].kind else { continue };
                     let Some(table) = info.tables.iter().position(|(_, held)| *held == target) else { continue };
                     let this = Value::Entity(entity.clone());

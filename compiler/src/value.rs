@@ -73,13 +73,14 @@ impl Drop for Parts<'_> {
         let mut waiting = std::mem::take(&mut self.0);
         while let Some(value) = waiting.pop() {
             match value {
-                Value::List(mut parts) | Value::Tuple(mut parts) | Value::Data(_, mut parts) | Value::Enum(_, _, mut parts) => {
-                    if let Some(parts) = Rc::get_mut(&mut parts) {
+                // Weak references do not matter here.
+                Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+                    if let Some(mut parts) = Rc::into_inner(parts) {
                         waiting.append(&mut parts.0);
                     }
                 }
-                Value::Entity(mut entity) => {
-                    if let Some(entity) = Rc::get_mut(&mut entity) {
+                Value::Entity(entity) => {
+                    if let Some(mut entity) = Rc::into_inner(entity) {
                         waiting.append(&mut entity.fields.get_mut().0);
                     }
                 }
@@ -151,10 +152,6 @@ impl<'a> Table<'a> {
                 self.entries.push((key, value));
             }
         }
-    }
-    /// Every value it refers to. Keys come twice, because it keeps them in two places.
-    pub fn held(&self) -> impl Iterator<Item = &Value<'a>> {
-        self.entries.iter().flat_map(|(k, v)| [k, v]).chain(self.places.keys())
     }
     pub fn remove(&mut self, key: &Value<'a>) {
         if let Some(i) = self.places.remove(key) {

@@ -119,6 +119,10 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             let done = self.turns.done;
             self.round();
+            // The user sees the latest screen by now. This looks for events again after every step.
+            if self.turns.done == done && wait == Wait::User && self.search_while_idle() {
+                continue;
+            }
             if self.turns.done == done && hub.sleep(seen, self.turns.waits_outside, self.turns.alarm, !self.is_task) {
                 return Err(Halt::Stuck);
             }

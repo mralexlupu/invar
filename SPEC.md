@@ -360,8 +360,9 @@ The compiler warns when a field is assigned a value computed from what it held b
 - After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched
   by position unless they have a `key:`.
 - The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.
-- Freeing memory must not hold up a window: the circle collector works in small steps or while the program is idle, and
-  a very large structure is freed in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
+- Freeing memory must not hold up a window: the circle collector works in small steps, most of them while the program
+  waits for its user, and frees a very large structure in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
+  So far, objects that all refer to each other are checked in one go, which takes longer if there are tens of thousands.
 
 ## 10. Tests
 - `test "name" { ... }` runs once. `test "name" for Int x, Int y { ... }` runs with many generated inputs and reports

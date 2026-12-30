@@ -102,7 +102,7 @@ impl<'a> Machine<'a, '_> {
         self.next_id.fetch_max(header.next_id, Ordering::Relaxed);
         self.stores.retain(|s| s.strong_count() > 0);
         self.stores.push(Rc::downgrade(&store));
-        self.entities.extend(all.iter().flatten().map(Rc::downgrade));
+        all.iter().flatten().for_each(|entity| self.entities.push(entity));
 
         // The rules may be newer than the file, or something else may have changed it.
         let mut wide = Vec::new();

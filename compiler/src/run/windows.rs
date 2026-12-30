@@ -233,8 +233,6 @@ impl<'a> Machine<'a, '_> {
         self.window.link.send(Message::Open(title.into(), screen.clone()));
         let (mut drawn, mut drawn_at) = (self.turns.done, Instant::now());
         loop {
-            // The user sees the new screen by now, and the program has nothing else to do.
-            self.free_circles_while_idle();
             let next = self.wait(Wait::User, |m| {
                 m.window.receive();
                 let window = &mut m.window;
