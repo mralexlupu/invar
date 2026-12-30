@@ -67,6 +67,11 @@ fn buffers_stay_where_they_are_tracked() {
 }
 
 #[test]
+fn same_is_written_as_equals() {
+    rejects(&[("entity D {}\nvar! a = D()\nprint(\"{same(a, a)}\")", "`a == b` tells whether")]);
+}
+
+#[test]
 fn use_needs_something_to_close() {
     rejects(&[
         ("use x = 5\nprint(\"{x}\")", "it has no function `close`"),

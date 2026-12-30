@@ -99,7 +99,7 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run("print(\"{same}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = invar::run("void go(Scope s) { s.spawn(() => print(\"a\")) }", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
@@ -473,6 +473,14 @@ fn buffers() {
         ("var! b = Buffer([1])\nb.resize(-1, 0)", "0 or more"),
         ("var! b = Buffer([1])\nb.resize(Int.max, 0)", "not enough memory"),
     ]);
+}
+
+#[test]
+fn entities_are_equal_if_they_are_the_same_one() {
+    prints(&[(
+        "entity Dog(String name) {}\nDog! a = Dog(\"x\")\nDog! b = Dog(\"x\")\nDog! c = a\nDog? d = a\nprint(\"{a == b} {a == c} {d == a} {[a].contains(b)}\")",
+        "false true true false",
+    )]);
 }
 
 #[test]

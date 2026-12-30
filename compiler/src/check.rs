@@ -24,7 +24,6 @@ use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
 const LATER_TYPES: &[&str] = &["Scope"];
-const LATER_NAMES: &[&str] = &["same"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
@@ -3128,9 +3127,6 @@ impl<'a> Checker<'a> {
             self.globals.insert(span, Global::Function(id));
             return self.found_value(Found::Function(id), name, span);
         }
-        if LATER_NAMES.contains(&name) {
-            return self.skip(&if name == "ui" { "windows (`ui`)".into() } else { format!("`{name}`") });
-        }
         if find_widget(name).is_some() && !self.names.types.contains_key(name) {
             self.error_help(span, format!("`{name}` is a widget, not a value"), "widgets stand on their own in a view");
             return Ty::Unknown;
@@ -3162,6 +3158,11 @@ impl<'a> Checker<'a> {
         let diag = Diag::new(span, format!("there is nothing named `{name}` here"));
         if self.module == 0 && self.top_names.contains(name) && !self.body.is_entry {
             self.errors.push(diag.help("the entry file's statements are not visible in functions; pass it as a parameter"));
+            return Ty::Unknown;
+        }
+        // Earlier drafts of the language had it.
+        if name == "same" {
+            self.errors.push(diag.help("`a == b` tells whether two names stand for the same entity"));
             return Ty::Unknown;
         }
         let mut known: Vec<String> = self.body.locals.iter().map(|l| l.name.clone()).collect();
