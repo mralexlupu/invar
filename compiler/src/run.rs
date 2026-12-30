@@ -7,8 +7,9 @@ mod upgrades;
 mod windows;
 
 use crate::ast::*;
-use crate::check::{Program, Target, TypeKindInfo, library};
+use crate::check::{Global, Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
+use crate::sources::Sources;
 use crate::types::{SIZED, Ty};
 use crate::value::*;
 use std::collections::{HashMap, HashSet};
@@ -119,7 +120,7 @@ pub(crate) struct Machine<'a, 'o> {
     headers: HashMap<usize, &'a [Param]>,
     variants: HashMap<usize, &'a [Variant]>,
     shapes: HashMap<usize, Shape<'a>>,
-    constants: HashMap<&'a str, Constant<'a>>,
+    constants: Vec<Constant<'a>>,
     attached: HashMap<&'a Ty, HashMap<&'a str, Attachment<'a>>>,
     /// For each function of a trait, the types that have it.
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
@@ -133,8 +134,6 @@ pub(crate) struct Machine<'a, 'o> {
     reading: Option<(*const Entity<'a>, bool)>,
     log: Vec<Change<'a>>,
     marks: Vec<Mark>,
-    /// Views by the type they belong to and their name, which is empty for an entity's main view.
-    views: HashMap<(Option<usize>, &'a str), &'a View>,
     window: Window<'a>,
     saved: Vec<SavedStore<'a>>,
     next_id: u64,
@@ -151,7 +150,7 @@ fn key(entity: &Rc<Entity>) -> usize {
 }
 
 impl<'a, 'o> Machine<'a, 'o> {
-    pub fn new(file: &'a File, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send), link: crate::ui::Link) -> Self {
+    pub fn new(sources: &'a Sources, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send), link: crate::ui::Link) -> Self {
         let mut machine = Machine {
             program,
             args,
@@ -160,7 +159,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             headers: HashMap::new(),
             variants: HashMap::new(),
             shapes: HashMap::new(),
-            constants: HashMap::new(),
+            constants: program.constants.iter().map(|value| Constant::Waiting(value)).collect(),
             attached: HashMap::new(),
             implementations: HashMap::new(),
             stores: Vec::new(),
@@ -170,13 +169,12 @@ impl<'a, 'o> Machine<'a, 'o> {
             reading: None,
             log: Vec::new(),
             marks: Vec::new(),
-            views: program.views.iter().map(|v| ((v.owner, v.name()), v.decl)).collect(),
             window: Window::new(link),
             saved: Vec::new(),
             next_id: 1,
             stack_base: stack_address(),
         };
-        for item in &file.items {
+        for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             machine.declare(item);
         }
         for attached in &program.attached {
@@ -217,25 +215,21 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.program.type_names.get(name).copied().flatten()
     }
 
-    /// The type that a name stands for at this place.
-    fn type_at(&self, name: &str, span: Span) -> Option<usize> {
-        self.program.places.get(&span).copied().or_else(|| self.type_id(name))
+    /// The type that a name at this place stands for, or declares.
+    fn type_at(&self, span: Span) -> Option<usize> {
+        if let Some(Global::Type(id)) = self.program.globals.get(&span) { Some(*id) } else { None }
     }
 
     fn declare(&mut self, item: &'a Item) {
         let (name, header, members): (&Name, &'a [Param], &'a [Member]) = match &item.kind {
-            ItemKind::Const { name, value, .. } => {
-                self.constants.insert(&name.text, Constant::Waiting(value));
-                return;
-            }
             ItemKind::Enum { name, variants, .. } => {
-                if let Some(id) = self.type_id(&name.text) {
+                if let Some(id) = self.type_at(name.span) {
                     self.variants.insert(id, variants);
                 }
                 return;
             }
             ItemKind::Data(decl) => {
-                if let Some(id) = self.type_id(&decl.name.text) {
+                if let Some(id) = self.type_at(decl.name.span) {
                     self.headers.insert(id, &decl.header);
                 }
                 return;
@@ -244,7 +238,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             ItemKind::Store { name, members, .. } => (name, &[], members),
             _ => return,
         };
-        let Some(id) = self.type_id(&name.text) else { return };
+        let Some(id) = self.type_at(name.span) else { return };
         self.headers.insert(id, header);
         let mut shape = Shape::default();
         for (i, param) in header.iter().enumerate() {
@@ -747,6 +741,11 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn name(&mut self, name: &'a str, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        match self.program.globals.get(&span) {
+            Some(Global::Constant(id)) => return self.constant(*id, name, span),
+            Some(Global::Function(id)) => return Ok(Value::Func(Rc::new(Func::Declared(*id, None)))),
+            _ => {}
+        }
         if let Some(slot) = local(env, name) {
             return Ok(slot.borrow().clone());
         }
@@ -755,27 +754,21 @@ impl<'a, 'o> Machine<'a, 'o> {
         {
             return Ok(value);
         }
-        if self.constants.contains_key(name) {
-            return self.constant(name, span);
-        }
-        if let Some(&id) = self.program.function_names.get(name) {
-            return Ok(Value::Func(Rc::new(Func::Declared(id, None))));
-        }
         match library("Global", name) {
             Some(f) => Ok(Value::Func(Rc::new(Func::Library("Global", f, Value::Void, self.program.notes.get(&span))))),
             None => unsupported(span, &format!("`{name}`")),
         }
     }
 
-    fn constant(&mut self, name: &'a str, span: Span) -> Eval<'a> {
-        let value = match self.constants.get(name) {
-            Some(Constant::Done(value)) => return Ok(value.clone()),
-            Some(Constant::Waiting(value)) => *value,
-            _ => return crash(span, format!("the constant `{name}` needs its own value")),
+    fn constant(&mut self, id: usize, name: &str, span: Span) -> Eval<'a> {
+        let value = match &self.constants[id] {
+            Constant::Done(value) => return Ok(value.clone()),
+            Constant::Waiting(value) => *value,
+            Constant::Running => return crash(span, format!("the constant `{name}` needs its own value")),
         };
-        self.constants.insert(name, Constant::Running);
+        self.constants[id] = Constant::Running;
         let value = self.expr(value, &mut Env::default())?;
-        self.constants.insert(name, Constant::Done(value.clone()));
+        self.constants[id] = Constant::Done(value.clone());
         Ok(value)
     }
 
@@ -1001,7 +994,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             return Ok(None);
         }
         if let Some((_, group)) = crate::check::MODULES.iter().find(|(n, _)| n == first) {
-            if self.program.function_names.contains_key(first) || self.constants.contains_key(first.as_str()) {
+            if self.program.globals.contains_key(&object.span) {
                 return Ok(None);
             }
             let Some(function) = library(group, &name.text) else {
@@ -1014,11 +1007,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             let values = self.present_args(args.unwrap_or(&[]), &function.params, env)?;
             return self.call_library(group, &name.text, Value::Void, values, ty, span).map(Some);
         }
-        if !first.starts_with(|c: char| c.is_uppercase()) {
-            return Ok(None);
-        }
         let list = args.unwrap_or(&[]);
-        if let Some(id) = self.type_at(first, object.span) {
+        if let Some(id) = self.type_at(object.span) {
             return match &self.program.types[id].kind {
                 TypeKindInfo::Enum(all) => {
                     let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else {
@@ -1165,8 +1155,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                 if name == "Date" {
                     return self.make_date(args, span, env).map(Some);
                 }
-                if let Some(id) = self.type_at(name, function.span) {
-                    return self.make(id, args, span, env).map(Some);
+                match self.program.globals.get(&function.span) {
+                    Some(Global::Type(id)) => return self.make(*id, args, span, env).map(Some),
+                    Some(Global::Function(id)) => return self.call_with(*id, None, None, args, span, env).map(Some),
+                    _ => {}
                 }
                 if let Some(this) = env.this.clone()
                     && let Some((id, promised)) = self.target(&this, name, function.span)?
@@ -1175,14 +1167,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 let is_field = matches!(&env.this, Some(Value::Entity(e)) if self.part(e, name).is_some())
                     || matches!(&env.this, Some(Value::Data(id, _)) if self.data_field(*id, name).is_some());
-                if !is_field {
-                    if let Some(&id) = self.program.function_names.get(name) {
-                        return self.call_with(id, None, None, args, span, env).map(Some);
-                    }
-                    if let Some(function) = library("Global", name) {
-                        let values = self.present_args(args, &function.params, env)?;
-                        return self.call_library("Global", name, Value::Void, values, None, span).map(Some);
-                    }
+                if !is_field && let Some(function) = library("Global", name) {
+                    let values = self.present_args(args, &function.params, env)?;
+                    return self.call_library("Global", name, Value::Void, values, None, span).map(Some);
                 }
             }
             ExprKind::Member { object, name, optional } => {

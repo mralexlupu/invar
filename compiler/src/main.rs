@@ -1,6 +1,6 @@
 mod desktop;
 
-use invar::Code;
+use invar::Sources;
 use invar::check::Report;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
             "check" => for_each(files, check),
             "test" => for_each(files, test),
             "release" => for_each(files, release),
-            "run" => for_each(&files[..1], |file, code| run(file, code, files)),
+            "run" => for_each(&files[..1], |file, sources| run(file, sources, files)),
             _ => usage(),
         },
         _ => usage(),
@@ -34,11 +34,11 @@ fn usage() -> u8 {
 }
 
 /// Returns 0 if every file is fine, 1 if any has a problem and 2 if any cannot be read.
-fn for_each(files: &[String], work: impl Fn(&str, Code) -> u8) -> u8 {
+fn for_each(files: &[String], work: impl Fn(&str, &Sources) -> u8) -> u8 {
     let mut code = 0;
     for file in files {
         code = code.max(match read(file) {
-            Ok((text, versions)) => work(file, Code { text: &text, versions: &versions }),
+            Ok(sources) => work(file, &sources),
             Err(problem) => {
                 eprintln!("error: {problem}");
                 2
@@ -53,21 +53,42 @@ fn versions_path(file: &str) -> PathBuf {
     Path::new(file).with_extension("versions")
 }
 
-/// A program, and its released versions if it has any.
-fn read(file: &str) -> Result<(String, String), String> {
+/// A program with the modules it imports, and its released versions if it has any.
+fn read(file: &str) -> Result<Sources, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let path = versions_path(file);
-    match std::fs::read_to_string(&path) {
-        Ok(versions) => Ok((text, versions)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((text, String::new())),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
+    let versions = match std::fs::read_to_string(&path) {
+        Ok(versions) => versions,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let folder = Path::new(file).parent().unwrap_or(Path::new("")).to_path_buf();
+    Ok(Sources::load(file, text, versions, &mut |module| read_module(&folder, module)))
 }
 
-fn release(file: &str, code: Code) -> u8 {
-    let (text, added) = match invar::release(code) {
+/// Reads `notes/storage.invar` in a folder.
+fn read_module(folder: &Path, module: &str) -> Result<String, String> {
+    let mut path = folder.to_path_buf();
+    for part in module.split('/') {
+        // Windows finds `Storage.invar` too, but other systems do not, so the name must be exact everywhere.
+        let place = if path.as_os_str().is_empty() { Path::new(".") } else { &path };
+        let entries = std::fs::read_dir(place).map_err(|e| e.to_string())?;
+        let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+        if !names.iter().any(|n| n == part) {
+            return Err(match names.iter().find(|n| n.to_string_lossy().eq_ignore_ascii_case(part)) {
+                Some(other) => format!("its name is written `{}`", other.to_string_lossy()),
+                None => "it does not exist".into(),
+            });
+        }
+        path.push(part);
+    }
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+fn release(file: &str, sources: &Sources) -> u8 {
+    let (text, added) = match invar::release(sources) {
         Ok(done) => done,
-        Err(report) => return refuse(file, code.text, "be released", &report),
+        Err(report) => return refuse(file, sources, "be released", &report),
     };
     if added.is_empty() {
         println!("{file}: nothing to release; every saved store is already recorded, or there is none");
@@ -87,22 +108,22 @@ fn release(file: &str, code: Code) -> u8 {
     0
 }
 
-fn check(file: &str, code: Code) -> u8 {
-    let Report { errors, skipped } = invar::check(code);
+fn check(file: &str, sources: &Sources) -> u8 {
+    let Report { errors, skipped } = invar::check_all(sources);
     if !skipped.is_empty() {
         println!("{file}: only partly checked; not supported yet: {}", skipped.join(", "));
     } else if errors.is_empty() {
         println!("{file}: ok");
     }
-    show_errors(file, code.text, &errors)
+    show_errors(file, sources, &errors)
 }
 
-fn show_errors(file: &str, source: &str, errors: &[invar::diag::Diag]) -> u8 {
+fn show_errors(file: &str, sources: &Sources, errors: &[invar::diag::Diag]) -> u8 {
     if errors.is_empty() {
         return 0;
     }
     for error in errors.iter().take(MAX_SHOWN) {
-        eprintln!("{}", error.render(file, source));
+        eprintln!("{}", sources.render(error));
     }
     let plural = if errors.len() == 1 { "error" } else { "errors" };
     let hidden = errors.len().saturating_sub(MAX_SHOWN);
@@ -112,29 +133,29 @@ fn show_errors(file: &str, source: &str, errors: &[invar::diag::Diag]) -> u8 {
 }
 
 /// Explains why nothing was done with a file.
-fn refuse(file: &str, source: &str, what: &str, report: &Report) -> u8 {
+fn refuse(file: &str, sources: &Sources, what: &str, report: &Report) -> u8 {
     if report.errors.is_empty() {
         eprintln!("error: {file} cannot {what} yet, because it uses: {}", report.skipped.join(", "));
     }
-    show_errors(file, source, &report.errors);
+    show_errors(file, sources, &report.errors);
     1
 }
 
-fn run(file: &str, code: Code, args: &[String]) -> u8 {
-    match invar::run(code, args.to_vec(), &mut std::io::stdout(), &mut desktop::Desktop) {
+fn run(file: &str, sources: &Sources, args: &[String]) -> u8 {
+    match invar::run_all(sources, args.to_vec(), &mut std::io::stdout(), &mut desktop::Desktop) {
         Ok(None) => 0,
         Ok(Some(problem)) => {
-            eprintln!("{}", problem.render(file, code.text));
+            eprintln!("{}", sources.render(&problem));
             1
         }
-        Err(report) => refuse(file, code.text, "run", &report),
+        Err(report) => refuse(file, sources, "run", &report),
     }
 }
 
-fn test(file: &str, code: Code) -> u8 {
-    let results = match invar::test(code, &mut std::io::stdout()) {
+fn test(file: &str, sources: &Sources) -> u8 {
+    let results = match invar::test_all(sources, &mut std::io::stdout()) {
         Ok(done) => done,
-        Err(report) => return refuse(file, code.text, "run", &report),
+        Err(report) => return refuse(file, sources, "run", &report),
     };
     let mut failed = 0;
     for result in &results {
@@ -142,7 +163,7 @@ fn test(file: &str, code: Code) -> u8 {
             None => println!("ok      {}", result.name),
             Some(failure) => {
                 failed += 1;
-                println!("FAILED  {}\n{}", result.name, failure.render(file, code.text));
+                println!("FAILED  {}\n{}", result.name, sources.render(failure));
             }
         }
     }

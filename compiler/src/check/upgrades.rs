@@ -581,28 +581,36 @@ fn difference<'l>(a: &'l [String], b: &'l [String]) -> Option<(&'l str, bool)> {
 // ---------------------------------------------------------------- Checking
 
 impl<'a> Checker<'a> {
-    /// Remembers which version of a type a name stands for.
-    pub(super) fn note_place(&mut self, span: Span, ty: &Ty) {
-        if let (true, Ty::Named(id)) = (self.in_upgrade, ty) {
-            self.places.insert(span, *id);
+    /// Remembers which type a name stands for.
+    pub(super) fn note_type(&mut self, span: Span, ty: &Ty) {
+        if let Ty::Named(id) = ty {
+            self.globals.insert(span, Global::Type(*id));
         }
     }
 
-    pub(super) fn check_upgrades(&mut self, file: &'a File, source: &str, versions: &str) {
+    pub(super) fn check_upgrades(&mut self, sources: &'a Sources) {
         // Mistakes in the types would only be repeated here.
         if !self.errors.is_empty() {
             return;
         }
-        let records = match read_versions(versions) {
+        let records = match read_versions(&sources.versions) {
             Ok(records) => records,
             Err(line) => {
                 let message = format!("line {line} of the file with released versions makes no sense");
                 return self.error_help(Span::default(), message, "restore it from an earlier commit");
             }
         };
-        for item in &file.items {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             let ItemKind::Store { name, version, members } = &item.kind else { continue };
             let Some(id) = self.type_id(name) else { continue };
+            let module = self.types[id].module;
+            self.enter(module);
+            if !seen.insert(&name.text) {
+                let help = "files and released versions are recognised by the name of their store, so choose another";
+                self.error_help(name.span, format!("another module already has a store named `{}`", name.text), help);
+                continue;
+            }
             let records: Vec<&Record> = records.iter().filter(|r| r.store == name.text).collect();
             let mut steps: Vec<(Version, &'a [Change])> = Vec::new();
             for member in members {
@@ -610,15 +618,14 @@ impl<'a> Checker<'a> {
                     steps.push((*version, changes));
                 }
             }
-            self.check_store_versions(file, source, id, name, *version, &records, &steps);
+            self.check_store_versions(sources, id, name, *version, &records, &steps);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn check_store_versions(
         &mut self,
-        file: &'a File,
-        source: &str,
+        sources: &Sources,
         id: usize,
         name: &'a Name,
         version: Option<Version>,
@@ -640,7 +647,7 @@ impl<'a> Checker<'a> {
         let store = &name.text;
         let described = describe_types(&self.types, &saved);
         let mut lines: Vec<String> = described.iter().map(|(line, _)| line.clone()).collect();
-        lines.extend(self.rule_lines(file, source, &saved));
+        lines.extend(self.rule_lines(sources, &saved));
 
         if number < released {
             let help = format!("write `store {store} version {released}`, or a later one");
@@ -713,6 +720,7 @@ impl<'a> Checker<'a> {
         if self.errors.len() > errors {
             return;
         }
+        self.saved_names = saved.iter().map(|id| (self.types[*id].name.clone(), *id)).collect();
         let mut done = Vec::new();
         for i in 0..drafts.len() {
             let at = steps.iter().find(|(v, _)| v.number as usize == i + 2).map_or(span, |(v, _)| v.span);
@@ -727,16 +735,16 @@ impl<'a> Checker<'a> {
     }
 
     /// One line for each rule of the saved entities.
-    fn rule_lines(&self, file: &File, source: &str, saved: &[usize]) -> Vec<String> {
+    fn rule_lines(&self, sources: &Sources, saved: &[usize]) -> Vec<String> {
         let mut out = Vec::new();
-        for item in &file.items {
+        for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             let (ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. }) = &item.kind else { continue };
             if !self.type_id(name).is_some_and(|id| saved.contains(&id)) {
                 continue;
             }
             for member in members {
                 if let MemberKind::Rule { condition, .. } = &member.kind {
-                    let text = source.get(condition.span.start..condition.span.end).unwrap_or_default();
+                    let text = sources.text_at(condition.span);
                     out.push(format!("rule {}: {}", name.text, text.split_whitespace().collect::<Vec<_>>().join(" ")));
                 }
             }
@@ -755,7 +763,7 @@ impl<'a> Checker<'a> {
     }
 
     fn add_type(&mut self, name: &str, version: u32, kind: TypeKindInfo<'a>) -> usize {
-        self.types.push(TypeInfo { name: name.into(), version: Some(version), kind });
+        self.types.push(TypeInfo { name: name.into(), version: Some(version), module: self.module, public: true, kind });
         self.types.len() - 1
     }
 
@@ -785,13 +793,14 @@ impl<'a> Checker<'a> {
         let (old, new, current) = (&models[i], &models[i + 1], &models[models.len() - 1]);
         let Draft { plans, changes } = &drafts[i];
         let version = i as u32 + 1;
-        let type_names = self.type_names.clone();
+        let type_names = self.names.types.clone();
+        let saved_names = self.saved_names.clone();
         // Types without entities that never changed since are the program's own types.
         let own = |model: &Model, decl: &Decl| {
             let mut entities = Vec::new();
             model.entities_in(&decl.name, &mut Vec::new(), &mut entities);
             let same = entities.is_empty() && model.same_type(current, &decl.name, &mut Vec::new());
-            same.then(|| type_names.get(&decl.name).copied().flatten()).flatten()
+            same.then(|| saved_names.get(&decl.name).copied()).flatten()
         };
 
         let mut old_names: HashMap<String, usize> = HashMap::new();
@@ -824,8 +833,7 @@ impl<'a> Checker<'a> {
             own(new, decl).or_else(|| same.then(|| old_names[&decl.name]))
         });
 
-        self.type_names.extend(new_names.iter().map(|(name, id)| (name.clone(), Some(*id))));
-        self.in_upgrade = true;
+        self.names.types.extend(new_names.iter().map(|(name, id)| (name.clone(), Some(*id))));
         let mut step = Step { entities: Vec::new(), values: HashMap::new() };
         for (place, (decl, plan)) in new.decls.iter().zip(plans).enumerate() {
             let Some(before) = plan.old.map(|i| &old.decls[i]) else { continue };
@@ -881,8 +889,7 @@ impl<'a> Checker<'a> {
                 step.entities.push(EntityStep { ty: old_names[&decl.name], to: None });
             }
         }
-        self.in_upgrade = false;
-        self.type_names = type_names;
+        self.names.types = type_names;
         step
     }
 
@@ -919,7 +926,7 @@ impl<'a> Checker<'a> {
             && let now = variant.map_or(&decl.fields, |v| &decl.variants[v].1)
             && now[field].ty == part.ty
             && new.same_type(current, &part.ty, &mut Vec::new())
-            && let Some(id) = self.own_type(&decl.name)
+            && let Some(&id) = self.saved_names.get(&decl.name)
         {
             let has_default = match (&self.types[id].kind, variant) {
                 (TypeKindInfo::Entity(info), _) => info.header.get(field).is_none_or(|p| p.has_default),
@@ -943,11 +950,6 @@ impl<'a> Checker<'a> {
         };
         self.error_help(at, message, format!("add `{path} = old => ...` to `upgrade {}`", step + 2));
         Source::Nothing
-    }
-
-    /// The type of this name in the source, also while a step gives it another meaning.
-    fn own_type(&self, name: &str) -> Option<usize> {
-        self.types.iter().position(|t| t.version.is_none() && t.name == name)
     }
 }
 

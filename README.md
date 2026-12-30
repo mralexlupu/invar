@@ -17,12 +17,13 @@ entity Book(String title) {
 ```
 
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
-samples. The type checker covers everything except parallel code, imports and a few library types; it says so when a file
+samples. The type checker covers everything except parallel code and a few library types; it says so when a file
 uses them. An interpreter runs programs, their windows and their tests, with the same exceptions. It saves
 stores to disk and upgrades files of older versions, but it cannot call C yet. Tests pass on Linux.
 
 - [SPEC.md](SPEC.md): the language
-- [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar)
+- [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar) and a
+  [program of several files](samples/14_library)
 - [compiler/](compiler): the compiler, written in Rust
 - [archive/](archive): earlier drafts
 

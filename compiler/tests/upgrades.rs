@@ -1,7 +1,11 @@
 //! Versions of a store: releasing them, and opening files that older ones saved.
 
-use invar::Code;
+use invar::Sources;
 use invar::ui::NoWindows;
+
+fn code(text: &str, versions: &str) -> Sources {
+    Sources::load("app.invar", text.into(), versions.into(), &mut |_| Err("no files".into()))
+}
 
 /// A file that is deleted at the end of the test.
 struct Temp(String);
@@ -26,13 +30,13 @@ fn describe(source: &str, d: invar::diag::Diag) -> String {
 }
 
 fn errors(text: &str, versions: &str) -> Vec<String> {
-    let report = invar::check(Code { text, versions });
+    let report = invar::check(code(text, versions));
     assert!(report.skipped.is_empty(), "skipped {:?} in\n{text}", report.skipped);
     report.errors.into_iter().map(|d| describe(text, d)).collect()
 }
 
 fn release(text: &str, versions: &str) -> String {
-    match invar::release(Code { text, versions }) {
+    match invar::release(&code(text, versions)) {
         Ok((versions, _)) => versions,
         Err(report) => panic!("not released: {:?}\n{text}\n{versions}", report.errors),
     }
@@ -42,7 +46,7 @@ fn release(text: &str, versions: &str) -> String {
 fn run(text: &str, versions: &str, file: &Temp) -> (String, Option<String>) {
     let text = text.replace("FILE", &file.0);
     let mut out = Vec::new();
-    match invar::run(Code { text: &text, versions }, vec!["test".into()], &mut out, &mut NoWindows) {
+    match invar::run(code(&text, versions), vec!["test".into()], &mut out, &mut NoWindows) {
         Ok(problem) => {
             let problem = problem.map(|d| describe(&text, d).replace(&file.0, "FILE"));
             (String::from_utf8(out).unwrap(), problem)

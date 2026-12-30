@@ -47,6 +47,12 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<usize>
             }
         }
     }
+    // The file knows types only by name.
+    for (i, id) in found.iter().enumerate() {
+        if found[..i].iter().any(|other| types[*other].name == types[*id].name) {
+            return Err(format!("two types named `{}` cannot be saved together", types[*id].name));
+        }
+    }
     let mut groups = vec![found[..entities].iter().map(|id| types[*id].name.as_str()).collect::<Vec<_>>()];
     for id in &found[..entities] {
         if let TypeKindInfo::Entity(info) = &types[*id].kind {

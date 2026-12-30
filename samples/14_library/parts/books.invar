@@ -1,0 +1,28 @@
+import parts.members
+
+pub enum Shelf { Novels, Other }
+
+pub entity Book(String title, Int copies) {
+    Shelf shelf = .Novels
+    many Loan loans by book
+
+    Int left => copies - loans.length
+
+    rule "a book has a title": has_text(title)
+    rule "only books that are here are lent": left >= 0
+}
+
+pub entity Loan(Book book, Member member) { }
+
+pub store Library {
+    table Book books
+    table Member members
+    table Loan loans
+
+    action add_book(String title, Int copies) { return books.add(Book(title, copies)) }
+    action add_member(String name) { return members.add(Member(name)) }
+    action lend(Book book, Member member) when book.left > 0 { loans.add(Loan(book, member)) }
+}
+
+// Without `pub`, this can only be used in this file.
+Bool has_text(String text) => not text.is_blank()

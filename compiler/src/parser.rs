@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diag, Span};
-use crate::lexer::{StrTok, Tok, Token, lex};
+use crate::lexer::{StrTok, Tok, Token, lex, shift};
 
 type Parsed<T> = Result<T, Diag>;
 
@@ -13,16 +13,39 @@ const RESERVED: &[&str] = &[
     "while", "with",
 ];
 
+const STANDARD_MODULES: &[&str] = &["fs", "json", "ui", "env", "hash"];
+
 const MAX_DEPTH: usize = 200;
 
 pub fn parse(source: &str) -> (File, Vec<Diag>) {
-    let (tokens, diags) = lex(source);
-    let mut parser = Parser { tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false };
+    parse_at(source, 0)
+}
+
+/// Parses a file whose positions start at `base`.
+pub fn parse_at(source: &str, base: usize) -> (File, Vec<Diag>) {
+    let (file, diags, taken) = parse_once(source, base, Vec::new());
+    if taken.is_empty() {
+        return (file, diags);
+    }
+    // This is only known at the end, and it changes what `orders.length` means.
+    let (file, diags, _) = parse_once(source, base, taken);
+    (file, diags)
+}
+
+/// Also returns the names of imported modules that the file gives to something else. `taken` has them from an earlier try.
+fn parse_once(source: &str, base: usize, taken: Vec<String>) -> (File, Vec<Diag>, Vec<String>) {
+    let (mut tokens, mut diags) = lex(source);
+    shift(&mut tokens, base);
+    for diag in &mut diags {
+        diag.span = Span::new(diag.span.start + base, diag.span.end + base);
+    }
+    let mut parser = Parser { tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false, imports: Vec::new(), declared: Vec::new(), taken };
     let file = parser.file();
     let mut diags = parser.diags;
     diags.sort_by_key(|d| d.span.start);
     diags.dedup_by_key(|d| d.span.start);
-    (file, diags)
+    let taken = parser.imports.into_iter().filter(|name| parser.declared.contains(name)).collect();
+    (file, diags, taken)
 }
 
 /// `Invoice` or `T`, but not `LIMIT` or `total`.
@@ -77,6 +100,12 @@ struct Parser {
     depth: usize,
     /// An unclosed `{` was reported; reporting the ones around it adds nothing.
     unclosed: bool,
+    /// What the imported modules are called in this file.
+    imports: Vec<String>,
+    /// The names of variables, fields, functions and so on met so far.
+    declared: Vec<String>,
+    /// Imported modules whose names mean something else here. Their types can still be written as `orders.Order`.
+    taken: Vec<String>,
 }
 
 impl Parser {
@@ -198,11 +227,12 @@ impl Parser {
     }
     /// Tries a reading of the code; if it does not fit, goes back as if nothing happened.
     fn attempt<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        let (pos, errors) = (self.pos, self.diags.len());
+        let (pos, errors, declared) = (self.pos, self.diags.len(), self.declared.len());
         let result = parse(self);
         if result.is_none() {
             self.pos = pos;
             self.diags.truncate(errors);
+            self.declared.truncate(declared);
         }
         result
     }
@@ -287,7 +317,14 @@ impl Parser {
         if word.starts_with(char::is_uppercase) {
             return Err(Diag::new(self.span(), format!("the name of {what} starts with a lowercase letter")));
         }
+        self.declared.push(word.clone());
         Ok(Name { text: word, span: self.advance() })
+    }
+    /// A name that was chosen elsewhere, such as that of an argument.
+    fn label(&mut self, what: &str) -> Parsed<Name> {
+        let name = self.name(what)?;
+        self.declared.pop();
+        Ok(name)
     }
     fn type_name(&mut self, what: &str) -> Parsed<Name> {
         match self.word().map(String::from) {
@@ -324,7 +361,13 @@ impl Parser {
             }
             let start = self.pos;
             match self.item() {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    let is_late = items.last().is_some_and(|i: &Item| !matches!(i.kind, ItemKind::Import(_)));
+                    if is_late && matches!(item.kind, ItemKind::Import(_)) {
+                        self.diags.push(Diag::new(item.span, "imports come first").help("move this to the top of the file"));
+                    }
+                    items.push(item);
+                }
                 Err(diag) => {
                     self.diags.push(diag);
                     self.recover(start);
@@ -344,10 +387,19 @@ impl Parser {
 
     fn item_kind(&mut self, public: bool) -> Parsed<ItemKind> {
         if self.eat_word("import") {
-            let mut path = vec![self.name("a module")?];
+            let mut path = vec![self.label("a module")?];
             while self.eat(".") {
-                path.push(self.name("a module")?);
+                path.push(self.label("a module")?);
             }
+            let last = &path[path.len() - 1];
+            if STANDARD_MODULES.contains(&last.text.as_str()) {
+                return Err(if path.len() == 1 {
+                    Diag::new(last.span, format!("`{}` needs no import", last.text)).help("remove this line")
+                } else {
+                    Diag::new(last.span, format!("`{}` is already the name of a standard module", last.text)).help("rename the file")
+                });
+            }
+            self.imports.push(last.text.clone());
             return Ok(ItemKind::Import(path));
         }
         if self.eat_word("const") {
@@ -499,10 +551,12 @@ impl Parser {
 
     fn member(&mut self) -> Parsed<Member> {
         let start = self.span();
-        let public = self.eat_word("pub");
+        if self.eat_word("pub") {
+            self.diags.push(Diag::new(start, "members can be used wherever their type can").help("remove `pub`"));
+        }
         let kind = self.member_kind()?;
         self.end_of_line()?;
-        Ok(Member { public, kind, span: self.since(start) })
+        Ok(Member { kind, span: self.since(start) })
     }
 
     fn member_kind(&mut self) -> Parsed<MemberKind> {
@@ -1258,7 +1312,7 @@ impl Parser {
                 self.advance();
                 self.expect("{")?;
                 let fields = self.list("}", |p| {
-                    let name = p.name("a field")?;
+                    let name = p.label("a field")?;
                     p.expect(":")?;
                     Ok((name, p.expr()?))
                 })?;
@@ -1281,7 +1335,7 @@ impl Parser {
         self.list(")", |p| {
             let mut label = None;
             if p.word().is_some() && p.ahead_is(1, ":") {
-                label = Some(p.name("an argument")?);
+                label = Some(p.label("an argument")?);
                 p.advance();
                 labelled = true;
             } else if labelled {
@@ -1340,7 +1394,20 @@ impl Parser {
                 _ if RESERVED.contains(&word.as_str()) => return Err(self.expected("a value")),
                 _ => {
                     self.advance();
-                    ExprKind::Name(word)
+                    // `storage.load` is one name, because a module is not a value.
+                    match &self.ahead(1).tok {
+                        Tok::Word(part)
+                            if self.is(".")
+                                && self.imports.contains(&word)
+                                && (part.starts_with(char::is_uppercase) || !self.taken.contains(&word)) =>
+                        {
+                            let full = format!("{word}.{part}");
+                            self.advance();
+                            self.advance();
+                            ExprKind::Name(full)
+                        }
+                        _ => ExprKind::Name(word),
+                    }
                 }
             },
             Tok::Sym(".") => {

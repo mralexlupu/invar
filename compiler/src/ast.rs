@@ -66,7 +66,6 @@ pub struct Param {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
-    pub public: bool,
     pub kind: MemberKind,
     pub span: Span,
 }

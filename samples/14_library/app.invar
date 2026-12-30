@@ -1,0 +1,15 @@
+// A program of several files. Run it with `invar run app.invar`; the imports bring in the rest.
+import parts.books
+import parts.members
+
+Library! library = Library.in_memory()
+var! dune = try library.add_book("Dune", copies: 1)
+var! ana = try library.add_member("Ana")
+var! ben = try library.add_member("Ben")
+
+try library.lend(dune, ana)
+library.lend(dune, ben) catch _e { print("Ben has to wait") }
+
+// `books.` is only needed when two modules have the same name, but it is always allowed.
+books.Shelf shelf = dune.shelf
+print("{ana.name} has {ana.loans.length} book from shelf {shelf}")

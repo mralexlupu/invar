@@ -79,6 +79,7 @@ impl WidgetInfo {
 pub(crate) struct ViewInfo<'a> {
     pub decl: &'a View,
     pub owner: Option<usize>,
+    module: usize,
     params: Vec<ParamInfo>,
 }
 
@@ -91,7 +92,11 @@ impl ViewInfo<'_> {
 impl<'a> Checker<'a> {
     pub(super) fn declare_view(&mut self, view: &'a View, owner: Option<usize>, span: Span) {
         let name = view.name.as_ref().map_or("", |n| &n.text);
-        if self.views.iter().any(|v| v.owner == owner && v.name() == name) {
+        let is_taken = match owner {
+            Some(_) => self.views.iter().any(|v| v.owner == owner && v.name() == name),
+            None => self.names.views.contains_key(name),
+        };
+        if is_taken {
             // `declare_entity` reports repeated names.
             if name.is_empty() && owner.is_some() {
                 self.error_help(span, "this entity already has a view without a name", "give this one a name, as in `view details() { ... }`");
@@ -102,14 +107,17 @@ impl<'a> Checker<'a> {
             return self.error_help(span, "a view outside an entity needs a name", "write `view row(Todo todo) { ... }`");
         }
         let params = self.params(&view.params, "parameter");
-        self.views.push(ViewInfo { decl: view, owner, params });
+        if owner.is_none() {
+            self.names.views.insert(name.to_string(), self.views.len());
+        }
+        self.views.push(ViewInfo { decl: view, owner, module: self.module, params });
     }
 
     /// The view that a name stands for here: the entity's own, or one outside entities.
     fn view(&self, name: &str) -> Option<usize> {
         let this = if let Some(Ty::Named(id)) = self.body.this { Some(id) } else { None };
-        let find = |owner| self.views.iter().position(|v| v.owner == owner && v.name() == name);
-        this.and_then(|id| find(Some(id))).or_else(|| find(None))
+        let own = this.and_then(|id| self.views.iter().position(|v| v.owner == Some(id) && v.name() == name));
+        own.or_else(|| self.names.views.get(name).copied())
     }
 
     pub(super) fn has_main_view(&self, id: usize) -> bool {
@@ -117,12 +125,14 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn is_view(&self, name: &str) -> bool {
-        self.views.iter().any(|v| v.name() == name)
+        self.names.views.contains_key(name) || self.views.iter().any(|v| v.module == self.module && v.name() == name)
     }
 
     pub(super) fn check_views(&mut self) {
         for i in 0..self.views.len() {
-            let ViewInfo { decl, owner, params } = &self.views[i];
+            let module = self.views[i].module;
+            self.enter(module);
+            let ViewInfo { decl, owner, params, .. } = &self.views[i];
             let (decl, owner, params) = (*decl, owner.map(Ty::Named), params.clone());
             let node = self.node();
             self.check_defaults(node, &decl.params);
@@ -195,6 +205,7 @@ impl<'a> Checker<'a> {
             ExprKind::Call { function, args, .. } => match &function.kind {
                 ExprKind::Name(name) if self.local(name).is_none() => match self.view(name) {
                     Some(view) => {
+                        self.globals.insert(function.span, Global::View(view));
                         let ViewInfo { params, .. } = &self.views[view];
                         self.build(name, params.clone(), args, expr.span);
                     }

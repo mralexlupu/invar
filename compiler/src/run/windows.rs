@@ -193,9 +193,9 @@ impl<'a> Machine<'a, '_> {
         self.window.wires.clear();
         let mut level = Level::new(0, 0);
         if let Value::Entity(entity) = shown
-            && let Some(view) = self.views.get(&(Some(entity.ty), "")).copied()
+            && let Some(view) = self.program.views.iter().find(|v| v.owner == Some(entity.ty) && v.name().is_empty())
         {
-            self.run_view(view, Some(shown.clone()), Vec::new(), span, &mut level)?;
+            self.run_view(view.decl, Some(shown.clone()), Vec::new(), span, &mut level)?;
         }
         let window = &mut self.window;
         window.drafts.retain(|id, _| window.wires.contains_key(id));
@@ -270,14 +270,11 @@ impl<'a> Machine<'a, '_> {
             ExprKind::Block(block) => self.view_block(block, env, level),
             ExprKind::Name(_) => self.widget(expr, &[], None, env, level),
             ExprKind::Call { function, args, .. } => {
-                if let ExprKind::Name(name) = &function.kind {
-                    let own = if let Some(Value::Entity(this)) = &env.this { Some(this.ty) } else { None };
-                    let own = own.and_then(|ty| self.views.get(&(Some(ty), name.as_str())).copied());
-                    let shared = || self.views.get(&(None, name.as_str())).copied();
-                    if let Some((view, this)) = own.map(|v| (v, env.this.clone())).or_else(|| shared().map(|v| (v, None))) {
-                        let values = self.header_args(args, &view.params, env)?;
-                        return self.run_view(view, this, values, expr.span, level);
-                    }
+                if let Some(Global::View(view)) = self.program.globals.get(&function.span) {
+                    let view = &self.program.views[*view];
+                    let this = env.this.clone().filter(|_| view.owner.is_some());
+                    let values = self.header_args(args, &view.decl.params, env)?;
+                    return self.run_view(view.decl, this, values, expr.span, level);
                 }
                 self.widget(function, args, None, env, level)
             }

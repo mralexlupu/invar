@@ -19,7 +19,15 @@ The name is a working name until a trademark check is done. So far a parser, mos
   functions. Other files contain only declarations.
 - `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.
 - Standard modules (`fs`, `json`, `ui`, `env`, `hash`) and widgets need no import. `import notes.storage`
-  brings in your own module.
+  brings in your own module, from `notes/storage.invar` in the folder of the entry file. Imports come first in a file.
+- An import makes every `pub` item of the module usable by its name, or with the module in front: `load()` or
+  `storage.load()`. A file's own names win over imported ones. If two modules have the same name, using it needs the
+  module in front. A name imported by a module is not passed on to those who import it.
+- Files may import each other. The entry file cannot be imported, and an unknown module is a compile error.
+- Members are usable wherever their type is; `pub` is only for items. A `pub` item mentions only types that are `pub`.
+- `extend` applies to the whole program, whichever file it is in. A type cannot get two members with the same name.
+- `invar test app.invar` also runs the tests of the modules. Stores in one program have different names, and so do the
+  types that one store saves.
 - Types and enum variants start with a capital and contain a lowercase letter, or are a single capital: `Invoice`, `T`.
   Module constants are all capitals. Every other name starts with a lowercase letter. The compiler enforces this,
   because it uses the difference to tell a type from a value.

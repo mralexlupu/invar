@@ -46,6 +46,20 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diag>) {
     (tokens, lexer.diags)
 }
 
+/// Moves tokens, also those inside strings, as if `base` bytes came before the source.
+pub fn shift(tokens: &mut [Token], base: usize) {
+    for token in tokens {
+        token.span = Span::new(token.span.start + base, token.span.end + base);
+        if let Tok::Str(parts) = &mut token.tok {
+            for part in parts {
+                if let StrTok::Code(tokens) = part {
+                    shift(tokens, base);
+                }
+            }
+        }
+    }
+}
+
 struct Lexer<'a> {
     source: &'a str,
     pos: usize,

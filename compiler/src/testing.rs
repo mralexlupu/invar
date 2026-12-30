@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::check::{ParamInfo, Program, TypeKindInfo};
 use crate::diag::{Diag, Span};
 use crate::run::{Machine, Stop, bind};
+use crate::sources::Sources;
 use crate::types::Ty;
 use crate::value::*;
 use std::rc::Rc;
@@ -18,9 +19,9 @@ pub struct TestResult {
     pub failure: Option<Diag>,
 }
 
-pub(crate) fn run_tests<'a>(file: &'a File, machine: &mut Machine<'a, '_>) -> Vec<TestResult> {
+pub(crate) fn run_tests<'a>(sources: &'a Sources, machine: &mut Machine<'a, '_>) -> Vec<TestResult> {
     let mut results = Vec::new();
-    for item in &file.items {
+    for item in sources.modules.iter().flat_map(|m| &m.file.items) {
         if let ItemKind::Test { name, inputs, body } = &item.kind {
             let failure = if inputs.is_empty() { attempt(machine, inputs, &[], body) } else { search(machine, inputs, body) };
             results.push(TestResult { name: name.clone(), failure });

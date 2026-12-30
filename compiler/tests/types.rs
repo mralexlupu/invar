@@ -38,6 +38,10 @@ fn other_samples_give_no_false_errors_and_say_they_are_partial() {
     let mut partial = 0;
     for entry in std::fs::read_dir(format!("{}/../samples", env!("CARGO_MANIFEST_DIR"))).unwrap() {
         let path = entry.unwrap().path();
+        // Programs of several files are in `modules.rs`.
+        if path.is_dir() {
+            continue;
+        }
         let report = invar::check(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(report.errors, [], "in {}", path.display());
         partial += usize::from(!report.skipped.is_empty());
@@ -340,7 +344,11 @@ fn a_tuple_with_too_few_names_is_an_error() {
 #[test]
 fn damaged_code_does_not_crash_the_checker() {
     for entry in std::fs::read_dir(format!("{}/../samples", env!("CARGO_MANIFEST_DIR"))).unwrap() {
-        let source = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap();
         let (tokens, _) = invar::lexer::lex(&source);
         for pair in tokens.windows(2).step_by(2) {
             // Leave a word out, or write it twice.
