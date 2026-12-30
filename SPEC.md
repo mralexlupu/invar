@@ -404,11 +404,43 @@ var! (length, title) = unsafe { window_text(window, 200) }
 - `@utf16` means that all text of the function is UTF-16, as in the Windows functions that end in `W`. Those that end in
   `A` read other letters than A to Z wrongly. Without it, text is UTF-8.
 - On Windows, `GetLastError` can be declared like any function, and gives the error of the call before it.
+- `data` inside an `extern` block is laid out as a C struct, with the fields in the order written. Elsewhere it is ordinary
+  `data`. Only such `data` can go to C.
+
+```
+extern "C" from "user32" {
+    data Rect(Int32 left, Int32 top, Int32 right, Int32 bottom)
+    data MonitorInfo(UInt32 size, Rect all, Rect work, UInt32 flags)
+    Int32 monitor_info(Pointer monitor, ref MonitorInfo info) = "GetMonitorInfoW"
+    Int32 each_window((Window, Int64) => Int32 visit, Int64 extra) = "EnumWindows"
+}
+
+extern "C" from "shell32" {
+    @utf16 data TrayIcon(UInt32 size, Window window, UInt32 id, UInt32 flags, UInt32 message, Pointer? icon, String tip[64])
+    Int32 change_tray(UInt32 change, in TrayIcon icon) = "Shell_NotifyIconW"
+}
+```
+
+| Written before a parameter | C gets | The result |
+|---|---|---|
+| Nothing | The value | |
+| `in` | The address of a copy, which it only reads. `none` is NULL for `in Rect?` | |
+| `ref` | The address of a copy, which it may change | Includes the new value. The caller's own value stays as it was |
+| `out` | The address of an empty place | Includes what C put there |
+
+- `String tip[64]` in such `data` holds the text itself. Text that does not fit, with a zero at the end, is a panic. A
+  plain `String` is an address, and C may use it only during the call.
+- A parameter with a function type takes a function that C calls back. C may call it only until the foreign function
+  returns, unless the parameter is marked `keep`. Those, and functions in `data`, stay until the program ends.
+- A panic in such a function waits: C gets 0 from this and later calls, and the program stops once C has returned. Errors
+  must be caught inside. If C calls one from another thread, the program ends at once.
+- To read what is at an address, declare C's `memcpy` with the type: `void read_rect(out Rect to, Pointer from, UInt64 size)
+  = "memcpy"`.
 - Foreign functions cannot be passed around as values. Undoing an action does not undo what foreign code did.
 - If foreign code crashes, the program ends at once, which loses as much as a power cut.
 - Foreign calls that may block are marked `@blocking` and will run on a separate thread. For now they hold up the program.
-- Not possible yet: C's `float` and `long`, structs, arrays, values that C both reads and changes, reading text at a
-  `Pointer`, callbacks, and functions with `...`.
+- Not possible yet: C's `float` and `long`, arrays, unions, structs without the usual gaps between fields, and functions
+  with `...`.
 
 A package that contains `unsafe` or `extern` must declare it in its manifest; otherwise it does not compile. The app
 approves each such package by name, including indirect dependencies. An update that starts using `unsafe` stops the build

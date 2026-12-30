@@ -237,6 +237,8 @@ pub(crate) struct TypeInfo<'a> {
     module: usize,
     public: bool,
     pub kind: TypeKindInfo<'a>,
+    /// For `data` with the layout of C.
+    pub foreign: Option<&'a TypeDecl>,
 }
 
 pub(crate) struct Computed<'a> {
@@ -406,7 +408,7 @@ impl<'a> Checker<'a> {
         };
         for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "UiError"] {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
-            checker.types.push(TypeInfo { name: name.into(), version: None, module: 0, public: true, kind: TypeKindInfo::Data(vec![message]) });
+            checker.types.push(TypeInfo { name: name.into(), version: None, module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
             checker.names.types.insert(name.into(), Some(checker.types.len() - 1));
         }
         checker
@@ -657,7 +659,8 @@ impl<'a> Checker<'a> {
             return self.error(name.span, format!("`{}` is already a built-in type", name.text));
         }
         let id = kind.map(|kind| {
-            self.types.push(TypeInfo { name: name.text.clone(), version: None, module: self.module, public: item.public, kind });
+            let foreign = if let ItemKind::Data(d) = &item.kind { Some(d).filter(|d| d.foreign.is_some()) } else { None };
+            self.types.push(TypeInfo { name: name.text.clone(), version: None, module: self.module, public: item.public, kind, foreign });
             self.types.len() - 1
         });
         if let Some(id) = id {
@@ -1361,6 +1364,41 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ Functions
 
     /// Checks a function's body, once.
+    /// `data` that C code reads or fills in.
+    fn check_foreign_data(&mut self, decl: &TypeDecl, attributes: &[Name]) {
+        use crate::foreign::{Role, c_type};
+        for attribute in attributes.iter().filter(|a| a.text != "utf16") {
+            self.error(attribute.span, format!("there is no attribute `@{}` for `data`", attribute.text));
+        }
+        if decl.header.is_empty() {
+            self.error(decl.name.span, "`data` for C needs a field");
+        }
+        let Some(TypeKindInfo::Data(fields)) = self.type_id(&decl.name).map(|id| &self.types[id].kind) else { return };
+        let fields: Vec<Ty> = fields.iter().map(|f| f.ty.clone()).collect();
+        let mut has_text = false;
+        for (param, ty) in decl.header.iter().zip(&fields) {
+            match c_type(&self.types, ty, Role::Field) {
+                Ok(found) => has_text |= found.has_text(),
+                Err(help) => {
+                    has_text = true;
+                    self.error_help(param.ty.span, format!("C cannot take or give `{}` like this", self.show(ty)), help);
+                }
+            }
+            if let Some((size, span)) = param.room {
+                if *ty != Ty::Str && *ty != Ty::Unknown {
+                    self.error_help(span, "only a `String` has a size", "remove the brackets");
+                } else if !(1..=crate::foreign::MAX_FIELD).contains(&size) {
+                    self.error(span, format!("the size is from 1 to {}", crate::foreign::MAX_FIELD));
+                }
+            }
+        }
+        if let Some(wide) = attributes.iter().find(|a| a.text == "utf16")
+            && !has_text
+        {
+            self.error_help(wide.span, format!("`{}` has no text", decl.name.text), "remove `@utf16`");
+        }
+    }
+
     /// A C function has only what C has.
     fn check_foreign(&mut self, decl: &Function, signature: &Signature) {
         let span = decl.name.span;
@@ -1385,31 +1423,45 @@ impl<'a> Checker<'a> {
         {
             self.error(symbol.span, "this is not the name of a C function");
         }
-        let mut parts: Vec<(Span, Ty)> = decl.params.iter().zip(&signature.params).map(|(p, info)| (p.ty.span, info.ty.clone())).collect();
-        let results = crate::foreign::result_types(decl, &signature.result);
-        let mut spans: Vec<Span> = decl.outs.iter().map(|o| o.ty.span).collect();
-        if let ResultType::Type(t) = &decl.result {
-            spans.insert(0, t.span);
+        use crate::foreign::{Role, c_type};
+        let mut parts: Vec<(Span, Ty, Role)> = Vec::new();
+        for (param, info) in decl.params.iter().zip(&signature.params) {
+            let role = match param.passing {
+                Passing::Plain => Role::Value,
+                Passing::Keep => Role::Kept,
+                Passing::In => Role::In,
+                Passing::Ref => Role::Changed,
+            };
+            parts.push((param.ty.span, info.ty.clone(), role));
         }
-        parts.extend(spans.into_iter().zip(results.into_iter().cloned()));
-        for (span, ty) in &parts {
-            if let Err(help) = crate::foreign::c_type(&self.types, ty) {
-                self.error_help(*span, format!("C has no `{}`", self.show(ty)), help);
+        let mut results: Vec<Ty> = crate::foreign::result_types(decl, &signature.result).into_iter().cloned().collect();
+        if let ResultType::Type(t) = &decl.result {
+            parts.push((t.span, results.remove(0), Role::Result));
+        }
+        for (out, ty) in decl.outs.iter().zip(&results).filter(|(o, _)| o.changes.is_none()) {
+            parts.push((out.ty.span, ty.clone(), if out.size.is_some() { Role::Value } else { Role::Out }));
+        }
+        let mut has_text = false;
+        for (span, ty, role) in &parts {
+            match c_type(&self.types, ty, *role) {
+                Ok(found) => has_text |= found.has_text(),
+                Err(help) => {
+                    has_text = true;
+                    self.error_help(*span, format!("C cannot take or give `{}` like this", self.show(ty)), help);
+                }
             }
         }
         if let Some(wide) = decl.attributes.iter().find(|a| a.text == "utf16")
-            && !parts.iter().any(|(_, ty)| crate::foreign::is_text(&self.types, ty))
+            && !has_text
         {
             self.error_help(wide.span, format!("`{}` has no text", decl.name.text), "remove `@utf16`");
         }
-        let results = crate::foreign::result_types(decl, &signature.result);
-        let results: Vec<Ty> = results[results.len() - decl.outs.len()..].iter().map(|t| (*t).clone()).collect();
-        for (i, (out, ty)) in decl.outs.iter().zip(&results).enumerate() {
+        for (i, (out, ty)) in decl.outs.iter().zip(&results).enumerate().filter(|(_, (o, _))| o.changes.is_none()) {
             let twin = decl.params.iter().map(|p| &p.name).chain(decl.outs[..i].iter().map(|o| &o.name)).any(|n| n.text == out.name.text);
             if twin {
                 self.error(out.name.span, format!("there are two parameters named `{}`", out.name.text));
             }
-            let text = crate::foreign::is_text(&self.types, ty);
+            let text = c_type(&self.types, ty, Role::Result).is_ok_and(|c| c.has_text());
             match &out.size {
                 None if text => {
                     let help = format!("name the parameter with its size, as in `out String {}[size]`; use `out Pointer?` if C gives an address of text", out.name.text);
@@ -1450,7 +1502,7 @@ impl<'a> Checker<'a> {
             ResultType::Void => Some(Ty::Void),
             ResultType::Type(t) => Some(self.resolve(t)),
         };
-        let outs: Vec<Ty> = decl.outs.iter().map(|o| self.resolve(&o.ty)).collect();
+        let outs: Vec<Ty> = decl.outs.iter().map(|o| o.changes.map_or_else(|| self.resolve(&o.ty), |i| params[i].ty.clone())).collect();
         let stated = if outs.is_empty() { stated } else { stated.map(|t| crate::foreign::whole_result(t, outs)) };
         let fails = self.resolve_fails(&decl.fails);
         let name = decl.name.text.clone();
@@ -1700,7 +1752,12 @@ impl<'a> Checker<'a> {
                 self.must_be_pure.push((node, value.span, "a constant".into()));
                 self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
             }
-            ItemKind::Data(TypeDecl { header, .. }) => self.check_defaults(node, header),
+            ItemKind::Data(decl) => {
+                self.check_defaults(node, &decl.header);
+                if let Some(attributes) = &decl.foreign {
+                    self.check_foreign_data(decl, attributes);
+                }
+            }
             ItemKind::Entity(TypeDecl { name, header, members, .. }) => {
                 self.check_defaults(node, header);
                 self.check_entity(name, members);

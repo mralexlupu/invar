@@ -135,3 +135,138 @@ pub extern "C" fn some_wide(which: i32) -> *const u16 {
         _ => TEXTS[1].as_ptr(),
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    x: i32,
+    y: i32,
+}
+
+/// Has gaps between its fields.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Mixed {
+    a: i8,
+    b: f64,
+    c: i16,
+    inner: Point,
+    d: bool,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn swap(p: Point) -> Point {
+    Point { x: p.y, y: p.x }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn change_mixed(before: i32, m: Mixed, after: i32) -> Mixed {
+    Mixed { a: m.a + 1, b: m.b * 2.0, c: m.c - 1, inner: Point { x: before, y: after + m.inner.x }, d: !m.d }
+}
+
+/// # Safety
+/// `p` is NULL or a valid address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sum_at(p: *const Point) -> i32 {
+    if p.is_null() { -1 } else { unsafe { (*p).x + (*p).y } }
+}
+
+/// # Safety
+/// `count` and `p` are valid addresses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grow(count: *mut i32, p: *mut Point, made: *mut Mixed) {
+    unsafe {
+        *count += 1;
+        (*p).x *= 10;
+        *made = Mixed { a: -1, b: 0.5, c: -300, inner: *p, d: true };
+    }
+}
+
+#[repr(C)]
+pub struct Card {
+    size: u32,
+    name: [u16; 6],
+    note: *const u16,
+    code: [u16; 3],
+}
+
+/// Turns the name around. Fails if the size is wrong, as many Windows functions do.
+///
+/// # Safety
+/// `card` is a valid address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn turn_card(card: *mut Card) -> bool {
+    let card = unsafe { &mut *card };
+    if card.size as usize != size_of::<Card>() {
+        return false;
+    }
+    let length = card.name.iter().position(|u| *u == 0).unwrap();
+    card.name[..length].reverse();
+    // No zero at the end.
+    card.code = [65, 66, 67];
+    true
+}
+
+/// Calls a function with 0, 1, 2 and so on until it gives 0. Returns how often.
+#[unsafe(no_mangle)]
+pub extern "C" fn each(count: i32, visit: extern "C" fn(i32) -> i32) -> i32 {
+    (0..count).find(|i| visit(*i) == 0).map_or(count, |i| i + 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ask_all(ask: extern "C" fn(i8, u16, f64, bool, *const u8, *mut c_void, Point) -> f64) -> f64 {
+    ask(-5, 65535, 0.25, true, c"grüße".as_ptr().cast(), std::ptr::null_mut(), Point { x: 3, y: -4 }) * 2.0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn small_answers(a: extern "C" fn() -> i8, b: extern "C" fn() -> bool, c: extern "C" fn() -> u16) -> i32 {
+    i32::from(a()) + i32::from(b()) * 1000 + i32::from(c())
+}
+
+static KEPT: std::sync::Mutex<Option<extern "C" fn(i32) -> i32>> = std::sync::Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn remember(call: Option<extern "C" fn(i32) -> i32>) {
+    *KEPT.lock().unwrap() = call;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_remembered(n: i32) -> i32 {
+    let call = *KEPT.lock().unwrap();
+    call.map_or(-1, |call| call(n))
+}
+
+#[repr(C)]
+pub struct Handler {
+    factor: i32,
+    call: extern "C" fn(i32) -> i32,
+    other: Option<extern "C" fn(i32) -> i32>,
+}
+
+/// # Safety
+/// `handler` is a valid address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn set_handler(handler: *const Handler) -> i32 {
+    let handler = unsafe { &*handler };
+    remember(Some(handler.call));
+    handler.factor * i32::from(handler.other.is_none())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_elsewhere(call: extern "C" fn(i32) -> i32) -> i32 {
+    std::thread::spawn(move || call(1)).join().unwrap_or(-1)
+}
+
+/// # Safety
+/// `compare` only reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn largest(compare: extern "C" fn(*const Point, *const Point) -> i32) -> Point {
+    let all = [Point { x: 1, y: 9 }, Point { x: 7, y: 2 }, Point { x: 3, y: 3 }];
+    let mut best = &all[0];
+    for p in &all[1..] {
+        if compare(p, best) > 0 {
+            best = p;
+        }
+    }
+    *best
+}

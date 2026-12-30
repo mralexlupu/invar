@@ -39,7 +39,7 @@ fn parse_once(source: &str, base: usize, taken: Vec<String>) -> (File, Vec<Diag>
     for diag in &mut diags {
         diag.span = Span::new(diag.span.start + base, diag.span.end + base);
     }
-    let mut parser = Parser { tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false, imports: Vec::new(), declared: Vec::new(), taken };
+    let mut parser = Parser { extra: Vec::new(), tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false, imports: Vec::new(), declared: Vec::new(), taken };
     let file = parser.file();
     let mut diags = parser.diags;
     diags.sort_by_key(|d| d.span.start);
@@ -84,6 +84,8 @@ enum ParamsOf {
     Function,
     Data,
     Entity,
+    /// The fields of `data` for C.
+    Foreign,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,6 +97,8 @@ enum BodyRule {
 }
 
 struct Parser {
+    /// Types that were declared inside the item that is being read.
+    extra: Vec<Item>,
     tokens: Vec<Token>,
     pos: usize,
     diags: Vec<Diag>,
@@ -374,6 +378,7 @@ impl Parser {
                         self.diags.push(Diag::new(item.span, "imports come first").help("move this to the top of the file"));
                     }
                     items.push(item);
+                    items.append(&mut self.extra);
                 }
                 Err(diag) => {
                     self.diags.push(diag);
@@ -454,7 +459,28 @@ impl Parser {
             let abi = self.text("the kind of foreign code")?;
             let library = if self.eat_word("from") { Some(self.text("the name of the library")?) } else { None };
             let open = self.expect("{")?;
-            return Ok(ItemKind::Extern { abi, library, functions: self.signatures(open, BodyRule::Foreign) });
+            let entries = self.entries(open, |p| {
+                let (start, before) = (p.span(), p.pos);
+                let mut attributes = Vec::new();
+                while p.eat("@") {
+                    attributes.push(p.name("an attribute")?);
+                }
+                if p.is_soft("data") {
+                    p.advance();
+                    let decl = TypeDecl { foreign: Some(attributes), ..p.type_decl(ParamsOf::Foreign)? };
+                    p.end_of_line()?;
+                    p.extra.push(Item { public, kind: ItemKind::Data(decl), span: p.since(start) });
+                    return Ok(None);
+                }
+                p.pos = before;
+                let function = p.function_start(BodyRule::Foreign)?;
+                if function.is_none() {
+                    return Err(p.expected("a function"));
+                }
+                p.end_of_line()?;
+                Ok(function)
+            });
+            return Ok(ItemKind::Extern { abi, library, functions: entries.into_iter().flatten().collect() });
         }
         if self.is_soft_text("test") {
             return self.test();
@@ -514,11 +540,11 @@ impl Parser {
     }
 
     fn type_decl(&mut self, of: ParamsOf) -> Parsed<TypeDecl> {
-        let name = self.type_name(if of == ParamsOf::Data { "a data type" } else { "an entity" })?;
+        let name = self.type_name(if of != ParamsOf::Entity { "a data type" } else { "an entity" })?;
         let header = if self.is_op("(") { self.params(of)? } else { Vec::new() };
         let traits = self.traits()?;
         let members = if self.is_op("{") { self.members()? } else { Vec::new() };
-        Ok(TypeDecl { name, header, traits, members })
+        Ok(TypeDecl { name, header, traits, members, foreign: None })
     }
 
     fn enumeration(&mut self) -> Parsed<ItemKind> {
@@ -831,7 +857,14 @@ impl Parser {
         let (mut params, mut outs) = (Vec::new(), Vec::new());
         self.list(")", |p| {
             if !p.eat_word("out") {
-                params.push(p.param(ParamsOf::Function)?);
+                let ways = [("in", Passing::In), ("ref", Passing::Ref), ("keep", Passing::Keep)];
+                let passing = ways.iter().find(|(word, _)| p.eat_word(word)).map_or(Passing::Plain, |(_, way)| *way);
+                let param = Param { passing, ..p.param(ParamsOf::Function)? };
+                if passing == Passing::Ref {
+                    let (ty, name) = (param.ty.clone(), param.name.clone());
+                    outs.push(Out { ty, name, size: None, after: params.len(), changes: Some(params.len()) });
+                }
+                params.push(param);
                 return Ok(());
             }
             let (ty, name) = (p.ty()?, p.name("a parameter")?);
@@ -842,7 +875,7 @@ impl Parser {
             } else {
                 None
             };
-            outs.push(Out { ty, name, size, after: params.len() });
+            outs.push(Out { ty, name, size, after: params.len(), changes: None });
             Ok(())
         })?;
         Ok((params, outs))
@@ -856,12 +889,22 @@ impl Parser {
         let mark = self.span();
         let constant = self.eat("!");
         if constant && of != ParamsOf::Entity {
-            let what = if of == ParamsOf::Data { "`data` fields" } else { "parameters" };
+            let what = if of != ParamsOf::Function { "`data` fields" } else { "parameters" };
             self.diags.push(Diag::new(mark, format!("{what} are always constant")).help("remove the `!`"));
         }
         let name = self.name(if of == ParamsOf::Function { "a parameter" } else { "a field" })?;
+        let start = self.span();
+        let room = if of == ParamsOf::Foreign && self.eat("[") {
+            let Tok::Int(digits) = &self.token().tok else { return Err(self.expected("how much text fits, such as `128`")) };
+            let size = digits.parse().unwrap_or(u32::MAX);
+            self.advance();
+            self.expect("]")?;
+            Some((size, self.since(start)))
+        } else {
+            None
+        };
         let default = if self.eat("=") { Some(self.expr()?) } else { None };
-        Ok(Param { ty, constant, name, default })
+        Ok(Param { ty, constant, name, default, passing: Passing::Plain, room })
     }
 
     // ------------------------------------------------------------ Types

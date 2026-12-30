@@ -137,6 +137,10 @@ pub(crate) struct Machine<'a, 'o> {
     window: Window<'a>,
     saved: Vec<SavedStore<'a>>,
     foreign: crate::foreign::Foreign,
+    /// Why a function that C called stopped. It has to wait until C is done.
+    foreign_stop: Option<Stop<'a>>,
+    /// The call to C that is running.
+    foreign_at: Span,
     next_id: u64,
     stack_base: usize,
 }
@@ -173,6 +177,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             window: Window::new(link),
             saved: Vec::new(),
             foreign: crate::foreign::Foreign::new(sources.folder.clone()),
+            foreign_stop: None,
+            foreign_at: Span::new(0, 0),
             next_id: 1,
             stack_base: stack_address(),
         };
@@ -1322,7 +1328,39 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         // C code may print too, or end the program.
         let _ = self.out.flush();
-        self.foreign.call(id, &program.types, wanted, args).or_else(|problem| crash(span, format!("`{name}` cannot be used: {problem}")))
+        let wrong = |problem: String| crash(span, format!("`{name}` cannot be used: {problem}"));
+        let mut call = match self.foreign.prepare(id, &program.types, wanted, args) {
+            Ok(call) => call,
+            Err(problem) => return wrong(problem),
+        };
+        let outer = std::mem::replace(&mut self.foreign_at, span);
+        let this: *mut Self = self;
+        // SAFETY: C code may call back, which uses this machine through the pointer. Nothing else uses it meanwhile.
+        unsafe { call.run(this.cast()) };
+        self.foreign_at = outer;
+        if let Some(stop) = self.foreign_stop.take() {
+            return Err(stop);
+        }
+        call.finish(args).or_else(wrong)
+    }
+
+    /// C code calls a function of the program. After something went wrong, it gets nothing more until it returns.
+    pub fn called_from_c(&mut self, function: &Value<'a>, args: Result<Vec<Value<'a>>, String>) -> Option<Value<'a>> {
+        if self.foreign_stop.is_some() {
+            return None;
+        }
+        let span = self.foreign_at;
+        let result = match args {
+            Ok(args) => self.call_value(function, args, span),
+            Err(problem) => crash(span, format!("C calls a function wrongly: it {problem}")),
+        };
+        match result {
+            Ok(value) => Some(value),
+            Err(stop) => {
+                self.foreign_stop = Some(stop);
+                None
+            }
+        }
     }
 
     /// Runs the body of a function. An error that leaves it becomes a failed call.

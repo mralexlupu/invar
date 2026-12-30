@@ -47,6 +47,8 @@ pub struct TypeDecl {
     pub header: Vec<Param>,
     pub traits: Vec<Type>,
     pub members: Vec<Member>,
+    /// For `data` that is declared among C functions: its attributes. Its fields are laid out as in C.
+    pub foreign: Option<Vec<Name>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +65,22 @@ pub struct Param {
     pub constant: bool,
     pub name: Name,
     pub default: Option<Expr>,
+    /// How a C function gets it.
+    pub passing: Passing,
+    /// `128` in `String tip[128]`, a field that holds its text itself. Only C has these.
+    pub room: Option<(u32, Span)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Passing {
+    #[default]
+    Plain,
+    /// `in`: by its address, and C only reads it.
+    In,
+    /// `ref`: by its address, and C may change it.
+    Ref,
+    /// `keep`: a function that C calls later too.
+    Keep,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +155,8 @@ pub struct Out {
     pub size: Option<Name>,
     /// How many ordinary parameters come before it.
     pub after: usize,
+    /// The ordinary parameter that it is the new value of, for `ref`.
+    pub changes: Option<usize>,
 }
 
 /// A piece of plain text and its place.

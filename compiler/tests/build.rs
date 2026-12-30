@@ -128,3 +128,14 @@ fn a_built_program_finds_the_library_next_to_it() {
     std::fs::copy(&made, folder.0.join(&name)).unwrap();
     assert_eq!(start(&built, &[], &elsewhere), (Some(0), "3\n".into(), String::new()));
 }
+
+/// The interpreter works on one thread only, so this has to end the program before it does harm.
+#[test]
+fn a_callback_from_another_thread_ends_the_program() {
+    let folder = Folder::new("elsewhere");
+    let name = format!("{}c_library{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    std::fs::copy(Path::new(env!("CARGO_BIN_EXE_invar")).with_file_name("examples").join(&name), folder.0.join(&name)).unwrap();
+    folder.write("app.invar", "extern \"C\" from \"c_library\" { Int32 call_elsewhere((Int32) => Int32 call) }\nprint(\"{unsafe { call_elsewhere(n => n) }}\")");
+    let (code, out, problem) = folder.invar(&["run", "app.invar"]);
+    assert!(code != Some(0) && out.is_empty() && problem.contains("from another thread"), "{code:?} {out} {problem}");
+}

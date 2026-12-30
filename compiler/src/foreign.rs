@@ -1,21 +1,27 @@
-//! Calls to C functions in shared libraries.
+//! Calls to C functions in shared libraries, and calls from there back into the program.
 
-use crate::ast::{Function, ResultType};
+use crate::ast::{Function, Passing, ResultType};
 use crate::check::{TypeInfo, TypeKindInfo, has_attribute};
+use crate::run::Machine;
 use crate::types::Ty;
 use crate::value::Value;
-use libffi::middle::{Arg, Cif, CodePtr, Ret, Type};
+use libffi::low::ffi_cif;
+use libffi::middle::{Arg, Cif, Closure, CodePtr, Ret, Type};
 use libloading::Library;
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::thread::ThreadId;
 
 /// The most room for text that C can get at once, in characters of its kind.
 const MAX_ROOM: i128 = 1 << 28;
+/// The most room for text inside `data`.
+pub(crate) const MAX_FIELD: u32 = 65_536;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Kind {
     Void,
     Sized(&'static str),
@@ -23,6 +29,8 @@ enum Kind {
     Bool,
     Text,
     Pointer,
+    Struct(Rc<Structure>),
+    Function(Rc<Callable>),
 }
 
 /// How a value is passed to C or comes back.
@@ -35,15 +43,80 @@ pub(crate) struct CType {
     wraps: Vec<usize>,
 }
 
+/// `data` with the layout of a C struct.
+#[derive(Debug)]
+struct Structure {
+    id: usize,
+    fields: Vec<Field>,
+    size: usize,
+    align: usize,
+    /// Its text is UTF-16.
+    wide: bool,
+}
+
+#[derive(Debug)]
+struct Field {
+    name: String,
+    ty: CType,
+    /// Where it starts.
+    at: usize,
+    /// It holds this much text itself, instead of an address.
+    room: Option<usize>,
+}
+
+/// A function of the program that C calls.
+#[derive(Debug)]
+struct Callable {
+    params: Vec<CType>,
+    result: CType,
+}
+
+/// Where a type is used, which decides what is possible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Role {
+    /// An argument.
+    Value,
+    /// A function that C calls later too.
+    Kept,
+    /// An argument that C reads through its address.
+    In,
+    /// As `In`, but C may change it.
+    Changed,
+    /// Something that C fills in.
+    Out,
+    Result,
+    /// A field of `data`.
+    Field,
+    /// What C passes to a function of the program.
+    CallbackParam,
+    /// What C gets from it.
+    CallbackResult,
+}
+
 /// How C sees a type. Fails with advice if it has no such form.
-pub(crate) fn c_type(types: &[TypeInfo], ty: &Ty) -> Result<CType, &'static str> {
-    const OTHERS: &str = "use a sized number such as `Int32`, `Float`, `Bool`, `String` or `Pointer`";
+pub(crate) fn c_type(types: &[TypeInfo], ty: &Ty, role: Role) -> Result<CType, String> {
+    let found = c_type_inner(types, ty, role, &mut Vec::new())?;
+    let advice = match (&found.kind, role) {
+        (Kind::Function(_), Role::Value | Role::Kept | Role::Field) => return Ok(found),
+        (_, Role::Kept) => "`keep` is only for functions",
+        (Kind::Function(_), Role::In) => "a function is already an address; remove `in`",
+        (_, Role::Changed | Role::Out | Role::Result | Role::CallbackParam) if found.holds_function() => "C cannot give a function; use `Pointer`",
+        (Kind::Text, Role::In) => "text is already an address; remove `in`",
+        (Kind::Text, Role::Changed) => "use `out String text[size]` for text that C fills in",
+        (Kind::Text | Kind::Struct(_), Role::CallbackResult) => "a function for C gives a number, a `Bool`, a `Pointer` or nothing",
+        _ => return Ok(found),
+    };
+    Err(advice.into())
+}
+
+fn c_type_inner(types: &[TypeInfo], ty: &Ty, role: Role, open: &mut Vec<usize>) -> Result<CType, String> {
+    const OTHERS: &str = "use a sized number such as `Int32`, `Float`, `Bool`, `String`, `Pointer`, or `data` that is declared inside `extern \"C\"`";
     let (optional, mut ty) = if let Ty::Optional(inner) = ty { (true, &**inner) } else { (false, ty) };
     let mut wraps = Vec::new();
     while let Ty::Named(id) = ty {
-        let TypeKindInfo::Distinct(base) = &types[*id].kind else { return Err(OTHERS) };
+        let TypeKindInfo::Distinct(base) = &types[*id].kind else { break };
         if wraps.contains(id) {
-            return Err(OTHERS);
+            return Err(OTHERS.into());
         }
         wraps.push(*id);
         ty = base;
@@ -57,17 +130,59 @@ pub(crate) fn c_type(types: &[TypeInfo], ty: &Ty) -> Result<CType, &'static str>
         Ty::Pointer => Kind::Pointer,
         // Already reported.
         Ty::Unknown => Kind::Void,
-        Ty::Int => return Err("C's `int` is `Int32`; write `Int64` if the C type has 64 bits"),
-        _ => return Err(OTHERS),
+        Ty::Int => return Err("C's `int` is `Int32`; write `Int64` if the C type has 64 bits".into()),
+        Ty::Named(id) => structure(types, *id, open)?,
+        Ty::Func { params, result, fails } => {
+            if !fails.is_empty() {
+                return Err("C cannot handle errors; catch them in the function".into());
+            }
+            let params = params.iter().map(|t| c_type(types, t, Role::CallbackParam)).collect::<Result<_, _>>()?;
+            Kind::Function(Rc::new(Callable { params, result: c_type(types, result, Role::CallbackResult)? }))
+        }
+        _ => return Err(OTHERS.into()),
     };
-    if optional && !matches!(kind, Kind::Text | Kind::Pointer | Kind::Void) {
-        return Err("only a `String` or a `Pointer` can be missing in C");
+    if optional && !matches!(kind, Kind::Text | Kind::Pointer | Kind::Function(_) | Kind::Void) && role != Role::In {
+        return Err("only a `String`, a `Pointer` or a function can be missing in C".into());
     }
     Ok(CType { kind, optional, wraps })
 }
 
-pub(crate) fn is_text(types: &[TypeInfo], ty: &Ty) -> bool {
-    c_type(types, ty).is_ok_and(|c| c.kind == Kind::Text)
+fn structure(types: &[TypeInfo], id: usize, open: &mut Vec<usize>) -> Result<Kind, String> {
+    let info = &types[id];
+    let TypeKindInfo::Data(known) = &info.kind else { return Err("only `data` that is declared inside `extern \"C\"` has a form in C".into()) };
+    let Some(decl) = info.foreign else {
+        return Err(format!("declare `{}` inside `extern \"C\" {{ ... }}`, so that its fields are laid out as in C", info.name));
+    };
+    if open.contains(&id) {
+        return Err(format!("`{}` contains itself; use `Pointer?` for a link", info.name));
+    }
+    open.push(id);
+    let wide = decl.foreign.iter().flatten().any(|a| a.text == "utf16");
+    let (mut fields, mut size, mut align) = (Vec::new(), 0usize, 1);
+    for (param, field) in decl.header.iter().zip(known) {
+        let ty = match c_type_inner(types, &field.ty, Role::Field, open) {
+            Ok(ty) => ty,
+            Err(problem) if open.len() > 1 || problem.contains("contains itself") => return Err(problem),
+            // Reported where the field is declared.
+            Err(_) => return Ok(Kind::Void),
+        };
+        let room = param.room.map(|(n, _)| n as usize);
+        let (field_size, field_align) = match room {
+            Some(n) => (n * unit(wide), unit(wide)),
+            None => (ty.size(), ty.align()),
+        };
+        let at = size.next_multiple_of(field_align);
+        size = at + field_size;
+        align = align.max(field_align);
+        fields.push(Field { name: field.name.clone(), ty, at, room });
+    }
+    open.pop();
+    Ok(Kind::Struct(Rc::new(Structure { id, fields, size: size.next_multiple_of(align), align, wide })))
+}
+
+/// The bytes of one character of text.
+fn unit(wide: bool) -> usize {
+    if wide { 2 } else { 1 }
 }
 
 /// What a call gives: the result, then everything that C filled in. A single value stands alone.
@@ -85,11 +200,32 @@ pub(crate) fn result_types<'t>(decl: &Function, whole: &'t Ty) -> Vec<&'t Ty> {
     }
 }
 
-/// Text on its way to C, which must stay in place during the call.
-#[derive(Default)]
-struct Texts {
+/// What a call needs besides its arguments. It must stay in place during the call.
+struct Supplies<'a> {
     narrow: Vec<CString>,
     wide: Vec<Vec<u16>>,
+    callbacks: Vec<Callback<'a>>,
+    current: Rc<Cell<*mut c_void>>,
+}
+
+/// Memory for C. Numbers of 64 bits, so that it is aligned for any type.
+struct Block(Vec<u64>);
+
+impl Block {
+    fn new(size: usize) -> Self {
+        Block(vec![0; size.div_ceil(8).max(1)])
+    }
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: any number is eight valid bytes.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 8) }
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and any bytes are valid numbers.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * 8) }
+    }
+    fn address(&mut self) -> usize {
+        self.0.as_mut_ptr().expose_provenance()
+    }
 }
 
 /// The value inside `distinct` types.
@@ -100,9 +236,46 @@ fn plain<'v, 'a>(mut value: &'v Value<'a>) -> &'v Value<'a> {
     value
 }
 
+fn no_zero(text: &str) -> Result<(), String> {
+    if text.contains('\0') { Err("C cannot take a text that contains a zero character".into()) } else { Ok(()) }
+}
+
 impl CType {
+    fn holds_function(&self) -> bool {
+        match &self.kind {
+            Kind::Function(_) => true,
+            Kind::Struct(s) => s.fields.iter().any(|f| f.ty.holds_function()),
+            _ => false,
+        }
+    }
+
+    /// Whether `@utf16` on what uses this type says something about it. `data` has its own.
+    pub fn has_text(&self) -> bool {
+        match &self.kind {
+            Kind::Text => true,
+            Kind::Function(f) => f.params.iter().any(CType::has_text),
+            _ => false,
+        }
+    }
+
+    fn size(&self) -> usize {
+        match &self.kind {
+            Kind::Void => 0,
+            Kind::Sized("Int8" | "UInt8") | Kind::Bool => 1,
+            Kind::Sized("Int16" | "UInt16") => 2,
+            Kind::Sized("Int32" | "UInt32") => 4,
+            Kind::Sized(_) | Kind::Float => 8,
+            Kind::Text | Kind::Pointer | Kind::Function(_) => size_of::<usize>(),
+            Kind::Struct(s) => s.size,
+        }
+    }
+
+    fn align(&self) -> usize {
+        if let Kind::Struct(s) = &self.kind { s.align } else { self.size().max(1) }
+    }
+
     fn layout(&self) -> Type {
-        match self.kind {
+        match &self.kind {
             Kind::Void => Type::void(),
             Kind::Sized("Int8") => Type::i8(),
             Kind::Sized("Int16") => Type::i16(),
@@ -113,80 +286,135 @@ impl CType {
             Kind::Sized("UInt32") => Type::u32(),
             Kind::Sized(_) => Type::u64(),
             Kind::Float => Type::f64(),
-            Kind::Text | Kind::Pointer => Type::pointer(),
+            Kind::Text | Kind::Pointer | Kind::Function(_) => Type::pointer(),
+            Kind::Struct(s) => Type::structure(s.fields.iter().map(|f| match f.room {
+                Some(n) => Type::structure(vec![if s.wide { Type::u16() } else { Type::u8() }; n]),
+                None => f.ty.layout(),
+            }).collect::<Vec<_>>()),
         }
     }
 
-    /// The bytes that C gets. Text is kept in `texts`, which must outlive the call.
-    fn give(&self, value: &Value, wide: bool, texts: &mut Texts) -> Result<[u8; 8], String> {
-        Ok(match plain(value) {
-            Value::None => first(&0usize.to_ne_bytes()),
-            Value::Bool(b) => first(&[u8::from(*b)]),
-            Value::Float(n) => n.to_ne_bytes(),
-            Value::Pointer(address) => first(&address.to_ne_bytes()),
+    /// Writes the bytes that C gets to the start of `out`. `keep` is for functions that C may call after this call.
+    fn give<'a>(&self, value: &Value<'a>, wide: bool, keep: bool, supplies: &mut Supplies<'a>, out: &mut [u8]) -> Result<(), String> {
+        let mut put = |bytes: &[u8]| out[..bytes.len()].copy_from_slice(bytes);
+        match (plain(value), &self.kind) {
+            (Value::None, _) => put(&0usize.to_ne_bytes()),
+            (Value::Bool(b), _) => put(&[u8::from(*b)]),
+            (Value::Float(n), _) => put(&n.to_ne_bytes()),
+            (Value::Pointer(address), _) => put(&address.to_ne_bytes()),
             // The value fits its type, so nothing is cut off.
-            Value::Sized(name, n) => match *name {
-                "Int8" | "UInt8" => first(&(*n as u8).to_ne_bytes()),
-                "Int16" | "UInt16" => first(&(*n as u16).to_ne_bytes()),
-                "Int32" | "UInt32" => first(&(*n as u32).to_ne_bytes()),
-                _ => (*n as u64).to_ne_bytes(),
+            (Value::Sized(name, n), _) => match *name {
+                "Int8" | "UInt8" => put(&(*n as u8).to_ne_bytes()),
+                "Int16" | "UInt16" => put(&(*n as u16).to_ne_bytes()),
+                "Int32" | "UInt32" => put(&(*n as u32).to_ne_bytes()),
+                _ => put(&(*n as u64).to_ne_bytes()),
             },
-            Value::Str(text) if text.contains('\0') => return Err("C cannot take a text that contains a zero character".into()),
-            Value::Str(text) if wide => {
-                let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                let address = text.as_ptr() as usize;
-                texts.wide.push(text);
-                first(&address.to_ne_bytes())
+            (Value::Str(text), _) => {
+                no_zero(text)?;
+                let address = if wide {
+                    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                    let address = text.as_ptr() as usize;
+                    supplies.wide.push(text);
+                    address
+                } else {
+                    let text = CString::new(text.as_bytes()).expect("checked above");
+                    let address = text.as_ptr() as usize;
+                    supplies.narrow.push(text);
+                    address
+                };
+                put(&address.to_ne_bytes());
             }
-            Value::Str(text) => {
-                let text = CString::new(text.as_bytes()).expect("checked above");
-                let address = text.as_ptr() as usize;
-                texts.narrow.push(text);
-                first(&address.to_ne_bytes())
+            (function @ Value::Func(_), Kind::Function(callable)) => {
+                let callback = Callback::new(function.clone(), callable.clone(), wide, supplies.current.clone())?;
+                put(&callback.address().to_ne_bytes());
+                if keep {
+                    // C may call it until the program ends.
+                    std::mem::forget(callback);
+                } else {
+                    supplies.callbacks.push(callback);
+                }
+            }
+            (Value::Data(_, values), Kind::Struct(structure)) => {
+                for (field, value) in structure.fields.iter().zip(values.iter()) {
+                    let place = &mut out[field.at..];
+                    let Some(room) = field.room else {
+                        // C usually copies `data` with functions in it, and calls them later.
+                        field.ty.give(value, structure.wide, true, supplies, place)?;
+                        continue;
+                    };
+                    let Value::Str(text) = plain(value) else { return Err("this value cannot be passed to C".into()) };
+                    no_zero(text)?;
+                    let bytes: Vec<u8> = if structure.wide { text.encode_utf16().flat_map(u16::to_ne_bytes).collect() } else { text.as_bytes().to_vec() };
+                    let length = bytes.len() / unit(structure.wide);
+                    if length >= room {
+                        return Err(format!("the text for `{}` has a length of {length} in C, and only {} fits", field.name, room - 1));
+                    }
+                    place[..bytes.len()].copy_from_slice(&bytes);
+                }
             }
             _ => return Err("this value cannot be passed to C".into()),
-        })
+        }
+        Ok(())
     }
 
+    /// Reads a value from the start of `bytes`.
+    ///
     /// # Safety
-    /// For text, the bytes must be NULL or the address of text that ends in a zero, in UTF-16 if `wide`.
-    unsafe fn take<'a>(&self, bytes: [u8; 8], wide: bool) -> Result<Value<'a>, String> {
-        let small = |n: usize| bytes[..n].to_vec();
-        let address = usize::from_ne_bytes(bytes[..size_of::<usize>()].try_into().expect("the size of an address"));
-        let value = match self.kind {
+    /// Text in it must be NULL or the address of text that ends in a zero, in UTF-16 if `wide`.
+    unsafe fn take<'a>(&self, bytes: &[u8], wide: bool) -> Result<Value<'a>, String> {
+        fn some<const N: usize>(bytes: &[u8]) -> [u8; N] {
+            bytes[..N].try_into().expect("this many bytes")
+        }
+        let value = match &self.kind {
             Kind::Void => return Ok(Value::Void),
             Kind::Bool => Value::Bool(bytes[0] != 0),
-            Kind::Float => Value::Float(f64::from_ne_bytes(bytes)),
+            Kind::Float => Value::Float(f64::from_ne_bytes(some(bytes))),
             Kind::Sized(name) => Value::Sized(
                 name,
-                match name {
-                    "Int8" => i8::from_ne_bytes([bytes[0]]).into(),
+                match *name {
+                    "Int8" => i8::from_ne_bytes(some(bytes)).into(),
                     "UInt8" => bytes[0].into(),
-                    "Int16" => i16::from_ne_bytes(small(2).try_into().expect("two bytes")).into(),
-                    "UInt16" => u16::from_ne_bytes(small(2).try_into().expect("two bytes")).into(),
-                    "Int32" => i32::from_ne_bytes(small(4).try_into().expect("four bytes")).into(),
-                    "UInt32" => u32::from_ne_bytes(small(4).try_into().expect("four bytes")).into(),
-                    "Int64" => i64::from_ne_bytes(bytes).into(),
-                    _ => u64::from_ne_bytes(bytes).into(),
+                    "Int16" => i16::from_ne_bytes(some(bytes)).into(),
+                    "UInt16" => u16::from_ne_bytes(some(bytes)).into(),
+                    "Int32" => i32::from_ne_bytes(some(bytes)).into(),
+                    "UInt32" => u32::from_ne_bytes(some(bytes)).into(),
+                    "Int64" => i64::from_ne_bytes(some(bytes)).into(),
+                    _ => u64::from_ne_bytes(some(bytes)).into(),
                 },
             ),
-            Kind::Text | Kind::Pointer if address == 0 => {
-                if self.optional {
-                    return Ok(Value::None);
+            Kind::Struct(structure) => {
+                let mut values = Vec::new();
+                for field in &structure.fields {
+                    let place = &bytes[field.at..];
+                    let value = match field.room {
+                        Some(room) => filled(place, room, structure.wide).map(|t| field.ty.wrap(Value::text(t))),
+                        // SAFETY: the caller promises it for all text inside.
+                        None => unsafe { field.ty.take(place, structure.wide) },
+                    };
+                    values.push(value.map_err(|problem| format!("{problem} (in `{}`)", field.name))?);
                 }
-                return Err("gave NULL; add `?` to its type".into());
+                Value::Data(structure.id, crate::value::parts(values))
             }
-            Kind::Pointer => Value::Pointer(address),
-            Kind::Text if wide => {
-                let start = address as *const u16;
-                // SAFETY: the caller promises that a zero follows, and the text is copied at once.
-                let units: Vec<u16> = (0..).map(|i| unsafe { start.add(i).read_unaligned() }).take_while(|u| *u != 0).collect();
-                Value::text(String::from_utf16(&units).map_err(|_| "gave text that is not UTF-16")?)
-            }
-            Kind::Text => {
-                // SAFETY: the caller promises this, and the text is copied at once.
-                let text = unsafe { CStr::from_ptr(address as *const c_char) };
-                Value::text(text.to_str().map_err(|_| "gave text that is not UTF-8")?)
+            Kind::Function(_) => return Err("gave a function".into()),
+            Kind::Text | Kind::Pointer => {
+                let address = usize::from_ne_bytes(some(bytes));
+                if address == 0 {
+                    return if self.optional { Ok(Value::None) } else { Err("gave NULL; add `?` to its type".into()) };
+                }
+                match self.kind {
+                    Kind::Pointer => Value::Pointer(address),
+                    _ if wide => {
+                        let start = address as *const u16;
+                        // SAFETY: the caller promises that a zero follows, and the text is copied at once.
+                        let units: Vec<u16> = (0..).map(|i| unsafe { start.add(i).read_unaligned() }).take_while(|u| *u != 0).collect();
+                        Value::text(String::from_utf16(&units).map_err(|_| "gave text that is not UTF-16")?)
+                    }
+                    _ => {
+                        // SAFETY: as above.
+                        let text = unsafe { CStr::from_ptr(address as *const c_char) };
+                        Value::text(text.to_str().map_err(|_| "gave text that is not UTF-8")?)
+                    }
+                }
             }
         };
         Ok(self.wrap(value))
@@ -198,26 +426,101 @@ impl CType {
 }
 
 /// Text that C put in a buffer: all of it up to a zero. If C cut it off within a character, that part is left out.
-fn filled(units: &[u16], room: usize, wide: bool) -> Result<String, String> {
+fn filled(bytes: &[u8], room: usize, wide: bool) -> Result<String, String> {
     if wide {
-        let mut text = units[..room].split(|u| *u == 0).next().unwrap_or_default();
-        if let [start @ .., 0xD800..=0xDBFF] = text {
-            text = start;
+        let units = bytes.as_chunks().0.iter().take(room).map(|u| u16::from_ne_bytes(*u));
+        let mut text: Vec<u16> = units.take_while(|u| *u != 0).collect();
+        if let Some(0xD800..=0xDBFF) = text.last() {
+            text.pop();
         }
-        return String::from_utf16(text).map_err(|_| "gave text that is not UTF-16".into());
+        return String::from_utf16(&text).map_err(|_| "gave text that is not UTF-16".into());
     }
-    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_ne_bytes()).take(room).take_while(|b| *b != 0).collect();
-    match std::str::from_utf8(&bytes) {
+    let text = bytes[..room].split(|b| *b == 0).next().unwrap_or_default();
+    match std::str::from_utf8(text) {
         Ok(text) => Ok(text.into()),
-        Err(e) if e.error_len().is_none() => Ok(String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into()),
+        Err(e) if e.error_len().is_none() => Ok(String::from_utf8_lossy(&text[..e.valid_up_to()]).into()),
         Err(_) => Err("gave text that is not UTF-8".into()),
     }
 }
 
-fn first(bytes: &[u8]) -> [u8; 8] {
-    let mut out = [0; 8];
-    out[..bytes.len()].copy_from_slice(bytes);
-    out
+/// A function of the program with an address that C can call.
+struct Callback<'a> {
+    closure: Closure<'static>,
+    held: *mut Held<'a>,
+}
+
+struct Held<'a> {
+    function: Value<'a>,
+    callable: Rc<Callable>,
+    wide: bool,
+    /// The machine, while a call to C is running.
+    current: Rc<Cell<*mut c_void>>,
+    thread: ThreadId,
+}
+
+impl<'a> Callback<'a> {
+    fn new(function: Value<'a>, callable: Rc<Callable>, wide: bool, current: Rc<Cell<*mut c_void>>) -> Result<Self, String> {
+        const PROBLEM: &str = "this system does not allow functions for C";
+        let layout = Cif::try_new(callable.params.iter().map(CType::layout).collect::<Vec<_>>(), callable.result.layout());
+        let layout = layout.map_err(|_| PROBLEM)?;
+        let held = Box::into_raw(Box::new(Held { function, callable, wide, current, thread: std::thread::current().id() }));
+        // SAFETY: `held` is freed only together with the closure. Its lifetime is that of the program's source, which
+        // outlives every call to C.
+        let shared: &'static Held<'static> = unsafe { &*held.cast() };
+        match Closure::try_new(layout, called, shared) {
+            Ok(closure) => Ok(Callback { closure, held }),
+            Err(_) => {
+                // SAFETY: nothing else has it.
+                drop(unsafe { Box::from_raw(held) });
+                Err(PROBLEM.into())
+            }
+        }
+    }
+
+    fn address(&self) -> usize {
+        *self.closure.code_ptr() as usize
+    }
+}
+
+impl Drop for Callback<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `new` made it, and C no longer calls the closure.
+        drop(unsafe { Box::from_raw(self.held) });
+    }
+}
+
+/// What C really calls.
+extern "C" fn called(_: &ffi_cif, result: &mut u64, args: *const *const c_void, held: &Held<'static>) {
+    let stop = |why: &str| -> ! {
+        eprintln!("error: C called a function of the program {why}, which is not possible");
+        std::process::abort()
+    };
+    if held.thread != std::thread::current().id() {
+        stop("from another thread");
+    }
+    let machine: *mut Machine<'static, 'static> = held.current.get().cast();
+    if machine.is_null() {
+        stop("while no call to C was running");
+    }
+    let callable = held.callable.clone();
+    let given = callable.params.iter().enumerate().map(|(i, ty)| {
+        // SAFETY: libffi passes the address of each argument, and `callable` describes them as the program did.
+        unsafe { ty.take(std::slice::from_raw_parts((*args.add(i)).cast(), ty.size()), held.wide) }
+    });
+    let given: Result<Vec<_>, _> = given.collect();
+    // SAFETY: `Call::run` put it there, and leaves it alone until C returns.
+    let answer = unsafe { (*machine).called_from_c(&held.function, given) };
+    if matches!(callable.result.kind, Kind::Void) {
+        return;
+    }
+    // A small number fills the whole result, and C gets zero after a problem.
+    *result = match answer.as_ref().map(plain) {
+        Some(Value::Sized(_, n)) => *n as u64,
+        Some(Value::Bool(b)) => u64::from(*b),
+        Some(Value::Float(n)) => n.to_bits(),
+        Some(Value::Pointer(address)) => *address as u64,
+        _ => 0,
+    };
 }
 
 /// A C function that has been found.
@@ -232,7 +535,10 @@ struct Ready {
 
 /// What C gets for each of its parameters.
 enum Passed {
-    Value(CType),
+    /// The value, and whether it is a function to keep.
+    Value(CType, bool),
+    /// The address of a value. If C may change it, it is also a result.
+    Address(CType, bool),
     /// The address of a place for one value.
     Place(CType),
     /// The address of room for text. The number is the argument that says how much.
@@ -248,80 +554,50 @@ pub(crate) struct Wanted<'w> {
     pub result: &'w Ty,
 }
 
-/// The libraries and functions that the program has used so far. Libraries stay loaded until the program ends,
-/// because C code may leave things behind that need them.
-pub(crate) struct Foreign {
-    /// Libraries here are used before those of the system.
-    folder: PathBuf,
-    libraries: HashMap<Option<String>, ManuallyDrop<Library>>,
-    functions: HashMap<usize, Ready>,
-    last_error: LastError,
+/// A call with everything that C needs, before and after it runs.
+pub(crate) struct Call<'a> {
+    ready: Rc<Ready>,
+    /// What C gets for each parameter.
+    cells: Vec<Block>,
+    /// What the addresses among them point to.
+    targets: Vec<Option<Block>>,
+    result: Block,
+    supplies: Supplies<'a>,
+    last_error: Rc<Cell<LastError>>,
 }
 
-impl Foreign {
-    pub fn new(folder: PathBuf) -> Self {
-        Foreign { folder, libraries: HashMap::new(), functions: HashMap::new(), last_error: LastError(0) }
+impl<'a> Call<'a> {
+    /// # Safety
+    /// `machine` is the running `Machine`, and nothing uses it until this returns, except functions that C calls.
+    pub unsafe fn run(&mut self, machine: *mut c_void) {
+        let given: Vec<Arg> = self.cells.iter().map(|c| Arg::new(&c.0[0])).collect();
+        let outer = self.supplies.current.replace(machine);
+        // SAFETY: `layout` was made from the same types as `cells` and `result`, and everything that `cells` points to
+        // lives as long as this. That these types match the C function is what the program promises with `unsafe`.
+        unsafe {
+            let ret = if matches!(self.ready.result.kind, Kind::Void) { Ret::void() } else { Ret::new(&mut self.result.0[0]) };
+            self.last_error.get().restore();
+            self.ready.layout.call_return_into(self.ready.code, &given, ret);
+            self.last_error.set(LastError::now());
+        }
+        self.supplies.current.set(outer);
     }
 
-    /// Calls a function, which `id` stands for. `Err` says what went wrong.
-    pub fn call<'a>(&mut self, id: usize, types: &[TypeInfo], wanted: impl FnOnce() -> Wanted<'a>, args: &[Value<'a>]) -> Result<Value<'a>, String> {
-        if !self.functions.contains_key(&id) {
-            let ready = self.find(types, &wanted())?;
-            self.functions.insert(id, ready);
-        }
-        let ready = &self.functions[&id];
-        let wide = ready.wide;
-        let mut texts = Texts::default();
-        // Numbers of 64 bits, so that each is aligned for any type. The lists do not grow later, which would move them.
-        let mut places = vec![0u64; ready.params.len()];
-        let mut rooms: Vec<Vec<u16>> = Vec::new();
-        let mut cells = Vec::with_capacity(ready.params.len());
-        let mut values = args.iter();
-        for (i, param) in ready.params.iter().enumerate() {
-            cells.push(match param {
-                Passed::Value(ty) => {
-                    let value = values.next().expect("the checker counts arguments");
-                    u64::from_ne_bytes(ty.give(value, wide, &mut texts)?)
-                }
-                Passed::Place(_) => u64::from_ne_bytes(first(&(&raw mut places[i] as usize).to_ne_bytes())),
-                Passed::Room(_, size) => {
-                    // One more, so that text which fills it still ends.
-                    let mut room = vec![0u16; room(&args[*size])? + 1];
-                    let address = room.as_mut_ptr() as usize;
-                    rooms.push(room);
-                    u64::from_ne_bytes(first(&address.to_ne_bytes()))
-                }
-            });
-        }
-        let given: Vec<Arg> = cells.iter().map(Arg::new).collect();
-        let mut out = 0u64;
-        // SAFETY: `layout` was made from the same types as `cells` and `out`, and everything that `cells` points to
-        // lives until the end. That these types match the C function is what the program promises by writing `unsafe`.
-        unsafe {
-            let ret = if ready.result.kind == Kind::Void { Ret::void() } else { Ret::new(&mut out) };
-            self.last_error.restore();
-            ready.layout.call_return_into(ready.code, &given, ret);
-            self.last_error = LastError::now();
-        }
+    /// What the call gives.
+    pub fn finish(self, args: &[Value<'a>]) -> Result<Value<'a>, String> {
+        let wide = self.ready.wide;
         let mut results = Vec::new();
-        if ready.result.kind != Kind::Void {
-            // SAFETY: as above.
-            results.push(unsafe { ready.result.take(out.to_ne_bytes(), wide) }?);
+        if !matches!(self.ready.result.kind, Kind::Void) {
+            // SAFETY: C gave it, and the program promises that it is what the declaration says.
+            results.push(unsafe { self.ready.result.take(self.result.bytes(), wide) }?);
         }
-        let mut rooms = rooms.iter();
-        for (i, param) in ready.params.iter().enumerate() {
+        for (param, target) in self.ready.params.iter().zip(&self.targets) {
+            let Some(target) = target else { continue };
             match param {
-                Passed::Value(_) => {}
-                Passed::Place(ty) => {
-                    // C wrote to it through its address.
-                    // SAFETY: it is a valid place in a list, and `take` as above.
-                    let bytes = unsafe { (&raw const places[i]).read_volatile() }.to_ne_bytes();
-                    results.push(unsafe { ty.take(bytes, wide) }?);
-                }
-                Passed::Room(ty, size) => {
-                    let text = filled(rooms.next().expect("one for each"), room(&args[*size])?, wide)?;
-                    results.push(ty.wrap(Value::text(text)));
-                }
+                Passed::Value(..) | Passed::Address(_, false) => {}
+                // SAFETY: as above.
+                Passed::Address(ty, true) | Passed::Place(ty) => results.push(unsafe { ty.take(target.bytes(), wide) }?),
+                Passed::Room(ty, size) => results.push(ty.wrap(Value::text(filled(target.bytes(), room(&args[*size])?, wide)?))),
             }
         }
         Ok(match results.len() {
@@ -330,24 +606,96 @@ impl Foreign {
             _ => Value::Tuple(crate::value::parts(results)),
         })
     }
+}
+
+/// The libraries and functions that the program has used so far. Libraries stay loaded until the program ends,
+/// because C code may leave things behind that need them.
+pub(crate) struct Foreign {
+    /// Libraries here are used before those of the system.
+    folder: PathBuf,
+    libraries: HashMap<Option<String>, ManuallyDrop<Library>>,
+    functions: HashMap<usize, Rc<Ready>>,
+    last_error: Rc<Cell<LastError>>,
+    /// The machine, while a call to C is running.
+    current: Rc<Cell<*mut c_void>>,
+}
+
+impl Foreign {
+    pub fn new(folder: PathBuf) -> Self {
+        let current = Rc::new(Cell::new(std::ptr::null_mut()));
+        Foreign { folder, libraries: HashMap::new(), functions: HashMap::new(), last_error: Rc::new(Cell::new(LastError(0))), current }
+    }
+
+    /// Gets a call to a function ready, which `id` stands for. `Err` says what went wrong.
+    pub fn prepare<'a>(&mut self, id: usize, types: &[TypeInfo], wanted: impl FnOnce() -> Wanted<'a>, args: &[Value<'a>]) -> Result<Call<'a>, String> {
+        if !self.functions.contains_key(&id) {
+            let ready = self.find(types, &wanted())?;
+            self.functions.insert(id, Rc::new(ready));
+        }
+        let ready = self.functions[&id].clone();
+        let wide = ready.wide;
+        let mut supplies = Supplies { narrow: Vec::new(), wide: Vec::new(), callbacks: Vec::new(), current: self.current.clone() };
+        let (mut cells, mut targets) = (Vec::new(), Vec::new());
+        let mut values = args.iter();
+        let mut next = || values.next().expect("the checker counts arguments");
+        for param in &ready.params {
+            let mut target = match param {
+                Passed::Value(ty, keep) => {
+                    let mut cell = Block::new(ty.size());
+                    ty.give(next(), wide, *keep, &mut supplies, cell.bytes_mut())?;
+                    cells.push(cell);
+                    targets.push(None);
+                    continue;
+                }
+                Passed::Address(ty, _) => {
+                    let value = next();
+                    if ty.optional && !matches!(ty.kind, Kind::Pointer) && value.is_none() {
+                        // `in Point? p` without a point.
+                        cells.push(Block::new(size_of::<usize>()));
+                        targets.push(None);
+                        continue;
+                    }
+                    let mut target = Block::new(ty.size());
+                    ty.give(value, wide, false, &mut supplies, target.bytes_mut())?;
+                    target
+                }
+                Passed::Place(ty) => Block::new(ty.size()),
+                // One more, so that text which fills it still ends.
+                Passed::Room(_, size) => Block::new((room(&args[*size])? + 1) * unit(wide)),
+            };
+            let mut cell = Block::new(size_of::<usize>());
+            cell.bytes_mut()[..size_of::<usize>()].copy_from_slice(&target.address().to_ne_bytes());
+            cells.push(cell);
+            targets.push(Some(target));
+        }
+        let result = Block::new(ready.result.size());
+        Ok(Call { ready, cells, targets, result, supplies, last_error: self.last_error.clone() })
+    }
 
     fn find(&mut self, types: &[TypeInfo], wanted: &Wanted) -> Result<Ready, String> {
-        let c = |ty: &Ty| c_type(types, ty).map_err(String::from);
         let decl = wanted.decl;
         let mut results = result_types(decl, wanted.result).into_iter();
         let result = match decl.result {
-            ResultType::Type(_) => c(results.next().expect("it has one"))?,
-            _ => c(&Ty::Void)?,
+            ResultType::Type(_) => c_type(types, results.next().expect("it has one"), Role::Result)?,
+            _ => c_type(types, &Ty::Void, Role::Result)?,
         };
-        let mut params = wanted.params.iter().map(|t| c(t).map(Passed::Value)).collect::<Result<Vec<_>, _>>()?;
-        for (i, (out, ty)) in decl.outs.iter().zip(results).enumerate() {
-            let size = out.size.as_ref().map(|size| decl.params.iter().position(|p| p.name.text == size.text).expect("the checker found it"));
-            params.insert(out.after + i, match size {
-                Some(size) => Passed::Room(c(ty)?, size),
-                None => Passed::Place(c(ty)?),
+        let mut params = Vec::new();
+        for (ty, param) in wanted.params.iter().zip(&decl.params) {
+            params.push(match param.passing {
+                Passing::Plain => Passed::Value(c_type(types, ty, Role::Value)?, false),
+                Passing::Keep => Passed::Value(c_type(types, ty, Role::Kept)?, true),
+                Passing::In => Passed::Address(c_type(types, ty, Role::In)?, false),
+                Passing::Ref => Passed::Address(c_type(types, ty, Role::Changed)?, true),
             });
         }
-        let kinds = params.iter().map(|p| if let Passed::Value(ty) = p { ty.layout() } else { Type::pointer() });
+        for (i, (out, ty)) in decl.outs.iter().zip(results).filter(|(o, _)| o.changes.is_none()).enumerate() {
+            let size = out.size.as_ref().map(|size| decl.params.iter().position(|p| p.name.text == size.text).expect("the checker found it"));
+            params.insert(out.after + i, match size {
+                Some(size) => Passed::Room(c_type(types, ty, Role::Value)?, size),
+                None => Passed::Place(c_type(types, ty, Role::Out)?),
+            });
+        }
+        let kinds = params.iter().map(|p| if let Passed::Value(ty, _) = p { ty.layout() } else { Type::pointer() });
         let layout = Cif::try_new(kinds.collect::<Vec<_>>(), result.layout());
         let layout = layout.map_err(|_| "this function cannot be called on this system".to_string())?;
         let name = decl.symbol.as_ref().unwrap_or(&decl.name).text.as_str();
@@ -389,6 +737,7 @@ fn room(size: &Value) -> Result<usize, String> {
 
 /// What Windows remembers about the last failed call. The interpreter makes calls of its own between two calls of the
 /// program, so this is put back before the next one, which may be `GetLastError`.
+#[derive(Clone, Copy)]
 struct LastError(u32);
 
 #[cfg(windows)]
