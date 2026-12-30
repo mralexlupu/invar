@@ -9,6 +9,10 @@ pub enum Ty {
     Bool,
     Str,
     Char,
+    Money,
+    Date,
+    /// The identity of an entity.
+    Id(usize),
     Void,
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
@@ -62,7 +66,7 @@ impl Ty {
         matches!(self, Ty::Int | Ty::Sized(_))
     }
     pub fn is_number(&self) -> bool {
-        self.is_whole() || *self == Ty::Float
+        self.is_whole() || matches!(self, Ty::Float | Ty::Money)
     }
     pub fn range(&self) -> Option<(i128, i128)> {
         match self {

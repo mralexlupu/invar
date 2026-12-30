@@ -75,7 +75,8 @@ pub enum MemberKind {
     Field { ty: Type, constant: bool, name: Name, value: Option<Expr> },
     Computed { ty: Type, name: Name, value: Expr },
     Function(Function),
-    Action { name: Name, params: Vec<Param>, when: Option<Expr>, body: Block },
+    /// The function always has an inferred result and a block for a body.
+    Action { function: Function, when: Option<Expr> },
     Rule { text: String, condition: Expr },
     /// `many Invoice invoices by customer`
     Many { ty: Type, name: Name, by: Name },

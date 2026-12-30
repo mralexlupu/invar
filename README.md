@@ -17,8 +17,8 @@ entity Book(String title) {
 ```
 
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
-samples. The type checker covers variables, functions, optionals, errors, data, enums and traits, but not yet entities,
-stores, windows or parallel code; it says so when a file uses them. Programs cannot run yet. Tests pass on Linux.
+samples. The type checker covers everything except windows, parallel code, imports and a few library types; it says so when a
+file uses them. Programs cannot run yet. Tests pass on Linux.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar)

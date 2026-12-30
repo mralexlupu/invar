@@ -1,7 +1,7 @@
 # Invar: draft specification 0.3
 
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
-The name is a working name until a trademark check is done. So far a parser and part of the type checker exist.
+The name is a working name until a trademark check is done. So far a parser and most of the type checker exist.
 
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
@@ -59,7 +59,9 @@ The name is a working name until a trademark check is done. So far a parser and 
 
 ## 3. Types
 - `Bool`, `String`, `Char`, `Int` (64-bit), `Float` (64-bit), and sized numbers such as `Int32`, `UInt8`.
-- `Money` is an exact decimal amount; `Date` is a calendar date. Both are in the standard library.
+- `Money` is an exact decimal amount. It can be added, subtracted and multiplied by a whole number. `.percent(19)` rounds
+  to the cent. It cannot be divided, because that leaves cents over.
+- `Date` is a calendar date: `Date(2027, 1, 15)`. `Date.today()` reads the clock.
 - Number literals take the type the context expects, including `Money`.
 - No other implicit conversions and no truthiness. Conversions that can fail return an optional.
 - Integer overflow panics. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
@@ -161,6 +163,7 @@ entity Invoice(Customer! customer) {
 - The header lists what must be supplied to create one. If forgetting a value would be a bug, put it there.
   Implied defaults do not apply in headers. The body holds everything else.
 - Only an entity's own code can assign its fields. This includes `bind:` in its own views.
+- An entity cannot be put in a string as a whole; write its fields.
 - Every entity has an `id`. Its type is specific to the entity, such as `Id<Invoice>`, so different kinds cannot be mixed.
 - `expose person.name, person.email` makes parts of a related entity readable as if they were its own:
   `employee.name`. Exposed parts are read-only, and the link must be a required one.
@@ -176,8 +179,11 @@ entity Invoice(Customer! customer) {
 - `rule "text": condition` must hold after every outermost action. Otherwise the action fails with `RuleBroken`,
   which carries the text, and all its changes are undone.
 - Actions cannot do input or output, read the clock, or suspend, because those cannot be undone. Pass such values in.
+  Nor can they take or call functions held in variables, which might do any of these.
+- An action cannot call itself.
 - Every action can fail, so calls need `try` or `catch`.
-- If an entity type has rules or a table, it can be created, and its fields assigned, only in actions.
+- If an entity type has rules or a table, it can be created, and its fields assigned, only in actions. Closures inside an
+  action do not count, because they could run later. The same goes for changing a table.
 
 ### Stores
 - `table Customer customers` holds every `Customer` in the store. `add` returns the entity; `remove` deletes it.

@@ -78,3 +78,16 @@ trait Map {
     Entry<K, V>[] entries()
     Map<K, V> remove(K key)
 }
+
+trait Amount {
+    // Rounded to the cent.
+    Money percent(Int percent)
+}
+
+trait Day {
+    @property Int year()
+    @property Int month()
+    @property Int day()
+    Date plus_days(Int days)
+    Int days_until(Date other)
+}

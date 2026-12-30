@@ -527,7 +527,17 @@ impl Parser {
             let name = self.name("an action")?;
             let params = self.params(ParamsOf::Function)?;
             let when = if self.eat_word("when") { Some(self.expr()?) } else { None };
-            return Ok(MemberKind::Action { name, params, when, body: self.block()? });
+            let function = Function {
+                pure: false,
+                attributes: Vec::new(),
+                result: ResultType::Inferred,
+                name,
+                generics: Vec::new(),
+                params,
+                fails: Vec::new(),
+                body: Some(Body::Block(self.block()?)),
+            };
+            return Ok(MemberKind::Action { function, when });
         }
         if self.is_soft("expose") {
             self.advance();

@@ -1,5 +1,6 @@
 //! The type checker. It covers variables, functions, optionals, errors, data, enums and traits.
-//! Entities, stores, views and parallel code are recorded as skipped, never silently accepted.
+//! It also covers entities, actions, rules and stores. Views, parallel code and imports are recorded as
+//! skipped, never silently accepted.
 
 use crate::ast::{Body as Body_, *};
 use crate::diag::{Diag, Span};
@@ -10,7 +11,7 @@ use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
 const LATER_TYPES: &[&str] =
-    &["Money", "Date", "Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic", "Id"];
+    &["Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic"];
 const LATER_NAMES: &[&str] = &["ui", "hash", "channel", "same"];
 const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open"];
 const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env")];
@@ -88,6 +89,8 @@ struct FunctionInfo<'a> {
     foreign: bool,
     /// Implements a trait, so its parameters are fixed and may go unused.
     in_trait: bool,
+    /// For an action: its `when`, and the place of that condition in the list of effects.
+    action: Option<(Option<&'a Expr>, usize)>,
     signature: Option<Signature>,
     /// Known before the body is checked, unlike the rest of an inferred signature.
     params: Vec<ParamInfo>,
@@ -108,6 +111,36 @@ enum TypeKindInfo<'a> {
     Enum(Vec<(String, Vec<ParamInfo>)>),
     Distinct(Ty),
     Trait(&'a [Function]),
+    Entity(EntityInfo),
+}
+
+/// An entity, or a store, which is an entity that holds tables.
+#[derive(Clone, Default)]
+struct EntityInfo {
+    is_store: bool,
+    has_rules: bool,
+    in_table: bool,
+    /// From the header; needed to create one.
+    header: Vec<ParamInfo>,
+    fields: Vec<Field>,
+    /// Tables, `many ... by` and exposed parts. Each can only be read.
+    views: Vec<(String, Ty)>,
+    /// The entity type each table holds.
+    tables: Vec<(String, usize)>,
+}
+
+#[derive(Clone)]
+struct Field {
+    name: String,
+    ty: Ty,
+    constant: bool,
+}
+
+impl EntityInfo {
+    /// Whether its fields change only in actions.
+    fn needs_action(&self) -> bool {
+        self.is_store || self.has_rules || self.in_table
+    }
 }
 
 struct TypeInfo<'a> {
@@ -133,7 +166,10 @@ struct Attached<'a> {
 /// What a function changes or calls, for working out purity at the end.
 #[derive(Default)]
 struct Effects {
-    direct: Option<(Span, String)>,
+    /// Input, output or anything else that cannot be undone.
+    outside: Option<(Span, String)>,
+    /// Changes to entities.
+    changes: Option<(Span, String)>,
     calls: Vec<(usize, Span, String)>,
 }
 
@@ -188,6 +224,10 @@ struct Body {
     this: Option<Ty>,
     generics: Generics,
     in_unsafe: bool,
+    /// Directly inside an action, not in a closure that could run later.
+    in_action: bool,
+    /// The last call that was an action. Its result may go unused.
+    last_action: Option<Span>,
     /// These are the entry file's statements.
     is_entry: bool,
     node: usize,
@@ -207,6 +247,8 @@ struct Checker<'a> {
     attached: Vec<Attached<'a>>,
     effects: Vec<Effects>,
     must_be_pure: Vec<(usize, Span, String)>,
+    /// Actions, which may change entities but do nothing outside the program.
+    must_be_undoable: Vec<(usize, Span, String)>,
     /// Names declared by the entry file's statements, to explain why functions cannot see them.
     top_names: HashSet<String>,
     body: Body,
@@ -234,6 +276,7 @@ impl<'a> Checker<'a> {
             attached: Vec::new(),
             effects: Vec::new(),
             must_be_pure: Vec::new(),
+            must_be_undoable: Vec::new(),
             top_names: HashSet::new(),
             body: Body::default(),
         };
@@ -273,6 +316,9 @@ impl<'a> Checker<'a> {
             Ty::Bool => "Bool".into(),
             Ty::Str => "String".into(),
             Ty::Char => "Char".into(),
+            Ty::Money => "Money".into(),
+            Ty::Date => "Date".into(),
+            Ty::Id(id) => format!("Id<{}>", self.types[*id].name),
             Ty::Void => "void".into(),
             Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", self.show(t)),
             Ty::List(t) => format!("{}[]", self.show(t)),
@@ -305,6 +351,7 @@ impl<'a> Checker<'a> {
         for item in &file.items {
             self.declare_type(item);
         }
+        self.relate(file);
         for item in &file.items {
             self.declare_values(item);
         }
@@ -331,13 +378,9 @@ impl<'a> Checker<'a> {
             ItemKind::Enum { name, .. } => (name, Some(TypeKindInfo::Enum(Vec::new()))),
             ItemKind::Distinct { name, .. } => (name, Some(TypeKindInfo::Distinct(Ty::Unknown))),
             ItemKind::Trait { name, functions } => (name, Some(TypeKindInfo::Trait(functions))),
-            ItemKind::Entity(d) => {
-                self.skip("entities");
-                (&d.name, None)
-            }
+            ItemKind::Entity(d) => (&d.name, Some(TypeKindInfo::Entity(EntityInfo::default()))),
             ItemKind::Store { name, .. } => {
-                self.skip("stores");
-                (name, None)
+                (name, Some(TypeKindInfo::Entity(EntityInfo { is_store: true, ..EntityInfo::default() })))
             }
             _ => return,
         };
@@ -354,7 +397,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Id", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -387,6 +430,8 @@ impl<'a> Checker<'a> {
                 self.types[id].kind = TypeKindInfo::Enum(all);
                 self.attach(Ty::Named(id), traits, members);
             }
+            ItemKind::Entity(decl) => self.declare_entity(&decl.name, &decl.header, &decl.traits, &decl.members),
+            ItemKind::Store { name, members } => self.declare_entity(name, &[], &[], members),
             ItemKind::Distinct { name, base } => {
                 let base = self.resolve(base);
                 if let Some(id) = self.type_id(name) {
@@ -399,6 +444,195 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+    }
+
+    fn entity(&self, id: usize) -> Option<&EntityInfo> {
+        if let TypeKindInfo::Entity(info) = &self.types[id].kind { Some(info) } else { None }
+    }
+    fn entity_mut(&mut self, id: usize) -> Option<&mut EntityInfo> {
+        if let TypeKindInfo::Entity(info) = &mut self.types[id].kind { Some(info) } else { None }
+    }
+    fn entity_of(&self, ty: &Ty) -> Option<&EntityInfo> {
+        if let Ty::Named(id) = ty { self.entity(*id) } else { None }
+    }
+
+    fn declare_entity(&mut self, name: &'a Name, header: &'a [Param], traits: &'a [Type], members: &'a [Member]) {
+        let params = self.params(header, "field");
+        let mut fields: Vec<Field> = header
+            .iter()
+            .zip(&params)
+            .map(|(p, info)| Field { name: info.name.clone(), ty: info.ty.clone(), constant: p.constant })
+            .collect();
+        let mut taken: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        if let Some(param) = header.iter().find(|p| p.name.text == "id") {
+            self.error_help(param.name.span, "every entity already has an `id`", "choose another name");
+        }
+        taken.insert("id".into());
+        for member in members {
+            let name = match &member.kind {
+                MemberKind::Field { ty, constant, name, value } => {
+                    let ty = self.resolve(ty);
+                    if value.is_none() && !ty.has_default() {
+                        let message = format!("`{}` has no default, so `{}` needs a value", self.show(&ty), name.text);
+                        self.error_help(name.span, message, "add `= ...`, or put it in the header so that creating one requires it");
+                    }
+                    fields.push(Field { name: name.text.clone(), ty, constant: *constant });
+                    name
+                }
+                MemberKind::Many { name, .. } | MemberKind::Table { name, .. } | MemberKind::Computed { name, .. } => name,
+                MemberKind::Function(f) | MemberKind::Action { function: f, .. } => &f.name,
+                MemberKind::Expose(paths) => {
+                    for path in paths {
+                        let name = &path[path.len() - 1];
+                        if !taken.insert(name.text.clone()) {
+                            self.error(name.span, format!("`{}` is declared twice", name.text));
+                        }
+                    }
+                    continue;
+                }
+                MemberKind::View(_) => {
+                    self.skip("views");
+                    continue;
+                }
+                MemberKind::Rule { .. } => continue,
+            };
+            if !taken.insert(name.text.clone()) {
+                let message = if name.text == "id" { "every entity already has an `id`".into() } else { format!("`{}` is declared twice", name.text) };
+                self.error(name.span, message);
+            }
+        }
+        let Some(id) = self.type_id(name) else { return };
+        let has_rules = members.iter().any(|m| matches!(m.kind, MemberKind::Rule { .. }));
+        if let Some(info) = self.entity_mut(id) {
+            info.has_rules = has_rules;
+            info.header = params;
+            info.fields = fields;
+        }
+        self.attach(Ty::Named(id), traits, members);
+    }
+
+    /// Connects entities to each other, once all of them are known.
+    fn relate(&mut self, file: &'a File) {
+        let mut entities = Vec::new();
+        for item in &file.items {
+            let (name, members) = match &item.kind {
+                ItemKind::Entity(decl) => (&decl.name, &decl.members),
+                ItemKind::Store { name, members } => (name, members),
+                _ => continue,
+            };
+            if let Some(id) = self.type_id(name) {
+                entities.push((id, members));
+            }
+        }
+        for &(id, members) in &entities {
+            for member in members {
+                let MemberKind::Table { ty: written, name } = &member.kind else { continue };
+                if !self.entity(id).is_some_and(|e| e.is_store) {
+                    self.error_help(name.span, "only a store has tables", "use a list, or move the table to a store");
+                    continue;
+                }
+                let ty = self.resolve(written);
+                let held = match &ty {
+                    Ty::Named(held) if self.entity(*held).is_some_and(|e| !e.is_store) => *held,
+                    Ty::Unknown => continue,
+                    _ => {
+                        let message = format!("a table holds entities, and `{}` is not one", self.show(&ty));
+                        self.error(written.span, message);
+                        continue;
+                    }
+                };
+                let entity = self.entity_mut(held).expect("checked above");
+                if std::mem::replace(&mut entity.in_table, true) {
+                    let message = format!("`{}` already has a table", self.show(&ty));
+                    self.error(name.span, message);
+                }
+                let store = self.entity_mut(id).expect("checked above");
+                store.tables.push((name.text.clone(), held));
+                store.views.push((name.text.clone(), Ty::List(Box::new(ty))));
+            }
+        }
+        for &(id, members) in &entities {
+            for member in members {
+                let MemberKind::Many { ty: written, name, by } = &member.kind else { continue };
+                let ty = self.resolve(written);
+                self.entity_mut(id).expect("an entity").views.push((name.text.clone(), Ty::List(Box::new(ty.clone()))));
+                if ty == Ty::Unknown {
+                    continue;
+                }
+                let Some(target) = self.entity_of(&ty) else {
+                    let message = format!("`many` needs an entity, and `{}` is not one", self.show(&ty));
+                    self.error(written.span, message);
+                    continue;
+                };
+                let (in_table, field) = (target.in_table, target.fields.iter().find(|f| f.name == by.text).cloned());
+                let (this, other) = (self.types[id].name.clone(), self.show(&ty));
+                match field {
+                    Some(field) if *field.ty.present() == Ty::Named(id) => {}
+                    Some(field) => {
+                        let message = format!("`{other}.{}` is `{}`, so it does not link to `{this}`", by.text, self.show(&field.ty));
+                        self.error(by.span, message);
+                    }
+                    None => self.error_help(by.span, format!("`{other}` has no field `{}`", by.text), format!("`by` names the field of `{other}` that holds the `{this}`")),
+                }
+                if !in_table {
+                    self.error_help(written.span, format!("`{other}` is in no table, so they cannot be found"), format!("add `table {other} ...` to a store"));
+                }
+            }
+        }
+        // An exposed part may itself be exposed, so repeat until nothing new is found.
+        let mut waiting: Vec<(usize, &'a [Name])> = Vec::new();
+        for &(id, members) in &entities {
+            for member in members {
+                if let MemberKind::Expose(paths) = &member.kind {
+                    waiting.extend(paths.iter().map(|path| (id, path.as_slice())));
+                }
+            }
+        }
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(id, path)| match self.exposed(*id, path) {
+                Ok(ty) => {
+                    let name = path[path.len() - 1].text.clone();
+                    self.entity_mut(*id).expect("an entity").views.push((name, ty));
+                    false
+                }
+                Err(_) => true,
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+        for (id, path) in waiting {
+            if let Err(problem) = self.exposed(id, path) {
+                self.errors.push(problem);
+            }
+            let name = path[path.len() - 1].text.clone();
+            self.entity_mut(id).expect("an entity").views.push((name, Ty::Unknown));
+        }
+    }
+
+    /// The type of `person.name` in an `expose`.
+    fn exposed(&self, id: usize, path: &[Name]) -> Result<Ty, Diag> {
+        let mut ty = Ty::Named(id);
+        for (i, name) in path.iter().enumerate() {
+            let span = name.span;
+            let next = match self.member(&ty, &name.text) {
+                Found::Value { ty, .. } => ty,
+                Found::Nothing => return Err(Diag::new(span, format!("`{}` has no `{}`", self.show(&ty), name.text))),
+                _ => return Err(Diag::new(span, format!("`{}` is a function, and only values can be exposed", name.text))),
+            };
+            if i + 1 < path.len() {
+                if next.is_optional() {
+                    let diag = Diag::new(span, format!("`{}` may be `none`, so its parts cannot be exposed", name.text));
+                    return Err(diag.help("only a link that is always there can be exposed"));
+                }
+                if self.entity_of(&next).is_none() && next != Ty::Unknown {
+                    return Err(Diag::new(span, format!("`{}` is not an entity", name.text)));
+                }
+            }
+            ty = next;
+        }
+        Ok(ty)
     }
 
     fn attach(&mut self, ty: Ty, traits: &'a [Type], members: &'a [Member]) {
@@ -416,6 +650,8 @@ impl<'a> Checker<'a> {
             }
         }
         let mut names: HashSet<&str> = HashSet::new();
+        // For entities, `declare_entity` looks after the other members and repeated names.
+        let is_entity = self.entity_of(&ty).is_some();
         if let Ty::Named(id) = ty
             && let TypeKindInfo::Data(fields) = &self.types[id].kind
         {
@@ -442,6 +678,17 @@ impl<'a> Checker<'a> {
                     attached.functions.push(id);
                     &function.name
                 }
+                MemberKind::Action { function, when } if is_entity => {
+                    let id = self.add_function(function, member.public, Some(attached.ty.clone()), false);
+                    let when_node = self.node();
+                    self.functions[id].action = Some((when.as_ref(), when_node));
+                    let what = format!("the action `{}`", function.name.text);
+                    self.must_be_undoable.push((self.functions[id].node, function.name.span, what));
+                    self.must_be_pure.push((when_node, function.name.span, format!("the `when` of `{}`", function.name.text)));
+                    attached.functions.push(id);
+                    continue;
+                }
+                _ if is_entity => continue,
                 MemberKind::Field { name, .. } => {
                     self.error_help(name.span, "only entities have fields in their body", "put it in the header");
                     continue;
@@ -451,7 +698,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
             };
-            if !names.insert(&name.text) {
+            if !is_entity && !names.insert(&name.text) {
                 self.error(name.span, format!("`{}` is declared twice", name.text));
             }
         }
@@ -461,13 +708,13 @@ impl<'a> Checker<'a> {
     fn add_function(&mut self, decl: &'a Function, public: bool, owner: Option<Ty>, foreign: bool) -> usize {
         let node = self.node();
         if foreign {
-            self.effects[node].direct = Some((decl.name.span, "calls foreign code".into()));
+            self.effects[node].outside = Some((decl.name.span, "calls foreign code".into()));
         }
         if decl.pure {
             self.must_be_pure.push((node, decl.name.span, format!("`{}`", decl.name.text)));
         }
         let state = State::Waiting;
-        self.functions.push(FunctionInfo { decl, public, owner, foreign, in_trait: false, signature: None, params: Vec::new(), state, node });
+        self.functions.push(FunctionInfo { decl, public, owner, foreign, in_trait: false, action: None, signature: None, params: Vec::new(), state, node });
         self.functions.len() - 1
     }
 
@@ -573,6 +820,16 @@ impl<'a> Checker<'a> {
         if LATER_TYPES.contains(&name.as_str()) {
             return self.skip(&format!("`{name}`"));
         }
+        if name == "Id" {
+            return match args.iter().map(|a| self.resolve(a)).collect::<Vec<_>>().as_slice() {
+                [Ty::Named(id)] if self.entity(*id).is_some() => Ty::Id(*id),
+                [Ty::Unknown] => Ty::Unknown,
+                _ => {
+                    self.error_help(span, "`Id` needs an entity", "write something like `Id<Invoice>`");
+                    Ty::Unknown
+                }
+            };
+        }
         if !args.is_empty() {
             self.error(span, format!("`{name}` does not take types in `< >`"));
         }
@@ -585,6 +842,8 @@ impl<'a> Checker<'a> {
             "Bool" => return Ty::Bool,
             "String" => return Ty::Str,
             "Char" => return Ty::Char,
+            "Money" => return Ty::Money,
+            "Date" => return Ty::Date,
             _ => {}
         }
         if let Some((sized, ..)) = SIZED.iter().find(|(n, ..)| n == name) {
@@ -594,7 +853,7 @@ impl<'a> Checker<'a> {
             Some(Some(id)) => Ty::Named(*id),
             Some(None) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Map"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Map"];
                 known.extend(self.type_names.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -674,7 +933,7 @@ impl<'a> Checker<'a> {
                 *ty == Ty::Named(*id)
                     || self.attached.iter().any(|a| a.ty == *ty && a.traits.iter().any(|(t, _)| t == id))
             }
-            Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char),
+            Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char | Ty::Date),
             Bound::Eq | Bound::Hash => {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
@@ -683,6 +942,7 @@ impl<'a> Checker<'a> {
                     Ty::List(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
+                    Ty::Named(id) if self.entity(*id).is_some() => true,
                     Ty::Named(id) => {
                         if open.contains(id) {
                             return true;
@@ -693,7 +953,7 @@ impl<'a> Checker<'a> {
                                 all.iter().flat_map(|(_, fields)| fields.iter().map(|f| f.ty.clone())).collect()
                             }
                             TypeKindInfo::Distinct(base) => vec![base.clone()],
-                            TypeKindInfo::Trait(_) => return false,
+                            TypeKindInfo::Trait(_) | TypeKindInfo::Entity(_) => return false,
                         };
                         open.push(*id);
                         let result = parts.iter().all(|t| self.satisfies_inner(t, bound, open));
@@ -704,6 +964,32 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Whether a value of this type may contain a function.
+    fn holds_function(&self, ty: &Ty, open: &mut Vec<usize>) -> bool {
+        let mut named = Vec::new();
+        let direct = ty.any(&mut |t| {
+            if let Ty::Named(id) = t {
+                named.push(*id);
+            }
+            matches!(t, Ty::Func { .. })
+        });
+        direct
+            || named.into_iter().any(|id| {
+                if open.contains(&id) {
+                    return false;
+                }
+                open.push(id);
+                let parts: Vec<Ty> = match &self.types[id].kind {
+                    TypeKindInfo::Data(fields) => fields.iter().map(|f| f.ty.clone()).collect(),
+                    TypeKindInfo::Enum(all) => all.iter().flat_map(|(_, f)| f.iter().map(|f| f.ty.clone())).collect(),
+                    TypeKindInfo::Distinct(base) => vec![base.clone()],
+                    // Reading an entity's field, or calling a trait, is judged where it happens.
+                    TypeKindInfo::Entity(_) | TypeKindInfo::Trait(_) => Vec::new(),
+                };
+                parts.iter().any(|t| self.holds_function(t, open))
+            })
     }
 
     /// Whether a value of type `from` can be used where `to` is expected.
@@ -779,6 +1065,15 @@ impl<'a> Checker<'a> {
         if stated.is_some() {
             self.functions[id].signature = Some(signature.clone());
         }
+        let action = self.functions[id].action;
+        if action.is_some() {
+            for (param, info) in decl.params.iter().zip(&params) {
+                if self.holds_function(&info.ty, &mut Vec::new()) {
+                    let help = "a function could do something that cannot be undone";
+                    self.error_help(param.name.span, "an action cannot take a function", help);
+                }
+            }
+        }
         for (param, info) in decl.params.iter().zip(&params) {
             if let Some(default) = &param.default {
                 self.check(default, &info.ty);
@@ -790,6 +1085,18 @@ impl<'a> Checker<'a> {
                 self.declare(&param.name, info.ty, Kind::Parameter);
                 self.body.locals.last_mut().unwrap().used |= quiet;
             }
+            if let Some((when, when_node)) = action {
+                if let Some(when) = when {
+                    self.body.node = when_node;
+                    self.body.exits.allowed = Some(Vec::new());
+                    self.check(when, &Ty::Bool);
+                    let (yes, _) = self.learn(when);
+                    self.body.present.extend(yes);
+                    self.body.node = node;
+                }
+                self.body.in_action = true;
+                self.changes(decl.name.span, "is an action".into());
+            }
             let allowed = stated.is_some().then_some(fails);
             self.body.exits = Exits { expected: stated.clone(), allowed, ..Exits::default() };
             let (result, fails) = self.function_body(body, decl.name.span);
@@ -797,6 +1104,14 @@ impl<'a> Checker<'a> {
             if stated.is_none() {
                 signature.result = result;
                 signature.fails = fails;
+                if action.is_some() {
+                    for name in ["NotAllowed", "RuleBroken"] {
+                        let error = Ty::Named(self.type_names[name].expect("a built-in type"));
+                        if !signature.fails.contains(&error) {
+                            signature.fails.push(error);
+                        }
+                    }
+                }
             }
         }
         self.body = outer;
@@ -852,9 +1167,13 @@ impl<'a> Checker<'a> {
         if self.functions[id].signature.is_none() {
             if self.functions[id].state == State::Checking {
                 let name = self.functions[id].decl.name.text.clone();
-                self.error_help(span, format!("`{name}` calls itself, so its result cannot be inferred"), "replace `func` with the return type");
+                if self.functions[id].action.is_some() {
+                    self.error_help(span, format!("the action `{name}` calls itself"), "move the repeated part into a function or a loop");
+                } else {
+                    self.error_help(span, format!("`{name}` calls itself, so its result cannot be inferred"), "replace `func` with the return type");
+                }
                 let params = self.functions[id].params.clone();
-                return Signature { name, generics: Vec::new(), params, result: Ty::Unknown, fails: Vec::new(), passes_errors: false };
+                return Signature { name, generics: Vec::new(), params, result: Ty::Unknown, fails: vec![Ty::Unknown], passes_errors: false };
             }
             self.complete(id);
         }
@@ -959,9 +1278,15 @@ impl<'a> Checker<'a> {
         match &item.kind {
             ItemKind::Const { ty, value, .. } => {
                 let ty = self.resolve(ty);
+                self.must_be_pure.push((node, value.span, "a constant".into()));
                 self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
             }
             ItemKind::Data(TypeDecl { header, .. }) => self.check_defaults(node, header),
+            ItemKind::Entity(TypeDecl { name, header, members, .. }) => {
+                self.check_defaults(node, header);
+                self.check_entity(name, members);
+            }
+            ItemKind::Store { name, members } => self.check_entity(name, members),
             ItemKind::Enum { variants, .. } => {
                 for variant in variants {
                     self.check_defaults(node, &variant.fields);
@@ -982,6 +1307,25 @@ impl<'a> Checker<'a> {
                 c.function_body_of(body);
             }),
             _ => {}
+        }
+    }
+
+    fn check_entity(&mut self, name: &Name, members: &'a [Member]) {
+        let this = self.type_id(name).map(Ty::Named);
+        for member in members {
+            let node = self.node();
+            match &member.kind {
+                MemberKind::Field { ty, name, value: Some(value), .. } => {
+                    let ty = self.resolve(ty);
+                    self.must_be_pure.push((node, name.span, format!("the starting value of `{}`", name.text)));
+                    self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
+                }
+                MemberKind::Rule { condition, .. } => {
+                    self.must_be_pure.push((node, condition.span, "a rule".into()));
+                    self.fresh_body(node, this.clone(), Some(Vec::new()), |c| c.check(condition, &Ty::Bool));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1020,34 +1364,48 @@ impl<'a> Checker<'a> {
     }
 
     fn check_purity(&mut self) {
-        // Follow calls from each impure function back to its callers.
-        loop {
-            let mut found = Vec::new();
-            for (i, effects) in self.effects.iter().enumerate() {
-                if effects.direct.is_none()
-                    && let Some((_, span, name)) =
-                        effects.calls.iter().find(|(node, ..)| self.effects[*node].direct.is_some())
-                {
-                    found.push((i, *span, format!("calls `{name}`, which is not pure")));
-                }
-            }
-            if found.is_empty() {
-                break;
-            }
-            for (i, span, why) in found {
-                self.effects[i].direct = Some((span, why));
-            }
-        }
+        self.spread(|e| &mut e.outside, "does something outside the program");
+        self.spread(|e| &mut e.changes, "changes an entity");
         for (node, span, what) in std::mem::take(&mut self.must_be_pure) {
-            if let Some((_, why)) = &self.effects[node].direct {
+            let effects = &self.effects[node];
+            if let Some((_, why)) = effects.outside.as_ref().or(effects.changes.as_ref()) {
                 let message = format!("{what} must be pure, but it {why}");
                 self.error(span, message);
+            }
+        }
+        for (node, span, what) in std::mem::take(&mut self.must_be_undoable) {
+            if let Some((_, why)) = &self.effects[node].outside {
+                let message = format!("{what} {why}, which cannot be undone");
+                self.error_help(span, message, "do it in a `func`, and pass the action what it needs");
+            }
+        }
+    }
+
+    /// Follows calls from each function with an effect back to its callers.
+    fn spread(&mut self, pick: fn(&mut Effects) -> &mut Option<(Span, String)>, what: &str) {
+        loop {
+            let has: Vec<bool> = self.effects.iter_mut().map(|e| pick(e).is_some()).collect();
+            let mut spread = false;
+            for (i, effects) in self.effects.iter_mut().enumerate() {
+                if !has[i]
+                    && let Some((_, span, name)) = effects.calls.iter().find(|(node, ..)| has[*node])
+                {
+                    let why = (*span, format!("calls `{name}`, which {what}"));
+                    *pick(effects) = Some(why);
+                    spread = true;
+                }
+            }
+            if !spread {
+                return;
             }
         }
     }
 
     fn impure(&mut self, span: Span, why: String) {
-        self.effects[self.body.node].direct.get_or_insert((span, why));
+        self.effects[self.body.node].outside.get_or_insert((span, why));
+    }
+    fn changes(&mut self, span: Span, why: String) {
+        self.effects[self.body.node].changes.get_or_insert((span, why));
     }
 
     // ------------------------------------------------------------ Names
@@ -1106,7 +1464,12 @@ impl<'a> Checker<'a> {
     fn is_stable(&self, name: &str) -> bool {
         match self.local(name) {
             Some(_) => !self.body.unstable.contains(name),
-            None => matches!(self.body.this, Some(Ty::Named(_))) || self.constants.contains_key(name),
+            None => match self.body.this.as_ref().map(|this| (self.entity_of(this), self.member(this, name))) {
+                // Another task may change an entity's variables, but not its constants.
+                Some((Some(entity), Found::Value { .. })) => entity.fields.iter().any(|f| f.name == name && f.constant),
+                Some((None, Found::Value { .. })) => true,
+                _ => self.constants.contains_key(name),
+            },
         }
     }
 
@@ -1319,7 +1682,8 @@ impl<'a> Checker<'a> {
             }
         }
         let Some(ty) = self.place(place) else {
-            self.expr(value, None);
+            // The target is already reported, so do not complain about what the value should be.
+            self.expr(value, Some(&Ty::Unknown));
             return;
         };
         let new = if op == AssignOp::Set {
@@ -1348,8 +1712,62 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Checks that an entity's own code may assign a field here, and returns the field's type.
+    fn own_field(&mut self, id: usize, name: &str, span: Span) -> Option<Ty> {
+        let type_name = self.types[id].name.clone();
+        let entity = self.entity(id)?;
+        let Some(field) = entity.fields.iter().find(|f| f.name == name).cloned() else {
+            if entity.tables.iter().any(|(n, _)| n == name) {
+                self.error_help(span, format!("`{name}` is a table"), "change it with `add` and `remove`");
+            } else if name == "id" || matches!(self.member(&Ty::Named(id), name), Found::Value { .. }) {
+                self.error(span, format!("`{name}` can only be read"));
+            } else {
+                let name = Name { text: name.into(), span };
+                self.no_member(&Ty::Named(id), &name);
+            }
+            return None;
+        };
+        let needs_action = entity.needs_action();
+        if self.body.this != Some(Ty::Named(id)) {
+            let help = format!("add an action or a function to `{type_name}` that does it");
+            self.error_help(span, format!("only `{type_name}` can change its `{name}`"), help);
+        } else if field.constant {
+            self.error_help(span, format!("`{name}` is a constant"), "remove the `!` where it is declared");
+        } else if needs_action && !self.body.in_action {
+            let message = format!("`{name}` can only change in an action");
+            self.error_help(span, message, format!("`{type_name}` {}", self.why_action(id)));
+        } else {
+            self.changes(span, format!("changes `{name}`"));
+            return Some(field.ty);
+        }
+        None
+    }
+
+    fn why_action(&self, id: usize) -> &'static str {
+        match self.entity(id) {
+            Some(e) if e.is_store => "is a store, so make this an action, and keep it out of closures",
+            Some(e) if e.has_rules => "has rules, so make this an action, and keep it out of closures",
+            _ => "is kept in a table, so make this an action, and keep it out of closures",
+        }
+    }
+
     /// Checks that something can be assigned, and returns its type.
     fn place(&mut self, place: &Expr) -> Option<Ty> {
+        if let ExprKind::Name(name) = &place.kind
+            && self.local(name).is_none()
+            && let Some(Ty::Named(id)) = self.body.this
+            && self.entity(id).is_some()
+            && !matches!(self.member(&Ty::Named(id), name), Found::Nothing)
+        {
+            return self.own_field(id, name, place.span);
+        }
+        if let ExprKind::Member { object, name, .. } = &place.kind
+            && let Ty::Named(id) = self.silent(object)
+            && self.entity(id).is_some()
+        {
+            self.expr(object, None);
+            return self.own_field(id, &name.text, name.span);
+        }
         match &place.kind {
             ExprKind::Name(name) => {
                 let Some(index) = self.local(name) else {
@@ -1449,6 +1867,13 @@ impl<'a> Checker<'a> {
             _ => {
                 let count = self.errors.len();
                 let ty = self.expr(expr, None);
+                let mut inner = expr;
+                while let ExprKind::Try(value) = &inner.kind {
+                    inner = value;
+                }
+                if self.body.last_action == Some(inner.span) {
+                    return;
+                }
                 let reported = self.errors[count..].iter().any(|e| e.span == expr.span);
                 if !reported && !matches!(ty, Ty::Void | Ty::Never | Ty::Unknown) {
                     let message = format!("this `{}` is not used", self.show(&ty));
@@ -1789,6 +2214,7 @@ impl<'a> Checker<'a> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(text) => self.whole_number(text, false, expected, span),
+            ExprKind::Float(_) if expected.map(Ty::present) == Some(&Ty::Money) => Ty::Money,
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Char(_) => Ty::Char,
             ExprKind::Bool(_) => Ty::Bool,
@@ -1797,9 +2223,11 @@ impl<'a> Checker<'a> {
                 for part in parts {
                     if let StrPart::Expr(value) = part {
                         let ty = self.expr(value, None);
+                        let message = format!("`{}` cannot be written as text", self.show(&ty));
                         if matches!(ty, Ty::Void | Ty::Func { .. }) {
-                            let message = format!("`{}` cannot be written as text", self.show(&ty));
                             self.error(value.span, message);
+                        } else if self.entity_of(ty.present()).is_some() {
+                            self.error_help(value.span, message, "write one of its fields instead");
                         }
                     }
                 }
@@ -2042,6 +2470,9 @@ impl<'a> Checker<'a> {
             match self.member(&this, name) {
                 Found::Nothing | Found::Library(..) => {}
                 found => {
+                    if let Found::Value { computed: true, .. } = found {
+                        self.uses_computed(&this, name, span);
+                    }
                     let ty = self.found_value(found, name, span);
                     return if self.body.present.contains(name) { ty.present().clone() } else { ty };
                 }
@@ -2091,7 +2522,12 @@ impl<'a> Checker<'a> {
     /// Something found by name, used as a value rather than called.
     fn found_value(&mut self, found: Found<'a>, name: &str, span: Span) -> Ty {
         let signature = match found {
-            Found::Value { ty, .. } => return ty,
+            Found::Value { ty, .. } => {
+                if self.holds_function(&ty, &mut Vec::new()) {
+                    self.impure(span, format!("uses the function in `{name}`, which may do anything"));
+                }
+                return ty;
+            }
             Found::Nothing => return Ty::Unknown,
             Found::Function(id) => {
                 self.calls(id, span);
@@ -2312,6 +2748,7 @@ impl<'a> Checker<'a> {
         let outer_exits = std::mem::replace(&mut self.body.exits, exits);
         let outer_loops = std::mem::take(&mut self.body.loops);
         let outer_left = self.body.left;
+        let outer_action = std::mem::replace(&mut self.body.in_action, false);
         let outer_present = self.body.present.clone();
         // A variable may have changed by the time the closure runs.
         let variables: HashSet<String> =
@@ -2329,6 +2766,7 @@ impl<'a> Checker<'a> {
         self.body.exits = outer_exits;
         self.body.loops = outer_loops;
         self.body.left = outer_left;
+        self.body.in_action = outer_action;
         self.body.present = outer_present;
         let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
         Ty::Func { params, result: Box::new(result), fails }
@@ -2348,12 +2786,15 @@ impl<'a> Checker<'a> {
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
         let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_))) };
         // A literal takes the type of the other side, so look at the other side first.
+        let scales = matches!(op, Mul | Div | Rem);
+        let beside = |ty: &Ty| if scales && *ty == Ty::Money { Ty::Int } else { ty.present().clone() };
+        let guide = guide.filter(|t| !(scales && **t == Ty::Money));
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
-            (self.expr(left, Some(b.present())), b)
+            (self.expr(left, Some(&beside(&b))), b)
         } else {
             let a = self.expr(left, guide);
-            let b = self.expr(right, Some(a.present()));
+            let b = self.expr(right, Some(&beside(&a)));
             (a, b)
         };
         if !compares {
@@ -2421,7 +2862,13 @@ impl<'a> Checker<'a> {
             }
         }
         let whole_only = matches!(op, Rem | AddWrap | SubWrap | MulWrap);
-        if a == b && a.is_number() && (!whole_only || a.is_whole()) {
+        if *a == Ty::Money || *b == Ty::Money {
+            match (op, a, b) {
+                (Add | Sub, Ty::Money, Ty::Money) => return Ty::Money,
+                (Mul, Ty::Money, other) | (Mul, other, Ty::Money) if other.is_whole() => return Ty::Money,
+                _ => {}
+            }
+        } else if a == b && a.is_number() && (!whole_only || a.is_whole()) {
             return a.clone();
         }
         if op == Add
@@ -2434,6 +2881,8 @@ impl<'a> Checker<'a> {
         let diag = Diag::new(left.to(right), message);
         self.errors.push(match (a, b) {
             (Ty::Str, _) | (_, Ty::Str) if op == Add => diag.help("put both in one string, as in `\"{a}{b}\"`"),
+            (Ty::Money, Ty::Float) | (Ty::Float, Ty::Money) => diag.help("money is exact and `Float` is not; use `Money` or `.percent(...)`"),
+            (Ty::Money, _) if op == Div => diag.help("dividing money leaves cents over; use `.percent(...)`"),
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => diag.help("convert the `Int` with `.to_float()`"),
             (Ty::List(element), other) if op == Add && self.fits(other, element) => diag.help("put it in a list, as in `+ [item]`"),
             _ => diag,
@@ -2457,6 +2906,17 @@ impl<'a> Checker<'a> {
                 TypeKindInfo::Trait(functions) => {
                     if let Some(function) = functions.iter().find(|f| f.name.text == name) {
                         return Found::TraitFunction(function);
+                    }
+                }
+                TypeKindInfo::Entity(entity) => {
+                    if name == "id" {
+                        return Found::Value { ty: Ty::Id(*id), computed: true };
+                    }
+                    if let Some(field) = entity.fields.iter().find(|f| f.name == name) {
+                        return Found::Value { ty: field.ty.clone(), computed: false };
+                    }
+                    if let Some((_, ty)) = entity.views.iter().find(|(n, _)| n == name) {
+                        return Found::Value { ty: ty.clone(), computed: true };
                     }
                 }
                 _ => {}
@@ -2485,6 +2945,8 @@ impl<'a> Checker<'a> {
         let group = match ty {
             Ty::Str => "Text",
             Ty::Int | Ty::Sized(_) => "Whole",
+            Ty::Money => "Amount",
+            Ty::Date => "Day",
             Ty::List(element) => {
                 known.insert("T".into(), (**element).clone());
                 "List"
@@ -2516,6 +2978,11 @@ impl<'a> Checker<'a> {
                 TypeKindInfo::Data(fields) => known.extend(fields.iter().map(|f| f.name.clone())),
                 TypeKindInfo::Trait(functions) => known.extend(functions.iter().map(|f| f.name.text.clone())),
                 TypeKindInfo::Distinct(_) => known.push("value".into()),
+                TypeKindInfo::Entity(entity) => {
+                    known.push("id".into());
+                    known.extend(entity.fields.iter().map(|f| f.name.clone()));
+                    known.extend(entity.views.iter().map(|(n, _)| n.clone()));
+                }
                 TypeKindInfo::Enum(_) => {}
             }
         }
@@ -2527,6 +2994,8 @@ impl<'a> Checker<'a> {
             Ty::Str => "Text",
             Ty::List(_) => "List",
             Ty::Map(..) => "Map",
+            Ty::Money => "Amount",
+            Ty::Date => "Day",
             _ => "",
         };
         for item in &prelude().items {
@@ -2659,15 +3128,46 @@ impl<'a> Checker<'a> {
             let signature = self.bare_signature(function, true);
             return Some(self.call(signature, Known::new(), types, args, span, expected));
         }
+        if let Some(Some(id)) = self.type_names.get(first).copied()
+            && self.entity(id).is_some_and(|e| e.is_store)
+        {
+            let (params, fails) = match name.text.as_str() {
+                "open" => {
+                    let path = ParamInfo { name: "path".into(), ty: Ty::Str, has_default: false };
+                    self.impure(span, format!("opens `{first}`"));
+                    (vec![path], vec![Ty::Named(self.type_names["IoError"].expect("a built-in type"))])
+                }
+                "in_memory" => (Vec::new(), Vec::new()),
+                _ => {
+                    self.quiet_args(call.map_or(&[], |(_, args, _)| args));
+                    let help = format!("write `{first}.open(path)` or `{first}.in_memory()`");
+                    self.error_help(name.span, format!("the store `{first}` has no `{}`", name.text), help);
+                    return Some(Ty::Unknown);
+                }
+            };
+            let Some((_, args, _)) = call else {
+                self.error_help(span, format!("`{}` must be called", name.text), "add `()`");
+                return Some(Ty::Unknown);
+            };
+            let (result, name) = (Ty::Named(id), name.text.clone());
+            let signature = Signature { name, generics: Vec::new(), params, result, fails, passes_errors: false };
+            return Some(self.call(signature, Known::new(), &[], args, span, None));
+        }
+        if first == "Date" && name.text == "today" && call.is_some() {
+            self.impure(span, "reads the clock".into());
+            return Some(Ty::Date);
+        }
         let ty = match first.as_str() {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
+            "Money" => Ty::Money,
+            "Date" => Ty::Date,
             _ => match SIZED.iter().find(|(n, ..)| n == first) {
                 Some((sized, ..)) => Ty::Sized(sized),
                 None => Ty::Named(self.type_names.get(first).copied().flatten()?),
             },
         };
-        if ty.is_number() {
+        if ty.is_number() || ty == Ty::Date {
             let signature = |param: Ty| Signature {
                 name: name.text.clone(),
                 generics: Vec::new(),
@@ -2729,6 +3229,9 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = self.static_member(object, name, Some((types, args, expected)), span) {
                     return (ty, false);
                 }
+                if let Some(ty) = self.table_call(object, name, args, span) {
+                    return (ty, false);
+                }
                 let (ty, stops) = self.receiver(object, *optional);
                 if ty == Ty::Unknown {
                     self.quiet_args(args);
@@ -2745,6 +3248,7 @@ impl<'a> Checker<'a> {
                     }
                     Found::Value { ty, .. } => {
                         let ty = ty.clone();
+                        self.impure(span, format!("calls the function in `{}`, which may do anything", name.text));
                         return (self.call_value(&ty, args, span, name.span), stops);
                     }
                     Found::Library(function, _) if has_attribute(function, "property") => {
@@ -2771,6 +3275,42 @@ impl<'a> Checker<'a> {
         (self.call_value(&ty, args, span, function.span), false)
     }
 
+    /// `customers.add(...)` and `customers.remove(...)`
+    fn table_call(&mut self, object: &Expr, name: &Name, args: &[Arg], span: Span) -> Option<Ty> {
+        if name.text != "add" && name.text != "remove" {
+            return None;
+        }
+        let (store, table) = match &object.kind {
+            ExprKind::Name(table) if self.local(table).is_none() => (self.body.this.clone()?, table),
+            ExprKind::Member { object, name, .. } => (self.silent(object), &name.text),
+            _ => return None,
+        };
+        let Ty::Named(store_id) = store else { return None };
+        let held = self.entity(store_id)?.tables.iter().find(|(n, _)| n == table)?.1;
+        if self.body.this != Some(Ty::Named(store_id)) || !self.body.in_action {
+            self.quiet_args(args);
+            let store_name = self.types[store_id].name.clone();
+            let help = format!("make this an action of `{store_name}`, and keep it out of closures");
+            self.error_help(name.span, format!("a table changes only in an action of `{store_name}`"), help);
+            self.raise(&[Ty::Unknown], span);
+            return Some(Ty::Unknown);
+        }
+        self.changes(span, format!("changes `{table}`"));
+        let removes = name.text == "remove";
+        let still_used = Ty::Named(self.type_names["StillReferenced"].expect("a built-in type"));
+        let signature = Signature {
+            name: name.text.clone(),
+            generics: Vec::new(),
+            params: vec![ParamInfo { name: "item".into(), ty: Ty::Named(held), has_default: false }],
+            result: if removes { Ty::Void } else { Ty::Named(held) },
+            fails: if removes { vec![still_used] } else { Vec::new() },
+            passes_errors: false,
+        };
+        let ty = self.call(signature, Known::new(), &[], args, span, None);
+        self.body.last_action = Some(span);
+        Some(ty)
+    }
+
     /// Calls something that is a value of a function type.
     fn call_value(&mut self, ty: &Ty, args: &[Arg], span: Span, at: Span) -> Ty {
         let Ty::Func { params, result, fails } = ty else {
@@ -2792,7 +3332,13 @@ impl<'a> Checker<'a> {
         let (signature, known) = match found {
             Found::Function(id) => {
                 self.calls(id, span);
-                (self.signature(id, span), Known::new())
+                let is_action = self.functions[id].action.is_some();
+                let signature = self.signature(id, span);
+                let ty = self.call(signature, Known::new(), types, args, span, expected);
+                if is_action {
+                    self.body.last_action = Some(span);
+                }
+                return ty;
             }
             Found::TraitFunction(function) => {
                 self.unknown_effects(function, span);
@@ -2815,6 +3361,20 @@ impl<'a> Checker<'a> {
             self.quiet_args(args);
             return self.skip(&format!("`{name}`"));
         }
+        if name == "Date" {
+            let part = |name: &str| ParamInfo { name: name.into(), ty: Ty::Int, has_default: false };
+            self.separate(|c| c.build("Date", vec![part("year"), part("month"), part("day")], args, span));
+            let numbers: Vec<u32> = args.iter().filter_map(|a| match &a.value.kind {
+                ExprKind::Int(text) if a.label.is_none() => text.parse().ok(),
+                _ => None,
+            }).collect();
+            if let [year, month, day] = numbers[..]
+                && !is_real_date(year, month, day)
+            {
+                self.error(span, "there is no such date");
+            }
+            return Ty::Date;
+        }
         let Some(Some(id)) = self.type_names.get(name).copied() else {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
@@ -2826,6 +3386,20 @@ impl<'a> Checker<'a> {
         };
         let fields = match &self.types[id].kind {
             TypeKindInfo::Data(fields) => fields.clone(),
+            TypeKindInfo::Entity(entity) if entity.is_store => {
+                self.quiet_args(args);
+                let help = format!("write `{name}.open(path)` or `{name}.in_memory()`");
+                self.error_help(at, format!("the store `{name}` is not made this way"), help);
+                return Ty::Named(id);
+            }
+            TypeKindInfo::Entity(entity) => {
+                let (header, blocked) = (entity.header.clone(), entity.needs_action() && !self.body.in_action);
+                if blocked {
+                    let help = format!("`{name}` {}", self.why_action(id));
+                    self.error_help(at, format!("`{name}` can only be created in an action"), help);
+                }
+                header
+            }
             TypeKindInfo::Distinct(base) => {
                 vec![ParamInfo { name: "value".into(), ty: base.clone(), has_default: false }]
             }
@@ -3057,7 +3631,7 @@ fn is_jump(expr: &Expr) -> bool {
 /// Values that take their type from what is around them.
 fn is_flexible(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Int(_) | ExprKind::Variant(_) | ExprKind::None | ExprKind::List(_) => true,
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::None | ExprKind::List(_) => true,
         ExprKind::Unary { op: UnaryOp::Negate, value } => is_flexible(value),
         ExprKind::Call { function, .. } => matches!(function.kind, ExprKind::Variant(_)),
         ExprKind::Binary { left, right, .. } => is_flexible(left) && is_flexible(right),
@@ -3097,6 +3671,17 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         }
         _ => {}
     }
+}
+
+fn is_real_date(year: u32, month: u32, day: u32) -> bool {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 => 28 + u32::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    (1..=9999).contains(&year) && (1..=days).contains(&day)
 }
 
 fn count(n: usize, what: &str) -> String {

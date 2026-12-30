@@ -27,7 +27,7 @@ fn rejects(cases: &[(&str, &str)]) {
 
 #[test]
 fn fully_supported_samples_are_correct() {
-    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "10_c_interop_and_tests"] {
+    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "10_c_interop_and_tests", "13_staff"] {
         let path = format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"));
         accepts(&[&std::fs::read_to_string(path).unwrap()]);
     }
@@ -42,7 +42,7 @@ fn other_samples_give_no_false_errors_and_say_they_are_partial() {
         assert_eq!(report.errors, [], "in {}", path.display());
         partial += usize::from(!report.skipped.is_empty());
     }
-    assert_eq!(partial, 7);
+    assert_eq!(partial, 6);
 }
 
 #[test]
@@ -343,4 +343,157 @@ fn damaged_code_does_not_crash_the_checker() {
             invar::check(&format!("{}{}", &source[..pair[0].span.end], &source[pair[0].span.start..]));
         }
     }
+}
+
+// ---------------------------------------------------------------- Entities and stores
+
+/// The invoicing sample without its window must be checked completely.
+#[test]
+fn the_invoicing_model_is_fully_checked() {
+    let source = std::fs::read_to_string(format!("{}/../samples/12_invoicing_app.invar", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mark = |name: &str| source.find(name).map(|i| source[..i].rfind("// ---").unwrap()).unwrap();
+    let (window, tests) = (mark(" Window\n"), mark(" Tests\n"));
+    let model = format!("{}{}", &source[..window], &source[tests..]);
+    assert!(model.contains("action pay") && model.contains("fails StillReferenced") && !model.contains("view"));
+    accepts(&[&model]);
+    // Breaking it in small ways must be noticed.
+    for (from, to, expected) in [
+        ("balance == 0", "balance == none", "never `none`"),
+        ("payments += [Payment(amount, on: today)]", "payments += [amount]", "expected `Payment`"),
+        ("unit_price * quantity", "unit_price * unit_price", "`*` does not work"),
+        ("try customers.remove(customer)", "customers.remove(customer)", "can fail with `StillReferenced`"),
+        ("many Invoice invoices by customer", "many Invoice invoices by client", "no field `client`"),
+        ("table Invoice invoices\n", "Invoice[] invoices\n", "in no table"),
+        ("issue = Issue(number, on: today, due: today.plus_days(30))", "issue = Issue(number, on: Date.today(), due: today)", "cannot be undone"),
+        (".Overdue } else { .Open }", ".Late } else { .Open }", "no variant `Late`"),
+    ] {
+        assert_eq!(model.matches(from).count(), 1, "{from}");
+        let found = errors(&model.replace(from, to));
+        assert!(found.iter().any(|e| e.contains(expected)), "{from} -> {to}: {found:#?}");
+    }
+}
+
+const SHOP: &str = "entity Customer(String name) {
+ many Order orders by customer
+ String? note
+ rule \"named\": not name.is_blank()
+ action rename(String new_name) { name = new_name }
+}
+entity Order(Customer! customer, Money total) {
+ expose customer.name
+ Bool paid
+ action pay() when not paid { paid = true }
+}
+store Shop {
+ table Customer customers
+ table Order orders
+ Int count
+ action add_customer(String name) { return customers.add(Customer(name)) }
+ action order(Customer customer, Money total) { return orders.add(Order(customer, total)) }
+}
+";
+
+fn shop(rest: &str) -> String {
+    format!("{SHOP}{rest}")
+}
+
+#[test]
+fn entities_and_stores() {
+    for good in [
+        "test \"t\" {\n Shop! s = Shop.in_memory()\n var! c = try s.add_customer(\"Ana\")\n var! o = try s.order(c, 12.50)\n try o.pay()\n assert o.pay() fails NotAllowed\n assert o.name == \"Ana\" and c.orders.length == 1 and o.customer == c\n}",
+        "Money due(Shop s) => s.orders.filter(o => not o.paid).map(o => o.total).sum()",
+        "Id<Order>? first_id(Shop s) => s.orders.first?.id",
+        "Shop! s = try Shop.open(\"a.db\")\nfor c in s.customers { print(c.name) }",
+        "entity Counter {\n Int count\n func add() { count += 1 }\n}\nCounter! c = Counter()\nc.add()\nprint(\"{c.count}\")",
+        "Bool f(Order a, Order? b) => a == b",
+        "String f(Customer c) {\n String?! note = c.note\n return if note != none { note } else { \"\" }\n}",
+    ] {
+        accepts(&[&shop(good)]);
+    }
+}
+
+/// Ways to change something behind an entity's back.
+#[test]
+fn entities_change_only_through_their_own_code() {
+    for (bad, expected) in [
+        ("void f(Order o) { o.paid = true }", "only `Order` can change"),
+        ("void f(Shop s) { s.count = 1 }", "only `Shop` can change"),
+        ("void f(Shop s) { s.orders.first?.paid = true }", "can be assigned"),
+        ("void f(Order o) { o.customer.name = \"x\" }", "only `Customer` can change"),
+        ("void f(Order o) { o.name = \"x\" }", "can only be read"),
+        ("void f() { _ = Customer(\"x\") }", "only be created in an action"),
+        ("void f(Shop s, Customer c) { s.customers.add(c) }", "changes only in an action"),
+        ("void f() { _ = Shop() }", "not made this way"),
+        ("void f(Order o) { o.pay() }", "can fail with `NotAllowed | RuleBroken`"),
+        ("pure Int f(Order o) {\n o.pay() catch e { print(\"{e}\") }\n return 1\n}", "must be pure"),
+        ("void f(Shop s) {\n for var o in s.orders { o = o }\n}", "is a table"),
+        ("void f(Shop s) { s.orders = [] }", "is a table"),
+        ("void f(Order o) { _ = o with { paid: true } }", "`with` copies `data`"),
+        ("Bool f(Order o, Customer c) => o == c", "cannot be compared"),
+        ("Bool f(Order o, Customer c) => o.id == c.id", "`Id<Order>` and `Id<Customer>`"),
+        ("String f(Order o) => \"{o}\"", "cannot be written as text"),
+        ("Int f(Customer c) {\n if c.note != none { return c.note.length }\n return 0\n}", "`?.length`"),
+    ] {
+        rejects(&[(&shop(bad), expected)]);
+    }
+    // The same, from inside the entity.
+    for (member, expected) in [
+        ("func f() { a = 1 }", "only change in an action"),
+        ("action f() { b = 1 }", "`b` is a constant"),
+        ("action f() { _ = [1].map(i => {\n  a = i\n  return i\n }) }", "only change in an action"),
+        ("action f() { print(\"x\") }", "cannot be undone"),
+        ("action f() { g() }\n func g() { _ = Date.today() }", "cannot be undone"),
+        ("action f(() => Int g) { a = g() }", "cannot take a function"),
+        ("(() => Int)[] hooks\n action f() { a = hooks.length }", "cannot be undone"),
+        ("action f() when g() > 0 { a = 1 }\n Int g() {\n print(\"x\")\n return 1\n }", "must be pure"),
+        ("rule \"r\": g() > 0\n Int g() {\n print(\"x\")\n return 1\n }", "must be pure"),
+        ("rule \"r\": a", "expected `Bool`"),
+        ("Int c => f() catch 0\n action f() {\n a = 1\n return 1\n }", "changes an entity"),
+        ("action f() { try f() }", "calls itself"),
+        ("Int id", "already has an `id`"),
+        ("Int a", "declared twice"),
+        ("Date d", "has no default"),
+        ("Int! c", "needs a value"),
+        ("table X xs", "only a store has tables"),
+        ("func f(Int? n) {\n if m != none { return m + 1 }\n return n ?? 0\n}\n Int? m", "may be `none`"),
+    ] {
+        let source = format!("entity X {{\n Int a\n Int! b = 2\n rule \"ok\": a >= 0\n {member}\n}}");
+        rejects(&[(&source, expected)]);
+    }
+}
+
+#[test]
+fn relationships_are_checked() {
+    rejects(&[
+        ("entity A(B? b) {\n expose b.name\n}\nentity B(String name)", "may be `none`"),
+        ("entity A(B b) {\n expose b.nme\n}\nentity B(String name)", "`B` has no `nme`"),
+        ("entity A(B b, String name) {\n expose b.name\n}\nentity B(String name)", "declared twice"),
+        ("entity A(B b) {\n expose b.f\n}\nentity B(String name) {\n func f() => name\n}", "only values can be exposed"),
+        ("entity A(B b) {\n expose b.x\n}\nentity B(A a) {\n expose a.x\n}", "has no `x`"),
+        ("entity A(Int x) {\n many B bs by x\n}\nentity B(Int x)\nstore S {\n table B bs\n}", "does not link to `A`"),
+        ("entity A(Int x)\nstore S {\n table A one\n table A two\n}", "already has a table"),
+        ("data D(Int x)\nstore S {\n table D all\n}", "is not one"),
+    ]);
+    accepts(&["entity A(B b) {\n expose b.name\n}\nentity B(C c) {\n expose c.name\n}\nentity C(String name)\nString f(A a) => a.name"]);
+}
+
+#[test]
+fn money_and_dates() {
+    accepts(&[
+        "Money f(Money a, Int n) => a * n + a.percent(19) - 0.99",
+        "Money f(Money a) => 2 * a",
+        "Bool f(Money a) => a > 0 and a != 9.99",
+        "Int f(Date a, Date b) => if a < b { a.days_until(b) } else { a.year }",
+        "Date! d = Date(2028, 2, 29)\nprint(\"{d.plus_days(1)}\")",
+        "Date?! d = Date.parse(\"2027-01-15\")\nprint(\"{d}\")",
+    ]);
+    rejects(&[
+        ("Money f(Money a, Float b) => a + b", "money is exact"),
+        ("Money f(Money a, Money b) => a * b", "`*` does not work"),
+        ("Money f(Money a) => a / 3", "cents over"),
+        ("Money f(Int a) => a", "expected `Money`"),
+        ("Date! d = Date(2027, 2, 29)\nprint(\"{d}\")", "no such date"),
+        ("Date d\nprint(\"{d}\")", "has no default"),
+        ("Bool f(Date a) => a > 0", "cannot be compared"),
+    ]);
 }
