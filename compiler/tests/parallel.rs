@@ -585,6 +585,72 @@ fn many_tasks_take_turns() {
 }
 
 #[test]
+fn functions_start_tasks_in_the_scope_of_their_caller() {
+    prints(
+        "Task<Int> double(Scope s, Int n) => s.spawn(() => n * 2)
+        void both(Scope inside, Int n, Sender<Int> to) {
+            _ = double(inside, n)
+            inside.start(() => to.send(double(inside, n).join()))
+        }
+        entity Counter {
+            Int n
+            void later(Scope s) { s.start(() => { n += 1 }) }
+        }
+        var! (to, from) = channel<Int>(capacity: 4)
+        var! c = Counter()
+        scope s {
+            print(\"{double(s, 4).join()}\")
+            both(s, 5, to)
+            c.later(s)
+            print(\"{c.n}\")
+        }
+        print(\"{from.receive() ?? 0} {c.n}\")",
+        "8\n0\n10 1",
+    );
+    // The tasks belong to the outer scope, so the inner one does not wait for them.
+    prints(
+        "void wait(Scope s, Receiver<Int> from) { s.start(() => print(\"got {from.receive() ?? 0}\")) }
+        var! (to, from) = channel<Int>(capacity: 1)
+        scope outer {
+            scope _inner { wait(outer, from) }
+            print(\"inner ended\")
+            to.send(3)
+        }",
+        "inner ended\ngot 3",
+    );
+    prints("trait Job { void run(Scope s) }\ndata Hello(String name): Job {\n void run(Scope s) { s.spawn(() => print(name)) }\n}\nvoid go(Job job, Scope s) { job.run(s) }\nscope s { go(Hello(\"a\"), s) }", "a");
+    prints("void go(Scope s) { s.spawn(() => print(\"a\")) }\nvar! f = go\nscope s { f(s) }", "a");
+    // Leaving the scope early cancels them.
+    prints(&format!("{ENDLESS}void go(Scope s) {{ s.spawn(endless) }}\nInt early() {{ scope s {{\n go(s)\n return 5 }} }}\nprint(\"{{early()}}\")"), "5");
+    stops("void go(Scope s) {\n Int[] few\n s.spawn(() => few[2])\n}\nscope s { go(s) }", "there is no element 2");
+
+    let only = "only a parameter of a function can be a `Scope`";
+    for (source, expected) in [
+        ("data Kept(Scope s)", only),
+        ("entity Kept { Scope? s }", only),
+        ("Scope find() { }", only),
+        ("void go(Scope[] all) { _ = all }", only),
+        ("void go(Scope? s) { _ = s }", only),
+        ("void go((Scope) => void f) { _ = f }", only),
+        ("void go(Mutex<Scope> s) { _ = s }", only),
+        ("var! s = Scope()", "write `scope s { ... }`"),
+        ("void go(Scope s) {}\ngo(5)", "expected `Scope`"),
+        ("void go(Scope s) { var! t = s\n _ = t }", "which can only start tasks"),
+        ("void go(Scope s) { s.spawn(() => { s.spawn(() => 1) }) }", "`s` cannot go to a parallel task"),
+        ("void go(Scope s) { s.spawn(() => 1) }\nscope s { s.spawn(() => go(s)) }", "`s` cannot go to a parallel task"),
+        ("void go<T>(T x) { _ = x }\nscope s { go(s) }", "which can only start tasks"),
+        ("pure void go(Scope s) { s.spawn(() => 1) }", "starts a parallel task"),
+        ("extern \"C\" { void go(Scope s) }", "`Scope`"),
+    ] {
+        rejects(source, expected);
+    }
+    for start in ["start", "spawn"] {
+        rejects(&format!("{FAILING}void go(Scope s) {{ s.{start}(() => try broken(\"a\")) }}"), "this task can fail with `Broken`, and `s` belongs to the caller");
+        prints(&format!("{FAILING}void go(Scope s) {{ s.{start}(() => {{ _ = broken(\"a\") catch _e {{ print(\"caught\")\n return }} }}) }}\nscope s {{ go(s) }}"), "caught");
+    }
+}
+
+#[test]
 fn start_takes_one_function() {
     rejects("scope s { s.start(5) }", "`start` takes one function without parameters");
     rejects("scope s { s.start(n => 5) }", "takes 1 value");

@@ -334,6 +334,9 @@ store Books version 3 {
   is expected.
 - A type parameter whose values go to other tasks is marked `T: Sendable`.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
+- A function can start tasks in its caller's scope: `void load_all(Scope s, String[] paths)`, called as `load_all(s, paths)`.
+  These tasks can go on after the function returns. They must handle their own errors, because an error would leave the
+  scope in the caller. Only a parameter can be a `Scope`, and a scope cannot go to a parallel task.
 - `task.join()` waits for a task and gives its result. It fails with the task's own errors, so it needs `try` or `catch`.
   In a scope, a failed task also cancels the code that waits for it, so to go on after an error, handle it inside the
   task. A task from `ui.start` cancels nobody when it fails, so there `catch` is enough. Joining a cancelled task is a bug

@@ -23,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
-const LATER_TYPES: &[&str] = &["Scope"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
@@ -703,9 +702,8 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer", "File", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Buffer", "File", "Scope", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
-            || LATER_TYPES.contains(&name)
     }
 
     /// The type that is declared with this name.
@@ -1116,13 +1114,24 @@ impl<'a> Checker<'a> {
             if out.iter().any(|p| p.name == param.name.text) {
                 self.error(param.name.span, format!("there are two {what}s named `{}`", param.name.text));
             }
-            let ty = self.resolve(&param.ty);
+            let ty = if what == "parameter" { self.parameter_type(&param.ty) } else { self.resolve(&param.ty) };
             out.push(ParamInfo { name: param.name.text.clone(), ty, has_default: param.default.is_some() });
         }
         out
     }
 
     // ------------------------------------------------------------ Looking up types
+
+    /// Only a parameter can be a scope, so that a scope cannot outlive its block unnoticed.
+    fn parameter_type(&mut self, ty: &Type) -> Ty {
+        match &ty.kind {
+            TypeKind::Named { path, args } if args.is_empty() && matches!(&path[..], [name] if name.text == "Scope") => {
+                self.notes.insert(ty.span, Ty::Scope);
+                Ty::Scope
+            }
+            _ => self.resolve(ty),
+        }
+    }
 
     fn resolve(&mut self, ty: &Type) -> Ty {
         let found = self.resolve_inner(ty);
@@ -1198,8 +1207,9 @@ impl<'a> Checker<'a> {
             }
             return Ty::Set(Box::new(ty));
         }
-        if LATER_TYPES.contains(&name.as_str()) {
-            return self.skip(&format!("`{name}`"));
+        if name == "Scope" {
+            self.error_help(span, "only a parameter of a function can be a `Scope`", "a scope ends with its block, so nothing can keep it");
+            return Ty::Unknown;
         }
         if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
@@ -1717,7 +1727,7 @@ impl<'a> Checker<'a> {
         self.body.generics.extend(generics.clone());
         let mut params = Vec::new();
         for p in &function.params {
-            let ty = self.resolve(&p.ty);
+            let ty = self.parameter_type(&p.ty);
             params.push(ParamInfo { name: p.name.text.clone(), ty, has_default: p.default.is_some() });
         }
         let result = match &function.result {
@@ -2868,7 +2878,14 @@ impl<'a> Checker<'a> {
                     Ty::Unknown
                 }
             },
-            ExprKind::Name(name) => self.name_value(name, span),
+            ExprKind::Name(name) => match self.local(name) {
+                Some(index) if expected == Some(&Ty::Scope) && self.body.locals[index].ty == Ty::Scope => {
+                    self.uses_local(index, span);
+                    self.body.locals[index].used = true;
+                    Ty::Scope
+                }
+                _ => self.name_value(name, span),
+            },
             ExprKind::Variant(_) => self.variant_value(expr, &[], expected),
             ExprKind::Call { function, args, .. } if matches!(function.kind, ExprKind::Variant(_)) => {
                 self.separate(|c| c.variant_value(function, args, expected))
@@ -3096,7 +3113,7 @@ impl<'a> Checker<'a> {
         if let Some(index) = self.local(name) {
             let present = self.body.present.contains(name);
             if self.body.locals[index].ty == Ty::Scope {
-                self.error_help(span, format!("`{name}` is a scope, which can only start tasks"), format!("write `{name}.spawn(() => ...)`"));
+                self.error_help(span, format!("`{name}` is a scope, which can only start tasks or go to a function that takes a `Scope`"), format!("write `{name}.spawn(() => ...)`"));
                 return Ty::Unknown;
             }
             self.uses_local(index, span);
@@ -3143,9 +3160,6 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         if self.names.types.contains_key(name) || self.is_builtin_type(name) {
-            if LATER_TYPES.contains(&name) {
-                return self.skip(&format!("`{name}`"));
-            }
             if self.names.types.get(name) == Some(&None) {
                 return Ty::Unknown;
             }
@@ -4169,10 +4183,6 @@ impl<'a> Checker<'a> {
 
     /// `Config(...)` or `UserId(5)`
     fn make_value(&mut self, name: &str, args: &[Arg], at: Span, span: Span) -> Ty {
-        if LATER_TYPES.contains(&name) {
-            self.quiet_args(args);
-            return self.skip(&format!("`{name}`"));
-        }
         if name == "Date" {
             let part = |name: &str| ParamInfo { name: name.into(), ty: Ty::Int, has_default: false };
             self.separate(|c| c.build("Date", vec![part("year"), part("month"), part("day")], args, span));
@@ -4196,6 +4206,7 @@ impl<'a> Checker<'a> {
                     "Set" => "write `[1, 2]` where a set is expected, or use `.to_set()` on a list",
                     "Task" => "start one in a `scope`, with `spawn`",
                     "Sender" | "Receiver" => "write `var! (sender, receiver) = channel<Int>(capacity: 16)`",
+                    "Scope" => "write `scope s { ... }`",
                     "File" => "open one with `fs.open`, `fs.create` or `fs.append`",
                     "Bytes" => "read them from a file with `fs.read_bytes`",
                     _ => "write the value itself, or use `parse`",

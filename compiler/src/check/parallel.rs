@@ -152,11 +152,12 @@ impl Checker<'_> {
     pub(super) fn scope_call(&mut self, scope: usize, name: &Name, args: &[Arg], span: Span) -> Ty {
         let scope_name = self.body.locals[scope].name.clone();
         self.uses_local(scope, span);
+        self.body.locals[scope].used = true;
         if name.text == "start" {
             self.impure(span, "starts a task".into());
             let ty = self.started_task(args, &format!("write a function here, as in `{scope_name}.start(load)`"), span);
             if let Ty::Task(_, fails) = &ty {
-                self.scope_fails(&scope_name, fails);
+                self.scope_fails(&scope_name, fails, span);
             }
             return ty;
         }
@@ -229,17 +230,22 @@ impl Checker<'_> {
         for fail in &fails {
             self.must_be_sendable(fail, "an error of this task cannot leave it", span);
         }
-        self.scope_fails(scope_name, &fails);
+        self.scope_fails(scope_name, &fails, span);
         Ty::Task(Box::new(result), fails)
     }
 
-    fn scope_fails(&mut self, scope: &str, fails: &[Ty]) {
+    /// Notes that tasks of a scope can fail with these errors.
+    fn scope_fails(&mut self, scope: &str, fails: &[Ty], span: Span) {
         if let Some((_, all)) = self.body.scopes.iter_mut().rev().find(|(n, _)| n == scope) {
             for fail in fails {
                 if !all.contains(fail) {
                     all.push(fail.clone());
                 }
             }
+        } else if fails.iter().any(|f| !f.is_unknown()) {
+            // The error would leave the scope, whose owner would not know of it.
+            let message = format!("this task can fail with `{}`, and `{scope}` belongs to the caller", self.show_all(fails));
+            self.error_help(span, message, "handle the error inside the task with `catch`");
         }
     }
 
