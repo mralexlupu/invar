@@ -1,0 +1,117 @@
+//! What a type is once names have been looked up.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ty {
+    Int,
+    /// `Int32`, `UInt8` and so on.
+    Sized(&'static str),
+    Float,
+    Bool,
+    Str,
+    Char,
+    Void,
+    List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
+    /// One entry of a map, with `key` and `value`.
+    Entry(Box<Ty>, Box<Ty>),
+    Optional(Box<Ty>),
+    Tuple(Vec<Ty>),
+    Func { params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
+    /// A declared type: an index into the checker's list.
+    Named(usize),
+    /// A type parameter such as `T`.
+    Param(String),
+    /// A caught error that may be any of several types.
+    Errors(Vec<Ty>),
+    /// The type of `none` before its context is known.
+    None,
+    /// Code that never produces a value, such as `return`.
+    Never,
+    /// Something wrong or not supported yet. It fits everywhere, so one problem is reported once.
+    Unknown,
+}
+
+/// Name, smallest and largest value.
+pub const SIZED: &[(&str, i128, i128)] = &[
+    ("Int8", i8::MIN as i128, i8::MAX as i128),
+    ("Int16", i16::MIN as i128, i16::MAX as i128),
+    ("Int32", i32::MIN as i128, i32::MAX as i128),
+    ("Int64", i64::MIN as i128, i64::MAX as i128),
+    ("UInt8", 0, u8::MAX as i128),
+    ("UInt16", 0, u16::MAX as i128),
+    ("UInt32", 0, u32::MAX as i128),
+    ("UInt64", 0, u64::MAX as i128),
+];
+
+impl Ty {
+    pub fn optional(self) -> Ty {
+        match self {
+            Ty::Optional(_) | Ty::None | Ty::Unknown => self,
+            Ty::Never => Ty::None,
+            _ => Ty::Optional(Box::new(self)),
+        }
+    }
+    /// `T` for `T?`; anything else is unchanged.
+    pub fn present(&self) -> &Ty {
+        if let Ty::Optional(inner) = self { inner } else { self }
+    }
+    pub fn is_optional(&self) -> bool {
+        matches!(self, Ty::Optional(_) | Ty::None)
+    }
+    pub fn is_whole(&self) -> bool {
+        matches!(self, Ty::Int | Ty::Sized(_))
+    }
+    pub fn is_number(&self) -> bool {
+        self.is_whole() || *self == Ty::Float
+    }
+    pub fn range(&self) -> Option<(i128, i128)> {
+        match self {
+            Ty::Int => Some((i64::MIN as i128, i64::MAX as i128)),
+            Ty::Sized(name) => SIZED.iter().find(|(n, ..)| n == name).map(|&(_, low, high)| (low, high)),
+            _ => None,
+        }
+    }
+    /// Whether `Type name` without a value is allowed.
+    pub fn has_default(&self) -> bool {
+        self.is_number()
+            || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Optional(_) | Ty::Unknown)
+    }
+    pub fn any(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
+        if test(self) {
+            return true;
+        }
+        match self {
+            Ty::List(a) | Ty::Optional(a) => a.any(test),
+            Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
+            Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
+            Ty::Func { params, result, fails } => {
+                params.iter().any(|t| t.any(test)) || result.any(test) || fails.iter().any(|t| t.any(test))
+            }
+            _ => false,
+        }
+    }
+    pub fn is_unknown(&self) -> bool {
+        self.any(&mut |t| *t == Ty::Unknown)
+    }
+    /// Replaces type parameters that have been worked out.
+    pub fn fill(&self, known: &Known) -> Ty {
+        let go = |t: &Ty| Box::new(t.fill(known));
+        let all = |ts: &[Ty]| ts.iter().map(|t| t.fill(known)).collect();
+        match self {
+            Ty::Param(name) => known.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Ty::List(a) => Ty::List(go(a)),
+            Ty::Optional(a) => a.fill(known).optional(),
+            Ty::Map(a, b) => Ty::Map(go(a), go(b)),
+            Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
+            Ty::Tuple(ts) => Ty::Tuple(all(ts)),
+            Ty::Errors(ts) => Ty::Errors(all(ts)),
+            Ty::Func { params, result, fails } => {
+                Ty::Func { params: all(params), result: go(result), fails: all(fails) }
+            }
+            _ => self.clone(),
+        }
+    }
+}
+
+/// Type parameters whose types have been worked out.
+pub type Known = std::collections::HashMap<String, Ty>;

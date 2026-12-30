@@ -1,7 +1,7 @@
 # Invar: draft specification 0.3
 
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
-The name is a working name until a trademark check is done. So far only the parser exists.
+The name is a working name until a trademark check is done. So far a parser and part of the type checker exist.
 
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
@@ -53,7 +53,8 @@ The name is a working name until a trademark check is done. So far only the pars
 - `!` belongs to the declaration, not the type. It fixes which value the name holds; an entity held by a constant can
   still change.
 - Parameters, loop names and `data` fields are always constant and take no `!`.
-- Shadowing is an error, including a local or parameter that hides a field. Unused names are errors.
+- Shadowing is an error, including a local or parameter that hides a field. Unused names are errors,
+  unless they start with `_`. Your own names may replace those of the standard library.
 - Ignoring a returned value is an error, except for a `Task` or the result of an action. Discard with `_ = f()`.
 
 ## 3. Types
@@ -99,6 +100,7 @@ The name is a working name until a trademark check is done. So far only the pars
 ### Collections
 - `T[]` is a list, `Map<K, V>` a map and `Set<T>` a set. All are immutable values.
   Literals: `[1, 2]`, `["a": 1]`, and `[]` or `[:]` when empty.
+- Collections cannot hold optionals. Leave missing values out instead.
 - Assigning through a variable replaces the value it holds: `counts[word] = 1`, `items += [item]`,
   `todo.done = true`. Lists and maps share structure internally, so this does not copy the whole collection.
 - `total += f()` calls `f` first and then reads `total`, so a change made while `f` was suspended is not lost.
@@ -132,11 +134,13 @@ cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means
 ### Purity
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
 entity state. `pub pure Money total(...)` promises purity to callers. Views and computed properties must be pure.
+A trait's function counts as impure unless the trait marks it `pure`.
 
 ## 5. Errors
 - `Config load(String path) fails IoError | JsonError`. Any `data` or `enum` value can be an error: `fail BadSize(3)`.
 - A call that can fail must be marked with `try` or handled with `catch`.
   - `try f()` passes the error to the caller. Error types combine; no conversion is needed.
+  - `try` covers a chain of calls, as in `try a().b()`, but not calls inside arguments or closures.
   - `f() catch fallback` supplies a value, or leaves with `return`, `fail`, `continue` or `break`.
   - `f() catch e { ... }` handles the error. The block leaves, or its last expression is the value.
 - An error that leaves a UI event handler goes to the window's `on_error`, which shows a dialog by default.

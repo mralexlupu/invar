@@ -14,26 +14,15 @@ const RESERVED: &[&str] = &[
 ];
 
 const MAX_DEPTH: usize = 200;
-const STACK_SIZE: usize = 256 * 1024 * 1024;
 
 pub fn parse(source: &str) -> (File, Vec<Diag>) {
-    // Nested code uses the stack, so parse on a thread with plenty of it.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn_scoped(scope, || {
-                let (tokens, diags) = lex(source);
-                let mut parser = Parser { tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false };
-                let file = parser.file();
-                let mut diags = parser.diags;
-                diags.sort_by_key(|d| d.span.start);
-                diags.dedup_by_key(|d| d.span.start);
-                (file, diags)
-            })
-            .expect("cannot start the parser thread")
-            .join()
-            .expect("the parser crashed; this is a bug in Invar")
-    })
+    let (tokens, diags) = lex(source);
+    let mut parser = Parser { tokens, pos: 0, diags, context: Context::default(), depth: 0, unclosed: false };
+    let file = parser.file();
+    let mut diags = parser.diags;
+    diags.sort_by_key(|d| d.span.start);
+    diags.dedup_by_key(|d| d.span.start);
+    (file, diags)
 }
 
 /// `Invoice` or `T`, but not `LIMIT` or `total`.

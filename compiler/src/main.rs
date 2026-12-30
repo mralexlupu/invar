@@ -25,9 +25,13 @@ fn check(files: &[String]) -> ExitCode {
                 continue;
             }
         };
-        let (_, errors) = invar::parse(&source);
+        let invar::check::Report { errors, skipped } = invar::check(&source);
+        if !skipped.is_empty() {
+            println!("{file}: only partly checked; not supported yet: {}", skipped.join(", "));
+        } else if errors.is_empty() {
+            println!("{file}: ok");
+        }
         if errors.is_empty() {
-            println!("{file}: syntax ok");
             continue;
         }
         for error in errors.iter().take(MAX_SHOWN) {

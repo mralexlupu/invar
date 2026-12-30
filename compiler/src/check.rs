@@ -1,0 +1,3251 @@
+//! The type checker. It covers variables, functions, optionals, errors, data, enums and traits.
+//! Entities, stores, views and parallel code are recorded as skipped, never silently accepted.
+
+use crate::ast::{Body as Body_, *};
+use crate::diag::{Diag, Span};
+use crate::patterns::{Pat, Shape, Shapes, uncovered};
+use crate::types::{Known, SIZED, Ty};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// Real parts of the language or library that the checker does not know yet.
+const LATER_TYPES: &[&str] =
+    &["Money", "Date", "Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic", "Id"];
+const LATER_NAMES: &[&str] = &["ui", "hash", "channel", "same"];
+const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open"];
+const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env")];
+
+pub struct Report {
+    pub errors: Vec<Diag>,
+    /// What was not checked, in the order it was met, without repeats.
+    pub skipped: Vec<String>,
+}
+
+pub fn check(file: &File) -> Report {
+    let mut checker = Checker::new();
+    checker.file(file);
+    let mut errors = checker.errors;
+    // A type may be looked up more than once, so drop repeats.
+    let mut seen = HashSet::new();
+    errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
+    errors.sort_by_key(|d| d.span.start);
+    Report { errors, skipped: checker.skipped }
+}
+
+fn prelude() -> &'static File {
+    static PRELUDE: OnceLock<File> = OnceLock::new();
+    PRELUDE.get_or_init(|| {
+        let (file, errors) = crate::parse(include_str!("prelude.invar"));
+        assert!(errors.is_empty(), "the prelude is broken: {errors:?}");
+        file
+    })
+}
+
+fn library(group: &str, name: &str) -> Option<&'static Function> {
+    prelude().items.iter().find_map(|item| match &item.kind {
+        ItemKind::Trait { name: n, functions } if n.text == group => functions.iter().find(|f| f.name.text == name),
+        _ => None,
+    })
+}
+
+fn has_attribute(function: &Function, name: &str) -> bool {
+    function.attributes.iter().any(|a| a.text == name)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Bound {
+    Eq,
+    Hash,
+    Ord,
+    Trait(usize),
+}
+
+type Generics = Vec<(String, Vec<Bound>)>;
+
+#[derive(Clone, Debug)]
+struct ParamInfo {
+    name: String,
+    ty: Ty,
+    has_default: bool,
+}
+
+/// What a caller needs to know about a function.
+#[derive(Clone, Debug)]
+struct Signature {
+    name: String,
+    generics: Generics,
+    params: Vec<ParamInfo>,
+    result: Ty,
+    fails: Vec<Ty>,
+    /// Library functions pass on the errors of closures given to them.
+    passes_errors: bool,
+}
+
+struct FunctionInfo<'a> {
+    decl: &'a Function,
+    public: bool,
+    owner: Option<Ty>,
+    foreign: bool,
+    /// Implements a trait, so its parameters are fixed and may go unused.
+    in_trait: bool,
+    signature: Option<Signature>,
+    /// Known before the body is checked, unlike the rest of an inferred signature.
+    params: Vec<ParamInfo>,
+    state: State,
+    /// Its place in the list of effects.
+    node: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Waiting,
+    Checking,
+    Done,
+}
+
+enum TypeKindInfo<'a> {
+    Data(Vec<ParamInfo>),
+    Enum(Vec<(String, Vec<ParamInfo>)>),
+    Distinct(Ty),
+    Trait(&'a [Function]),
+}
+
+struct TypeInfo<'a> {
+    name: String,
+    kind: TypeKindInfo<'a>,
+}
+
+struct Computed<'a> {
+    name: &'a Name,
+    ty: Ty,
+    value: &'a Expr,
+    node: usize,
+}
+
+/// Functions, computed properties and traits that belong to a type.
+struct Attached<'a> {
+    ty: Ty,
+    traits: Vec<(usize, Span)>,
+    computed: Vec<Computed<'a>>,
+    functions: Vec<usize>,
+}
+
+/// What a function changes or calls, for working out purity at the end.
+#[derive(Default)]
+struct Effects {
+    direct: Option<(Span, String)>,
+    calls: Vec<(usize, Span, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Variable,
+    Constant,
+    Parameter,
+    LoopName,
+}
+
+struct Local {
+    name: String,
+    ty: Ty,
+    kind: Kind,
+    span: Span,
+    used: bool,
+}
+
+/// Collects what `return` and `try` do in the function or closure being checked.
+#[derive(Default)]
+struct Exits {
+    expected: Option<Ty>,
+    seen: Option<Ty>,
+    /// Errors that may leave, when they are inferred.
+    fails: Vec<Ty>,
+    /// Errors that may leave, when they are stated.
+    allowed: Option<Vec<Ty>>,
+}
+
+/// The errors met inside a `try` or `catch`.
+#[derive(Default)]
+struct Sink {
+    fails: Vec<Ty>,
+    /// Something unknown was called, so it is unclear whether it can fail.
+    unknown: bool,
+}
+
+#[derive(Default)]
+struct Body {
+    locals: Vec<Local>,
+    /// Optional names known to hold a value here.
+    present: HashSet<String>,
+    /// Variables assigned inside a closure. They may change at any time, so they are never `present`.
+    unstable: HashSet<String>,
+    exits: Exits,
+    sink: Option<Sink>,
+    /// One entry per loop: whether it has a `break`.
+    loops: Vec<bool>,
+    /// True after code that always leaves, such as `return`.
+    left: bool,
+    this: Option<Ty>,
+    generics: Generics,
+    in_unsafe: bool,
+    /// These are the entry file's statements.
+    is_entry: bool,
+    node: usize,
+}
+
+struct Checker<'a> {
+    errors: Vec<Diag>,
+    skipped: Vec<String>,
+    types: Vec<TypeInfo<'a>>,
+    /// `None` marks a declared type that cannot be checked yet.
+    type_names: HashMap<String, Option<usize>>,
+    constants: HashMap<String, Ty>,
+    functions: Vec<FunctionInfo<'a>>,
+    function_names: HashMap<String, usize>,
+    /// Module names whose declaration was skipped.
+    skipped_names: HashSet<String>,
+    attached: Vec<Attached<'a>>,
+    effects: Vec<Effects>,
+    must_be_pure: Vec<(usize, Span, String)>,
+    /// Names declared by the entry file's statements, to explain why functions cannot see them.
+    top_names: HashSet<String>,
+    body: Body,
+}
+
+enum Found<'a> {
+    Value { ty: Ty, computed: bool },
+    Function(usize),
+    TraitFunction(&'a Function),
+    Library(&'static Function, Known),
+    Nothing,
+}
+
+impl<'a> Checker<'a> {
+    fn new() -> Self {
+        let mut checker = Checker {
+            errors: Vec::new(),
+            skipped: Vec::new(),
+            types: Vec::new(),
+            type_names: HashMap::new(),
+            constants: HashMap::new(),
+            functions: Vec::new(),
+            function_names: HashMap::new(),
+            skipped_names: HashSet::new(),
+            attached: Vec::new(),
+            effects: Vec::new(),
+            must_be_pure: Vec::new(),
+            top_names: HashSet::new(),
+            body: Body::default(),
+        };
+        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced"] {
+            let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
+            checker.types.push(TypeInfo { name: name.into(), kind: TypeKindInfo::Data(vec![message]) });
+            checker.type_names.insert(name.into(), Some(checker.types.len() - 1));
+        }
+        checker
+    }
+
+    fn error(&mut self, span: Span, message: impl Into<String>) {
+        self.errors.push(Diag::new(span, message));
+    }
+    fn error_help(&mut self, span: Span, message: impl Into<String>, help: impl Into<String>) {
+        self.errors.push(Diag::new(span, message).help(help));
+    }
+    fn skip(&mut self, what: &str) -> Ty {
+        if !self.skipped.iter().any(|s| s == what) {
+            self.skipped.push(what.into());
+        }
+        Ty::Unknown
+    }
+    fn node(&mut self) -> usize {
+        self.effects.push(Effects::default());
+        self.effects.len() - 1
+    }
+
+    // ------------------------------------------------------------ Writing types
+
+    fn show(&self, ty: &Ty) -> String {
+        let list = |ts: &[Ty], sep: &str| ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(sep);
+        match ty {
+            Ty::Int => "Int".into(),
+            Ty::Sized(name) => name.to_string(),
+            Ty::Float => "Float".into(),
+            Ty::Bool => "Bool".into(),
+            Ty::Str => "String".into(),
+            Ty::Char => "Char".into(),
+            Ty::Void => "void".into(),
+            Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", self.show(t)),
+            Ty::List(t) => format!("{}[]", self.show(t)),
+            Ty::Map(k, v) => format!("Map<{}, {}>", self.show(k), self.show(v)),
+            Ty::Entry(k, v) => format!("Entry<{}, {}>", self.show(k), self.show(v)),
+            Ty::Optional(t) => format!("{}?", self.show(t)),
+            Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
+            Ty::Func { params, result, fails } => {
+                let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
+                format!("({}) => {}{fails}", list(params, ", "), self.show(result))
+            }
+            Ty::Named(id) => self.types[*id].name.clone(),
+            Ty::Param(name) => name.clone(),
+            Ty::Errors(ts) => list(ts, " | "),
+            Ty::None => "none".into(),
+            Ty::Never => "nothing".into(),
+            Ty::Unknown => "unknown".into(),
+        }
+    }
+    fn show_all(&self, types: &[Ty]) -> String {
+        types.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(" | ")
+    }
+
+    // ------------------------------------------------------------ Declarations
+
+    fn file(&mut self, file: &'a File) {
+        for item in &file.items {
+            self.declare_type_name(item);
+        }
+        for item in &file.items {
+            self.declare_type(item);
+        }
+        for item in &file.items {
+            self.declare_values(item);
+        }
+        for item in &file.items {
+            if let ItemKind::Stmt(Stmt { kind: StmtKind::Declare { names, .. }, .. }) = &item.kind {
+                self.top_names.extend(names.iter().map(|n| n.text.clone()));
+            }
+        }
+        for id in 0..self.functions.len() {
+            self.complete(id);
+        }
+        self.check_traits();
+        self.check_computed();
+        for item in &file.items {
+            self.check_item(item);
+        }
+        self.check_entry(file);
+        self.check_purity();
+    }
+
+    fn declare_type_name(&mut self, item: &'a Item) {
+        let (name, kind) = match &item.kind {
+            ItemKind::Data(d) => (&d.name, Some(TypeKindInfo::Data(Vec::new()))),
+            ItemKind::Enum { name, .. } => (name, Some(TypeKindInfo::Enum(Vec::new()))),
+            ItemKind::Distinct { name, .. } => (name, Some(TypeKindInfo::Distinct(Ty::Unknown))),
+            ItemKind::Trait { name, functions } => (name, Some(TypeKindInfo::Trait(functions))),
+            ItemKind::Entity(d) => {
+                self.skip("entities");
+                (&d.name, None)
+            }
+            ItemKind::Store { name, .. } => {
+                self.skip("stores");
+                (name, None)
+            }
+            _ => return,
+        };
+        if self.is_builtin_type(&name.text) {
+            return self.error(name.span, format!("`{}` is already a built-in type", name.text));
+        }
+        let id = kind.map(|kind| {
+            self.types.push(TypeInfo { name: name.text.clone(), kind });
+            self.types.len() - 1
+        });
+        if self.type_names.insert(name.text.clone(), id).is_some() {
+            self.error(name.span, format!("there is already a type named `{}`", name.text));
+        }
+    }
+
+    fn is_builtin_type(&self, name: &str) -> bool {
+        ["Int", "Float", "Bool", "String", "Char", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
+            || SIZED.iter().any(|(n, ..)| *n == name)
+            || LATER_TYPES.contains(&name)
+    }
+
+    fn type_id(&self, name: &Name) -> Option<usize> {
+        self.type_names.get(&name.text).copied().flatten()
+    }
+
+    fn declare_type(&mut self, item: &'a Item) {
+        match &item.kind {
+            ItemKind::Data(decl) => {
+                let fields = self.params(&decl.header, "field");
+                let Some(id) = self.type_id(&decl.name) else { return };
+                self.types[id].kind = TypeKindInfo::Data(fields);
+                self.attach(Ty::Named(id), &decl.traits, &decl.members);
+            }
+            ItemKind::Enum { name, traits, variants, members } => {
+                let mut all: Vec<(String, Vec<ParamInfo>)> = Vec::new();
+                for variant in variants {
+                    if all.iter().any(|(n, _)| *n == variant.name.text) {
+                        self.error(variant.name.span, format!("`{}` is listed twice", variant.name.text));
+                    }
+                    let fields = self.params(&variant.fields, "field");
+                    all.push((variant.name.text.clone(), fields));
+                }
+                if all.is_empty() {
+                    self.error(name.span, "an enum needs at least one variant");
+                }
+                let Some(id) = self.type_id(name) else { return };
+                self.types[id].kind = TypeKindInfo::Enum(all);
+                self.attach(Ty::Named(id), traits, members);
+            }
+            ItemKind::Distinct { name, base } => {
+                let base = self.resolve(base);
+                if let Some(id) = self.type_id(name) {
+                    self.types[id].kind = TypeKindInfo::Distinct(base);
+                }
+            }
+            ItemKind::Extend { ty, traits, members } => {
+                let ty = self.resolve(ty);
+                self.attach(ty, traits, members);
+            }
+            _ => {}
+        }
+    }
+
+    fn attach(&mut self, ty: Ty, traits: &'a [Type], members: &'a [Member]) {
+        let mut attached = Attached { ty: ty.clone(), traits: Vec::new(), computed: Vec::new(), functions: Vec::new() };
+        for written in traits {
+            match self.resolve(written) {
+                Ty::Named(id) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => {
+                    attached.traits.push((id, written.span));
+                }
+                Ty::Unknown => {}
+                other => {
+                    let message = format!("`{}` is not a trait", self.show(&other));
+                    self.error(written.span, message);
+                }
+            }
+        }
+        let mut names: HashSet<&str> = HashSet::new();
+        if let Ty::Named(id) = ty
+            && let TypeKindInfo::Data(fields) = &self.types[id].kind
+        {
+            let taken: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+            for member in members {
+                if let MemberKind::Computed { name, .. } | MemberKind::Function(Function { name, .. }) = &member.kind
+                    && taken.contains(&name.text)
+                {
+                    self.error(name.span, format!("there is already a field named `{}`", name.text));
+                }
+            }
+        }
+        for member in members {
+            let name = match &member.kind {
+                MemberKind::Computed { ty, name, value } => {
+                    let (ty, node) = (self.resolve(ty), self.node());
+                    self.must_be_pure.push((node, name.span, format!("the computed property `{}`", name.text)));
+                    attached.computed.push(Computed { name, ty, value, node });
+                    name
+                }
+                MemberKind::Function(function) => {
+                    let id = self.add_function(function, member.public, Some(attached.ty.clone()), false);
+                    self.functions[id].in_trait = !traits.is_empty();
+                    attached.functions.push(id);
+                    &function.name
+                }
+                MemberKind::Field { name, .. } => {
+                    self.error_help(name.span, "only entities have fields in their body", "put it in the header");
+                    continue;
+                }
+                _ => {
+                    self.error(member.span, "this belongs in an entity or a store");
+                    continue;
+                }
+            };
+            if !names.insert(&name.text) {
+                self.error(name.span, format!("`{}` is declared twice", name.text));
+            }
+        }
+        self.attached.push(attached);
+    }
+
+    fn add_function(&mut self, decl: &'a Function, public: bool, owner: Option<Ty>, foreign: bool) -> usize {
+        let node = self.node();
+        if foreign {
+            self.effects[node].direct = Some((decl.name.span, "calls foreign code".into()));
+        }
+        if decl.pure {
+            self.must_be_pure.push((node, decl.name.span, format!("`{}`", decl.name.text)));
+        }
+        let state = State::Waiting;
+        self.functions.push(FunctionInfo { decl, public, owner, foreign, in_trait: false, signature: None, params: Vec::new(), state, node });
+        self.functions.len() - 1
+    }
+
+    fn declare_values(&mut self, item: &'a Item) {
+        let taken = |this: &mut Self, name: &Name| {
+            let known = this.constants.contains_key(&name.text) || this.function_names.contains_key(&name.text);
+            if known {
+                this.error(name.span, format!("`{}` is declared twice", name.text));
+            }
+        };
+        match &item.kind {
+            ItemKind::Const { ty, name, .. } => {
+                taken(self, name);
+                let ty = self.resolve(ty);
+                self.constants.insert(name.text.clone(), ty);
+            }
+            ItemKind::Function(function) => {
+                taken(self, &function.name);
+                let id = self.add_function(function, item.public, None, false);
+                self.function_names.insert(function.name.text.clone(), id);
+            }
+            ItemKind::Extern { functions, .. } => {
+                for function in functions {
+                    taken(self, &function.name);
+                    let id = self.add_function(function, item.public, None, true);
+                    self.function_names.insert(function.name.text.clone(), id);
+                }
+            }
+            ItemKind::Import(path) => {
+                self.skip("imports");
+                self.skipped_names.extend(path.last().map(|n| n.text.clone()));
+            }
+            ItemKind::View(view) => {
+                self.skip("views");
+                self.skipped_names.extend(view.name.iter().map(|n| n.text.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn params(&mut self, params: &'a [Param], what: &str) -> Vec<ParamInfo> {
+        let mut out: Vec<ParamInfo> = Vec::new();
+        for param in params {
+            if out.iter().any(|p| p.name == param.name.text) {
+                self.error(param.name.span, format!("there are two {what}s named `{}`", param.name.text));
+            }
+            let ty = self.resolve(&param.ty);
+            out.push(ParamInfo { name: param.name.text.clone(), ty, has_default: param.default.is_some() });
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ Looking up types
+
+    fn resolve(&mut self, ty: &Type) -> Ty {
+        match &ty.kind {
+            TypeKind::List(inner) => {
+                let element = self.element(inner, "a list");
+                Ty::List(Box::new(element))
+            }
+            TypeKind::Optional(inner) => self.resolve(inner).optional(),
+            TypeKind::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| self.resolve(t)).collect()),
+            TypeKind::Function { params, result, fails } => Ty::Func {
+                params: params.iter().map(|t| self.resolve(t)).collect(),
+                result: Box::new(match &**result {
+                    ResultType::Type(t) => self.resolve(t),
+                    _ => Ty::Void,
+                }),
+                fails: self.resolve_fails(fails),
+            },
+            TypeKind::Named { path, args } => self.resolve_name(path, args, ty.span),
+        }
+    }
+
+    /// Collections cannot hold optionals, so that "missing" always has one meaning.
+    fn element(&mut self, ty: &Type, what: &str) -> Ty {
+        let element = self.resolve(ty);
+        if element.is_optional() {
+            self.error_help(ty.span, format!("{what} cannot hold optional values"), "remove the `?`");
+        }
+        element.present().clone()
+    }
+
+    fn resolve_name(&mut self, path: &[Name], args: &[Type], span: Span) -> Ty {
+        let name = &path[path.len() - 1].text;
+        if path.len() > 1 {
+            return self.skip(if path[0].text == "ui" { "windows (`ui`)" } else { "types from other modules" });
+        }
+        if name == "Map" || name == "Entry" {
+            let [key, value] = args else {
+                self.error_help(span, format!("`{name}` needs a key and a value type"), "write `Map<String, Int>`");
+                return Ty::Unknown;
+            };
+            let key_type = self.element(key, "a map");
+            if !self.satisfies(&key_type, &Bound::Hash) {
+                let message = format!("`{}` cannot be the key of a map", self.show(&key_type));
+                self.error(key.span, message);
+            }
+            let value = self.element(value, "a map");
+            let (key, value) = (Box::new(key_type), Box::new(value));
+            return if name == "Map" { Ty::Map(key, value) } else { Ty::Entry(key, value) };
+        }
+        if LATER_TYPES.contains(&name.as_str()) {
+            return self.skip(&format!("`{name}`"));
+        }
+        if !args.is_empty() {
+            self.error(span, format!("`{name}` does not take types in `< >`"));
+        }
+        if self.body.generics.iter().any(|(n, _)| n == name) {
+            return Ty::Param(name.clone());
+        }
+        match name.as_str() {
+            "Int" => return Ty::Int,
+            "Float" => return Ty::Float,
+            "Bool" => return Ty::Bool,
+            "String" => return Ty::Str,
+            "Char" => return Ty::Char,
+            _ => {}
+        }
+        if let Some((sized, ..)) = SIZED.iter().find(|(n, ..)| n == name) {
+            return Ty::Sized(sized);
+        }
+        match self.type_names.get(name) {
+            Some(Some(id)) => Ty::Named(*id),
+            Some(None) => Ty::Unknown,
+            None => {
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Map"];
+                known.extend(self.type_names.keys().map(String::as_str));
+                let diag = Diag::new(span, format!("there is no type named `{name}`"));
+                self.errors.push(suggest(diag, name, known));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn resolve_fails(&mut self, fails: &[Type]) -> Vec<Ty> {
+        let mut out = Vec::new();
+        for written in fails {
+            let ty = self.resolve(written);
+            if !self.can_be_error(&ty) {
+                let message = format!("`{}` cannot be an error", self.show(&ty));
+                self.error_help(written.span, message, "use a `data` or `enum` type");
+            } else if !out.contains(&ty) {
+                out.push(ty);
+            }
+        }
+        out
+    }
+
+    fn can_be_error(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Named(id) => matches!(self.types[*id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_)),
+            Ty::Errors(_) | Ty::Unknown | Ty::Never => true,
+            _ => false,
+        }
+    }
+
+    fn generics(&mut self, generics: &[Generic]) -> Generics {
+        generics
+            .iter()
+            .map(|g| {
+                let bounds = g.bounds.iter().filter_map(|b| self.bound(b)).collect();
+                (g.name.text.clone(), bounds)
+            })
+            .collect()
+    }
+
+    fn bound(&mut self, ty: &Type) -> Option<Bound> {
+        if let TypeKind::Named { path, .. } = &ty.kind {
+            match path[0].text.as_str() {
+                "Eq" => return Some(Bound::Eq),
+                "Hash" => return Some(Bound::Hash),
+                "Ord" => return Some(Bound::Ord),
+                _ => {}
+            }
+        }
+        match self.resolve(ty) {
+            Ty::Named(id) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => Some(Bound::Trait(id)),
+            Ty::Unknown => None,
+            other => {
+                let message = format!("`{}` is not a trait", self.show(&other));
+                self.error(ty.span, message);
+                None
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Facts about types
+
+    fn satisfies(&self, ty: &Ty, bound: &Bound) -> bool {
+        self.satisfies_inner(ty, bound, &mut Vec::new())
+    }
+
+    fn satisfies_inner(&self, ty: &Ty, bound: &Bound, open: &mut Vec<usize>) -> bool {
+        if matches!(ty, Ty::Unknown | Ty::Never) {
+            return true;
+        }
+        if let Ty::Param(name) = ty {
+            let bounds = self.body.generics.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice());
+            return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| *b != Bound::Eq && !matches!(b, Bound::Trait(_)))));
+        }
+        match bound {
+            Bound::Trait(id) => {
+                *ty == Ty::Named(*id)
+                    || self.attached.iter().any(|a| a.ty == *ty && a.traits.iter().any(|(t, _)| t == id))
+            }
+            Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char),
+            Bound::Eq | Bound::Hash => {
+                let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
+                match ty {
+                    Ty::Float => *bound == Bound::Eq,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) => false,
+                    Ty::List(a) | Ty::Optional(a) => all(&[(**a).clone()]),
+                    Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
+                    Ty::Tuple(ts) => all(ts),
+                    Ty::Named(id) => {
+                        if open.contains(id) {
+                            return true;
+                        }
+                        let parts: Vec<Ty> = match &self.types[*id].kind {
+                            TypeKindInfo::Data(fields) => fields.iter().map(|f| f.ty.clone()).collect(),
+                            TypeKindInfo::Enum(all) => {
+                                all.iter().flat_map(|(_, fields)| fields.iter().map(|f| f.ty.clone())).collect()
+                            }
+                            TypeKindInfo::Distinct(base) => vec![base.clone()],
+                            TypeKindInfo::Trait(_) => return false,
+                        };
+                        open.push(*id);
+                        let result = parts.iter().all(|t| self.satisfies_inner(t, bound, open));
+                        open.pop();
+                        result
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    /// Whether a value of type `from` can be used where `to` is expected.
+    fn fits(&self, from: &Ty, to: &Ty) -> bool {
+        if from == to || from.is_unknown() || to.is_unknown() || *from == Ty::Never {
+            return true;
+        }
+        match (from, to) {
+            (Ty::None, Ty::Optional(_)) => true,
+            (Ty::Optional(from), Ty::Optional(to)) => self.fits(from, to),
+            (_, Ty::Optional(to)) => self.fits(from, to),
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.fits(a, b)),
+            (Ty::Func { params: a, result: ra, fails: fa }, Ty::Func { params: b, result: rb, fails: fb }) => {
+                a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
+            }
+            (_, Ty::Named(id)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
+                self.satisfies(from, &Bound::Trait(*id))
+            }
+            _ => false,
+        }
+    }
+
+    /// The single type that covers both, if there is one.
+    fn join(&self, a: &Ty, b: &Ty) -> Option<Ty> {
+        if *a == Ty::Never || *b == Ty::Never {
+            Some(if *a == Ty::Never { b.clone() } else { a.clone() })
+        } else if a.is_unknown() || b.is_unknown() {
+            Some(Ty::Unknown)
+        } else if self.fits(a, b) {
+            Some(b.clone())
+        } else if self.fits(b, a) {
+            Some(a.clone())
+        } else if *a == Ty::None || *b == Ty::None {
+            Some(if *a == Ty::None { b.clone() } else { a.clone() }.optional())
+        } else {
+            None
+        }
+    }
+
+    // ------------------------------------------------------------ Functions
+
+    /// Checks a function's body, once.
+    fn complete(&mut self, id: usize) {
+        if self.functions[id].state != State::Waiting {
+            return;
+        }
+        self.functions[id].state = State::Checking;
+        let (decl, owner, public) = (self.functions[id].decl, self.functions[id].owner.clone(), self.functions[id].public);
+        let node = self.functions[id].node;
+        if public && decl.result == ResultType::Inferred {
+            self.error_help(decl.name.span, "a `pub` function states its result", "replace `func` with the type, or `void`");
+        }
+        let outer = std::mem::replace(&mut self.body, Body { this: owner, node, ..Body::default() });
+        let generics = self.generics(&decl.generics);
+        self.body.generics = generics.clone();
+        let params = self.params(&decl.params, "parameter");
+        self.functions[id].params = params.clone();
+        let stated = match &decl.result {
+            ResultType::Inferred => None,
+            ResultType::Void => Some(Ty::Void),
+            ResultType::Type(t) => Some(self.resolve(t)),
+        };
+        let fails = self.resolve_fails(&decl.fails);
+        let name = decl.name.text.clone();
+        let mut signature = Signature {
+            name,
+            generics,
+            params: params.clone(),
+            result: stated.clone().unwrap_or(Ty::Unknown),
+            fails: fails.clone(),
+            passes_errors: false,
+        };
+        if stated.is_some() {
+            self.functions[id].signature = Some(signature.clone());
+        }
+        for (param, info) in decl.params.iter().zip(&params) {
+            if let Some(default) = &param.default {
+                self.check(default, &info.ty);
+            }
+        }
+        if let Some(body) = &decl.body {
+            let quiet = self.functions[id].in_trait;
+            for (param, info) in decl.params.iter().zip(params) {
+                self.declare(&param.name, info.ty, Kind::Parameter);
+                self.body.locals.last_mut().unwrap().used |= quiet;
+            }
+            let allowed = stated.is_some().then_some(fails);
+            self.body.exits = Exits { expected: stated.clone(), allowed, ..Exits::default() };
+            let (result, fails) = self.function_body(body, decl.name.span);
+            self.close_scope(0);
+            if stated.is_none() {
+                signature.result = result;
+                signature.fails = fails;
+            }
+        }
+        self.body = outer;
+        self.functions[id].signature = Some(signature);
+        self.functions[id].state = State::Done;
+    }
+
+    /// Checks the body of a function or closure. `self.body.exits` says what is expected.
+    fn function_body(&mut self, body: &Body_, name: Span) -> (Ty, Vec<Ty>) {
+        self.body.left = false;
+        match body {
+            Body_::Expr(value) => {
+                let expected = self.body.exits.expected.clone();
+                let ty = match &expected {
+                    Some(Ty::Void) => {
+                        self.expr(value, None);
+                        Ty::Void
+                    }
+                    Some(ty) => {
+                        self.check(value, ty);
+                        ty.clone()
+                    }
+                    None => self.expr(value, None),
+                };
+                (ty, std::mem::take(&mut self.body.exits.fails))
+            }
+            Body_::Block(block) => {
+                let mut closure_names = HashSet::new();
+                assigned_in_block(block, false, true, &mut closure_names);
+                self.body.unstable.extend(closure_names);
+                self.block(block);
+                let left = self.body.left;
+                let exits = &mut self.body.exits;
+                let fails = std::mem::take(&mut exits.fails);
+                let result = match (&exits.expected, exits.seen.take()) {
+                    (Some(ty), _) => ty.clone(),
+                    (None, Some(ty)) => ty,
+                    (None, None) => {
+                        return (if left { Ty::Never } else { Ty::Void }, fails);
+                    }
+                };
+                if !left && !matches!(result, Ty::Void | Ty::Unknown) {
+                    let message = format!("not every path returns a `{}`", self.show(&result));
+                    self.error_help(name, message, "add a `return` at the end");
+                }
+                (result, fails)
+            }
+        }
+    }
+
+    /// The signature of a function, working it out if it is inferred.
+    fn signature(&mut self, id: usize, span: Span) -> Signature {
+        if self.functions[id].signature.is_none() {
+            if self.functions[id].state == State::Checking {
+                let name = self.functions[id].decl.name.text.clone();
+                self.error_help(span, format!("`{name}` calls itself, so its result cannot be inferred"), "replace `func` with the return type");
+                let params = self.functions[id].params.clone();
+                return Signature { name, generics: Vec::new(), params, result: Ty::Unknown, fails: Vec::new(), passes_errors: false };
+            }
+            self.complete(id);
+        }
+        self.functions[id].signature.clone().expect("completed above")
+    }
+
+    /// The signature of a function that has no body, from a trait or the library.
+    fn bare_signature(&mut self, function: &Function, library: bool) -> Signature {
+        let outer = self.body.generics.clone();
+        if library {
+            // The parameters of the receiving type, such as `T` of a list.
+            self.body.generics.clear();
+            self.body.generics.extend(["T", "K", "V"].map(|n| (n.to_string(), vec![Bound::Hash])));
+        }
+        let generics = self.generics(&function.generics);
+        self.body.generics.extend(generics.clone());
+        let mut params = Vec::new();
+        for p in &function.params {
+            let ty = self.resolve(&p.ty);
+            params.push(ParamInfo { name: p.name.text.clone(), ty, has_default: p.default.is_some() });
+        }
+        let result = match &function.result {
+            ResultType::Type(t) => self.resolve(t),
+            _ => Ty::Void,
+        };
+        let fails = self.resolve_fails(&function.fails);
+        self.body.generics = outer;
+        Signature { name: function.name.text.clone(), generics, params, result, fails, passes_errors: library }
+    }
+
+    fn check_traits(&mut self) {
+        for i in 0..self.attached.len() {
+            let ty = self.attached[i].ty.clone();
+            for (id, span) in self.attached[i].traits.clone() {
+                let TypeKindInfo::Trait(wanted) = self.types[id].kind else { continue };
+                for function in wanted {
+                    let found = self.attached[i]
+                        .functions
+                        .iter()
+                        .copied()
+                        .find(|f| self.functions[*f].decl.name.text == function.name.text);
+                    let (type_name, trait_name) = (self.show(&ty), self.types[id].name.clone());
+                    let Some(found) = found else {
+                        let help = format!("add `{}`", self.write_signature(function));
+                        self.error_help(
+                            span,
+                            format!("`{type_name}` has no `{}`, which `{trait_name}` needs", function.name.text),
+                            help,
+                        );
+                        continue;
+                    };
+                    let want = self.bare_signature(function, false);
+                    let have = self.signature(found, span);
+                    let types = |s: &Signature| s.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
+                    let same = types(&want) == types(&have)
+                        && self.fits(&have.result, &want.result)
+                        && have.fails.iter().all(|f| want.fails.contains(f));
+                    let unclear = want.result.is_unknown() || have.result.is_unknown();
+                    if !same && !unclear {
+                        let at = self.functions[found].decl.name.span;
+                        let help = format!("write `{}`", self.write_signature(function));
+                        self.error_help(at, format!("`{}` does not match `{trait_name}`", have.name), help);
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_signature(&mut self, function: &Function) -> String {
+        let signature = self.bare_signature(function, false);
+        let params: Vec<String> =
+            signature.params.iter().map(|p| format!("{} {}", self.show(&p.ty), p.name)).collect();
+        let fails = match signature.fails.as_slice() {
+            [] => String::new(),
+            fails => format!(" fails {}", self.show_all(fails)),
+        };
+        format!("{} {}({}){fails}", self.show(&signature.result), signature.name, params.join(", "))
+    }
+
+    fn check_computed(&mut self) {
+        for i in 0..self.attached.len() {
+            for j in 0..self.attached[i].computed.len() {
+                let owner = self.attached[i].ty.clone();
+                let Computed { ty, value, node, .. } = &self.attached[i].computed[j];
+                let (ty, value, node) = (ty.clone(), *value, *node);
+                self.fresh_body(node, Some(owner), Some(Vec::new()), |c| c.check(value, &ty));
+            }
+        }
+    }
+
+    /// Checks code that is not a function, such as a test. `allowed` lists the errors that may leave it.
+    fn fresh_body(&mut self, node: usize, this: Option<Ty>, allowed: Option<Vec<Ty>>, run: impl FnOnce(&mut Self)) {
+        let exits = Exits { expected: Some(Ty::Void), allowed, ..Exits::default() };
+        let outer = std::mem::replace(&mut self.body, Body { this, node, exits, ..Body::default() });
+        run(self);
+        self.close_scope(0);
+        self.body = outer;
+    }
+
+    fn check_item(&mut self, item: &'a Item) {
+        let node = self.node();
+        match &item.kind {
+            ItemKind::Const { ty, value, .. } => {
+                let ty = self.resolve(ty);
+                self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
+            }
+            ItemKind::Data(TypeDecl { header, .. }) => self.check_defaults(node, header),
+            ItemKind::Enum { variants, .. } => {
+                for variant in variants {
+                    self.check_defaults(node, &variant.fields);
+                }
+            }
+            ItemKind::Trait { functions, .. } => {
+                for function in functions {
+                    if function.result == ResultType::Inferred {
+                        self.error_help(function.name.span, "a trait function states its result", "replace `func` with the type, or `void`");
+                    }
+                    self.bare_signature(function, false);
+                }
+            }
+            ItemKind::Test { inputs, body, .. } => self.fresh_body(node, None, None, |c| {
+                for (input, info) in inputs.iter().zip(c.params(inputs, "input")) {
+                    c.declare(&input.name, info.ty, Kind::Parameter);
+                }
+                c.function_body_of(body);
+            }),
+            _ => {}
+        }
+    }
+
+    fn function_body_of(&mut self, block: &Block) {
+        assigned_in_block(block, false, true, &mut self.body.unstable);
+        self.block(block);
+    }
+
+    fn check_defaults(&mut self, node: usize, params: &'a [Param]) {
+        for param in params {
+            if let Some(default) = &param.default {
+                let ty = self.resolve(&param.ty);
+                self.fresh_body(node, None, Some(Vec::new()), |c| c.check(default, &ty));
+            }
+        }
+    }
+
+    /// The entry file's statements run as one body, from top to bottom.
+    fn check_entry(&mut self, file: &'a File) {
+        let node = self.node();
+        let statements = || {
+            file.items.iter().filter_map(|item| match &item.kind {
+                ItemKind::Stmt(stmt) => Some(stmt),
+                _ => None,
+            })
+        };
+        self.fresh_body(node, None, None, |c| {
+            c.body.is_entry = true;
+            for stmt in statements() {
+                assigned_in_stmt(stmt, false, true, &mut c.body.unstable);
+            }
+            for stmt in statements() {
+                c.stmt(stmt);
+            }
+        });
+    }
+
+    fn check_purity(&mut self) {
+        // Follow calls from each impure function back to its callers.
+        loop {
+            let mut found = Vec::new();
+            for (i, effects) in self.effects.iter().enumerate() {
+                if effects.direct.is_none()
+                    && let Some((_, span, name)) =
+                        effects.calls.iter().find(|(node, ..)| self.effects[*node].direct.is_some())
+                {
+                    found.push((i, *span, format!("calls `{name}`, which is not pure")));
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            for (i, span, why) in found {
+                self.effects[i].direct = Some((span, why));
+            }
+        }
+        for (node, span, what) in std::mem::take(&mut self.must_be_pure) {
+            if let Some((_, why)) = &self.effects[node].direct {
+                let message = format!("{what} must be pure, but it {why}");
+                self.error(span, message);
+            }
+        }
+    }
+
+    fn impure(&mut self, span: Span, why: String) {
+        self.effects[self.body.node].direct.get_or_insert((span, why));
+    }
+
+    // ------------------------------------------------------------ Names
+
+    fn local(&self, name: &str) -> Option<usize> {
+        self.body.locals.iter().rposition(|l| l.name == name)
+    }
+
+    fn declare(&mut self, name: &Name, ty: Ty, kind: Kind) {
+        let count = self.errors.len();
+        if name.text != "_" {
+            let hides_member = self.body.this.clone().is_some_and(|this| {
+                !matches!(self.member(&this, &name.text), Found::Nothing | Found::Library(..))
+            });
+            if self.local(&name.text).is_some() {
+                self.error_help(name.span, format!("`{}` already exists here", name.text), "choose another name");
+            } else if hides_member {
+                self.error_help(name.span, format!("`{}` would hide a member with the same name", name.text), "choose another name");
+            } else if self.function_names.contains_key(&name.text) {
+                self.error_help(name.span, format!("`{}` would hide the function with the same name", name.text), "choose another name");
+            }
+        }
+        self.body.present.remove(&name.text);
+        let used = name.text.starts_with('_') || self.errors.len() > count;
+        self.body.locals.push(Local { name: name.text.clone(), ty, kind, span: name.span, used });
+    }
+
+    fn close_scope(&mut self, size: usize) {
+        for local in self.body.locals.split_off(size) {
+            self.body.present.remove(&local.name);
+            if !local.used {
+                let help = "remove it, or start its name with `_`";
+                self.error_help(local.span, format!("`{}` is never used", local.name), help);
+            }
+        }
+    }
+
+    fn scoped<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let size = self.body.locals.len();
+        let result = run(self);
+        self.close_scope(size);
+        result
+    }
+
+    /// Runs code that may not happen, so what it learns does not count afterwards.
+    fn maybe<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let (left, present) = (self.body.left, self.body.present.clone());
+        let result = run(self);
+        self.body.left = left;
+        // Something it assigned may be `none` now.
+        self.body.present = present.intersection(&self.body.present).cloned().collect();
+        result
+    }
+
+    /// Whether checks against `none` can be remembered for this name.
+    fn is_stable(&self, name: &str) -> bool {
+        match self.local(name) {
+            Some(_) => !self.body.unstable.contains(name),
+            None => matches!(self.body.this, Some(Ty::Named(_))) || self.constants.contains_key(name),
+        }
+    }
+
+    /// Names that hold a value when the condition is true, and when it is false.
+    fn learn(&self, condition: &Expr) -> (HashSet<String>, HashSet<String>) {
+        let none = || (HashSet::new(), HashSet::new());
+        match &condition.kind {
+            ExprKind::Unary { op: UnaryOp::Not, value } => {
+                let (yes, no) = self.learn(value);
+                (no, yes)
+            }
+            ExprKind::Binary { op: BinaryOp::And, left, right } => {
+                let ((ay, an), (by, bn)) = (self.learn(left), self.learn(right));
+                (&ay | &by, &an & &bn)
+            }
+            ExprKind::Binary { op: BinaryOp::Or, left, right } => {
+                let ((ay, an), (by, bn)) = (self.learn(left), self.learn(right));
+                (&ay & &by, &an | &bn)
+            }
+            ExprKind::Binary { op: op @ (BinaryOp::Equal | BinaryOp::NotEqual), left, right } => {
+                let name = match (&left.kind, &right.kind) {
+                    (ExprKind::Name(name), ExprKind::None) | (ExprKind::None, ExprKind::Name(name)) => name,
+                    _ => return none(),
+                };
+                if !self.is_stable(name) {
+                    return none();
+                }
+                let known = HashSet::from([name.clone()]);
+                if *op == BinaryOp::NotEqual { (known, HashSet::new()) } else { (HashSet::new(), known) }
+            }
+            _ => none(),
+        }
+    }
+
+    // ------------------------------------------------------------ Statements
+
+    fn block(&mut self, block: &Block) {
+        self.scoped(|c| {
+            for stmt in &block.stmts {
+                c.stmt(stmt);
+            }
+        });
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Declare { ty, constant, names, value } => self.declaration(ty, *constant, names, value),
+            StmtKind::Use { name, value } => {
+                self.skip("`use`");
+                self.quietly(value);
+                self.declare(name, Ty::Unknown, Kind::Constant);
+                self.body.locals.last_mut().unwrap().used = true;
+            }
+            StmtKind::Assign { place, op, value } => self.assign(place, *op, value),
+            StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body),
+            StmtKind::While { condition, body } => {
+                self.forget_assigned(body);
+                self.check(condition, &Ty::Bool);
+                let (yes, no) = self.learn(condition);
+                self.body.loops.push(false);
+                self.maybe(|c| {
+                    c.body.present.extend(yes);
+                    c.block(body);
+                });
+                let has_break = self.body.loops.pop() == Some(true);
+                if !has_break {
+                    self.body.present.extend(no);
+                    self.body.left |= matches!(condition.kind, ExprKind::Bool(true));
+                }
+            }
+            StmtKind::Scope { name, body } => {
+                self.skip("parallel code");
+                self.scoped(|c| {
+                    c.declare(name, Ty::Unknown, Kind::Constant);
+                    c.body.locals.last_mut().unwrap().used = true;
+                    c.block(body);
+                });
+            }
+            StmtKind::Defer(body) => self.maybe(|c| match body {
+                Body_::Block(block) => c.block(block),
+                Body_::Expr(value) => {
+                    c.expr(value, None);
+                }
+            }),
+            StmtKind::Assert { value, fails: None } => {
+                self.check(value, &Ty::Bool);
+                let (yes, _) = self.learn(value);
+                self.body.present.extend(yes);
+            }
+            StmtKind::Assert { value, fails: Some(wanted) } => {
+                let wanted_type = self.resolve(wanted);
+                let (_, sink) = self.collect(|c| c.expr(value, None));
+                if !sink.unknown && !sink.fails.contains(&wanted_type) && wanted_type != Ty::Unknown {
+                    let message = format!("this never fails with `{}`", self.show(&wanted_type));
+                    self.error(wanted.span, message);
+                }
+            }
+            StmtKind::Widget { .. } => {
+                self.skip("views");
+            }
+            StmtKind::Expr(expr) => self.expr_stmt(expr),
+        }
+    }
+
+    /// Checks code whose surroundings are not supported yet, for the names it uses.
+    fn quietly(&mut self, expr: &Expr) {
+        let (_, _) = self.collect(|c| c.expr(expr, None));
+    }
+
+    fn declaration(&mut self, ty: &Option<Type>, constant: bool, names: &[Name], value: &Option<Expr>) {
+        let kind = if constant { Kind::Constant } else { Kind::Variable };
+        if let Some(written) = ty {
+            let ty = self.resolve(written);
+            match value {
+                Some(value) => self.check(value, &ty),
+                None if !ty.has_default() => {
+                    let message = format!("`{}` has no default, so `{}` needs a value", self.show(&ty), names[0].text);
+                    self.error_help(names[0].span, message, "add `= ...`");
+                }
+                None => {}
+            }
+            return self.declare(&names[0], ty, kind);
+        }
+        let Some(value) = value else { return };
+        let mut ty = self.expr(value, None);
+        let problem = match ty {
+            Ty::None => Some("`none` alone does not say what type this is"),
+            Ty::Void => Some("this call returns nothing"),
+            Ty::Never => Some("this never produces a value"),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            self.error_help(value.span, problem, format!("state the type, as in `Int? {} = none`", names[0].text));
+            ty = Ty::Unknown;
+        }
+        if names.len() == 1 {
+            return self.declare(&names[0], ty, kind);
+        }
+        let parts = match &ty {
+            Ty::Tuple(parts) if parts.len() == names.len() => parts.clone(),
+            Ty::Unknown => vec![Ty::Unknown; names.len()],
+            _ => {
+                let message = format!("this is `{}`, not {} values", self.show(&ty), names.len());
+                self.error(value.span, message);
+                vec![Ty::Unknown; names.len()]
+            }
+        };
+        for (name, ty) in names.iter().zip(parts) {
+            self.declare(name, ty, kind);
+        }
+    }
+
+    fn forget_assigned(&mut self, body: &Block) {
+        let mut names = HashSet::new();
+        assigned_in_block(body, true, true, &mut names);
+        self.body.present.retain(|n| !names.contains(n));
+    }
+
+    fn for_loop(&mut self, variable: bool, pattern: &Pattern, items: &Expr, body: &Block) {
+        let ty = self.expr(items, None);
+        let element = match &ty {
+            Ty::List(element) => (**element).clone(),
+            Ty::Unknown | Ty::Never => Ty::Unknown,
+            _ => {
+                let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
+                self.errors.push(match ty {
+                    Ty::Map(..) => diag.help("use `.entries()`, `.keys()` or `.values()`"),
+                    Ty::Optional(_) => diag.help("it may be `none`; add `?? []`"),
+                    _ => diag.help("a list is needed"),
+                });
+                Ty::Unknown
+            }
+        };
+        if variable && ty != Ty::Unknown {
+            self.place(items);
+        }
+        self.forget_assigned(body);
+        self.body.loops.push(false);
+        self.maybe(|c| {
+            c.scoped(|c| {
+                let kind = if variable { Kind::Variable } else { Kind::LoopName };
+                let size = c.body.locals.len();
+                let pat = c.pattern(pattern, &element, kind);
+                if variable {
+                    // Assigning to it changes the list, so that counts as using it.
+                    c.body.locals[size..].iter_mut().for_each(|l| l.used = true);
+                }
+                if let Some(missing) = uncovered(c, &[vec![pat]], &[Pat::Any], &[element]) {
+                    c.error(pattern.span, format!("this does not cover `{}`", missing[0]));
+                }
+                c.block(body);
+            });
+        });
+        self.body.loops.pop();
+    }
+
+    fn assign(&mut self, place: &Expr, op: AssignOp, value: &Expr) {
+        if let ExprKind::Name(name) = &place.kind {
+            if name == "_" {
+                self.expr(value, None);
+                return;
+            }
+            let known = self.local(name).is_some()
+                || self.constants.contains_key(name)
+                || self.body.this.clone().is_some_and(|t| !matches!(self.member(&t, name), Found::Nothing));
+            if !known {
+                self.expr(value, None);
+                let help = format!("declare it with `var {name} = ...`, or `var! {name} = ...` for a constant");
+                return self.error_help(place.span, format!("there is no variable named `{name}`"), help);
+            }
+        }
+        let Some(ty) = self.place(place) else {
+            self.expr(value, None);
+            return;
+        };
+        let new = if op == AssignOp::Set {
+            self.check_type(value, &ty)
+        } else {
+            let op = match op {
+                AssignOp::Add => BinaryOp::Add,
+                AssignOp::Sub => BinaryOp::Sub,
+                AssignOp::Mul => BinaryOp::Mul,
+                _ => BinaryOp::Div,
+            };
+            let current = match &place.kind {
+                ExprKind::Name(name) if self.body.present.contains(name) => ty.present().clone(),
+                ExprKind::Index { object, .. } if matches!(self.silent(object), Ty::Map(..)) => ty.clone().optional(),
+                _ => ty.clone(),
+            };
+            let right = self.expr(value, Some(current.present()));
+            self.arithmetic(op, &current, &right, place.span, value.span)
+        };
+        if let ExprKind::Name(name) = &place.kind {
+            if new.is_optional() || !ty.is_optional() || !self.is_stable(name) {
+                self.body.present.remove(name);
+            } else {
+                self.body.present.insert(name.clone());
+            }
+        }
+    }
+
+    /// Checks that something can be assigned, and returns its type.
+    fn place(&mut self, place: &Expr) -> Option<Ty> {
+        match &place.kind {
+            ExprKind::Name(name) => {
+                let Some(index) = self.local(name) else {
+                    let what = if self.constants.contains_key(name) { "a constant" } else { "part of a value that never changes" };
+                    let help = if self.body.this.is_some() { "return a changed copy with `self with { ... }`" } else { "use a variable" };
+                    self.error_help(place.span, format!("`{name}` is {what}"), help);
+                    return None;
+                };
+                let local = &self.body.locals[index];
+                let (kind, ty, ty_name) = (local.kind, local.ty.clone(), self.show(&local.ty));
+                match kind {
+                    Kind::Variable => return Some(ty),
+                    Kind::Constant => {
+                        let help = "remove the `!` where it is declared";
+                        self.error_help(place.span, format!("`{name}` is a constant"), help);
+                    }
+                    Kind::Parameter => {
+                        let help = format!("copy it into a variable, as in `{ty_name} current = {name}`");
+                        self.error_help(place.span, format!("`{name}` is a parameter, and those are constant"), help);
+                    }
+                    Kind::LoopName => {
+                        let help = format!("write `for var {name}` to change the list's elements");
+                        self.error_help(place.span, format!("`{name}` is constant in this loop"), help);
+                    }
+                }
+                None
+            }
+            ExprKind::Member { object, name, .. } => {
+                let ty = self.place(object)?;
+                match self.member(&ty, &name.text) {
+                    _ if ty == Ty::Unknown => Some(Ty::Unknown),
+                    Found::Value { ty, computed: false } => Some(ty),
+                    Found::Value { .. } => {
+                        self.error(place.span, format!("`{}` is computed, so it cannot be assigned", name.text));
+                        None
+                    }
+                    _ => {
+                        self.no_member(&ty, name);
+                        None
+                    }
+                }
+            }
+            ExprKind::Index { object, index } => match self.place(object)? {
+                Ty::Map(key, value) => {
+                    self.check(index, &key);
+                    Some(*value)
+                }
+                Ty::List(element) => {
+                    self.check(index, &Ty::Int);
+                    Some(*element)
+                }
+                Ty::Unknown => {
+                    self.expr(index, None);
+                    Some(Ty::Unknown)
+                }
+                other => {
+                    let message = format!("`{}` has no elements to assign", self.show(&other));
+                    self.error(place.span, message);
+                    None
+                }
+            },
+            _ => {
+                self.error(place.span, "only a variable, a field or an element can be assigned");
+                None
+            }
+        }
+    }
+
+    /// The type of something already checked, without reporting its mistakes twice.
+    fn silent(&mut self, expr: &Expr) -> Ty {
+        let count = self.errors.len();
+        let ty = self.expr(expr, None);
+        self.errors.truncate(count);
+        ty
+    }
+
+    fn expr_stmt(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::If { condition, then, otherwise } => {
+                self.branches(condition, |c| c.block(then), |c| {
+                    if let Some(otherwise) = otherwise {
+                        c.expr_stmt(otherwise);
+                    }
+                });
+            }
+            ExprKind::Match { value, arms } => {
+                self.match_arms(value, arms, expr.span, |c, body| {
+                    c.expr_stmt(body);
+                    Ty::Void
+                });
+            }
+            ExprKind::Block(block) => self.block(block),
+            ExprKind::Return(_) | ExprKind::Fail(_) | ExprKind::Break | ExprKind::Continue => {
+                self.expr(expr, None);
+                self.body.left = true;
+            }
+            _ => {
+                let count = self.errors.len();
+                let ty = self.expr(expr, None);
+                let reported = self.errors[count..].iter().any(|e| e.span == expr.span);
+                if !reported && !matches!(ty, Ty::Void | Ty::Never | Ty::Unknown) {
+                    let message = format!("this `{}` is not used", self.show(&ty));
+                    self.error_help(expr.span, message, "use it, or discard it with `_ = ...`");
+                }
+            }
+        }
+    }
+
+    /// Checks both sides of a condition, and keeps what is true after either.
+    fn branches<T>(&mut self, condition: &Expr, yes: impl FnOnce(&mut Self) -> T, no: impl FnOnce(&mut Self) -> T) -> (T, T) {
+        self.check(condition, &Ty::Bool);
+        let (when_true, when_false) = self.learn(condition);
+        let (left, present) = (self.body.left, self.body.present.clone());
+        self.body.left = false;
+        self.body.present.extend(when_true);
+        let first = yes(self);
+        let (first_left, first_present) = (self.body.left, std::mem::replace(&mut self.body.present, present));
+        self.body.left = false;
+        self.body.present.extend(when_false);
+        let second = no(self);
+        let second_left = self.body.left;
+        if second_left {
+            self.body.present = first_present;
+        } else if !first_left {
+            self.body.present = &self.body.present & &first_present;
+        }
+        self.body.left = left || (first_left && second_left);
+        (first, second)
+    }
+
+    // ------------------------------------------------------------ Matching
+
+    fn match_arms(&mut self, value: &Expr, arms: &[Arm], span: Span, mut run: impl FnMut(&mut Self, &Expr) -> Ty) -> Vec<(Ty, Span)> {
+        let ty = self.expr(value, None);
+        let (left, before) = (self.body.left, self.body.present.clone());
+        let mut rows: Vec<Vec<Pat>> = Vec::new();
+        let mut results = Vec::new();
+        let mut after: Option<HashSet<String>> = None;
+        for arm in arms {
+            self.body.left = false;
+            self.body.present = before.clone();
+            // Once `none` is covered, a plain name holds a value.
+            let none_covered = ty.is_optional()
+                && rows.iter().any(|r| matches!(r[0], Pat::Any | Pat::Shape(Shape::None, _)));
+            let seen = if none_covered { ty.present().clone() } else { ty.clone() };
+            let size = self.body.locals.len();
+            let mut pat = self.pattern(&arm.pattern, &seen, Kind::Constant);
+            if none_covered && !matches!(pat, Pat::Any) {
+                pat = Pat::Shape(Shape::Present, vec![pat]);
+            }
+            if !ty.is_unknown() && uncovered(self, &rows, std::slice::from_ref(&pat), std::slice::from_ref(&ty)).is_none() {
+                self.error(arm.pattern.span, "earlier cases already cover this one");
+            }
+            if let Some(guard) = &arm.guard {
+                self.check(guard, &Ty::Bool);
+                let (yes, _) = self.learn(guard);
+                self.body.present.extend(yes);
+            } else {
+                rows.push(vec![pat]);
+            }
+            let result = run(self, &arm.body);
+            results.push((result, arm.body.span));
+            self.close_scope(size);
+            if !self.body.left {
+                let present = std::mem::take(&mut self.body.present);
+                after = Some(after.map_or(present.clone(), |a| &a & &present));
+            }
+        }
+        if !ty.is_unknown()
+            && let Some(missing) = uncovered(self, &rows, &[Pat::Any], &[ty])
+        {
+            let start = Span::new(span.start, span.start + "match".len());
+            self.error_help(start, format!("this does not cover `{}`", missing[0]), "add a case for it, or `_` for everything else");
+        }
+        self.body.left = left || after.is_none();
+        self.body.present = after.unwrap_or(before);
+        results
+    }
+
+    fn pattern(&mut self, pattern: &Pattern, ty: &Ty, kind: Kind) -> Pat {
+        // Anything but a name or `_` looks inside an optional.
+        if let Ty::Optional(inner) = ty {
+            match &pattern.kind {
+                PatternKind::Any | PatternKind::Name(_) => {}
+                PatternKind::Literal(value) if value.kind == ExprKind::None => return Pat::Shape(Shape::None, vec![]),
+                _ => return Pat::Shape(Shape::Present, vec![self.pattern(pattern, inner, kind)]),
+            }
+        }
+        match &pattern.kind {
+            PatternKind::Any => Pat::Any,
+            PatternKind::Name(name) => {
+                self.declare(&Name { text: name.clone(), span: pattern.span }, ty.clone(), kind);
+                Pat::Any
+            }
+            PatternKind::Tuple(parts) => {
+                let types = match ty {
+                    Ty::Tuple(types) if types.len() == parts.len() => types.clone(),
+                    _ => {
+                        if *ty != Ty::Unknown {
+                            let message = format!("this is `{}`, not {} values", self.show(ty), parts.len());
+                            self.error(pattern.span, message);
+                        }
+                        vec![Ty::Unknown; parts.len()]
+                    }
+                };
+                let known = *ty != Ty::Unknown;
+                let parts = parts.iter().zip(&types).map(|(p, t)| self.pattern(p, t, kind)).collect();
+                if known && matches!(ty, Ty::Tuple(_)) { Pat::Shape(Shape::Tuple, parts) } else { Pat::Any }
+            }
+            PatternKind::Literal(value) => {
+                self.check(value, ty);
+                match &value.kind {
+                    ExprKind::Bool(b) if *ty == Ty::Bool => Pat::Shape(Shape::Bool(*b), vec![]),
+                    ExprKind::Bool(_) | ExprKind::None => Pat::Any,
+                    other => Pat::Shape(Shape::Literal(literal_text(other)), vec![]),
+                }
+            }
+            PatternKind::Typed { ty: written, name } => {
+                let wanted = self.resolve(written);
+                self.declare(name, wanted.clone(), kind);
+                match ty {
+                    Ty::Errors(all) => match all.iter().position(|t| *t == wanted) {
+                        Some(i) => return Pat::Shape(Shape::Case(i), vec![Pat::Any]),
+                        None => {
+                            let message = format!("this is never `{}`; it is `{}`", self.show(&wanted), self.show(ty));
+                            self.error(written.span, message);
+                        }
+                    },
+                    _ if *ty == wanted || ty.is_unknown() || wanted.is_unknown() => {}
+                    _ => {
+                        let message = format!("this is `{}`, not `{}`", self.show(ty), self.show(&wanted));
+                        self.error(written.span, message);
+                    }
+                }
+                Pat::Any
+            }
+            PatternKind::Variant { ty: written, name, fields } => {
+                if let Some(written) = written {
+                    let stated = self.resolve(written);
+                    if !self.fits(&stated, ty) {
+                        let message = format!("this is `{}`, not `{}`", self.show(ty), self.show(&stated));
+                        self.error(written.span, message);
+                    }
+                }
+                let Some((index, types)) = self.variant(ty, name) else {
+                    for field in fields {
+                        self.pattern(field, &Ty::Unknown, kind);
+                    }
+                    return Pat::Any;
+                };
+                if types.len() != fields.len() {
+                    let message = format!("`.{}` has {}, but this lists {}", name.text, count(types.len(), "field"), fields.len());
+                    self.error_help(pattern.span, message, "use `_` for a field you do not need");
+                }
+                let mut parts: Vec<Pat> = Vec::new();
+                for (i, field) in fields.iter().enumerate() {
+                    let ty = types.get(i).map_or(Ty::Unknown, |p| p.ty.clone());
+                    parts.push(self.pattern(field, &ty, kind));
+                }
+                parts.resize_with(types.len(), || Pat::Any);
+                Pat::Shape(Shape::Case(index), parts)
+            }
+        }
+    }
+
+    /// Finds a variant of an enum, or explains why there is none.
+    fn variant(&mut self, ty: &Ty, name: &Name) -> Option<(usize, Vec<ParamInfo>)> {
+        if ty.is_unknown() {
+            return None;
+        }
+        if let Ty::Named(id) = ty.present()
+            && let TypeKindInfo::Enum(all) = &self.types[*id].kind
+        {
+            if let Some(i) = all.iter().position(|(n, _)| *n == name.text) {
+                return Some((i, all[i].1.clone()));
+            }
+            let names: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
+            let diag = Diag::new(name.span, format!("`{}` has no variant `{}`", self.types[*id].name, name.text));
+            self.errors.push(suggest(diag, &name.text, names.iter().map(String::as_str)));
+            return None;
+        }
+        let message = format!("`{}` is not an enum, so it has no variant `{}`", self.show(ty), name.text);
+        self.error(name.span, message);
+        None
+    }
+
+    // ------------------------------------------------------------ Expressions
+
+    /// Checks that an expression has the expected type.
+    fn check(&mut self, expr: &Expr, expected: &Ty) {
+        self.check_type(expr, expected);
+    }
+
+    /// As `check`, and returns the type the expression has by itself.
+    fn check_type(&mut self, expr: &Expr, expected: &Ty) -> Ty {
+        let ty = self.expr(expr, Some(expected));
+        // Branches were already checked one by one.
+        let branches = matches!(expr.kind, ExprKind::If { .. } | ExprKind::Match { .. });
+        if !branches && !self.fits(&ty, expected) {
+            self.mismatch(&ty, expected, expr.span);
+        }
+        ty
+    }
+
+    fn mismatch(&mut self, found: &Ty, expected: &Ty, span: Span) {
+        let diag = if *found == Ty::Void {
+            Diag::new(span, format!("expected `{}`, but this returns nothing", self.show(expected)))
+        } else {
+            Diag::new(span, format!("expected `{}`, found `{}`", self.show(expected), self.show(found)))
+        };
+        self.errors.push(match (found, expected) {
+            (Ty::Optional(inner), _) if self.fits(inner, expected) => {
+                diag.help("it may be `none`; add `?? ...` or check it first")
+            }
+            (Ty::None, _) => diag.help(format!("only `{}?` can be `none`", self.show(expected))),
+            (Ty::Int, Ty::Float) => diag.help("convert it with `.to_float()`"),
+            (_, Ty::Str) if !matches!(found, Ty::Void | Ty::Func { .. }) => diag.help("put it in a string, as in `\"{value}\"`"),
+            (_, Ty::Bool) => diag.help("compare it with something, as in `x > 0`"),
+            (Ty::Func { result, .. }, _) if self.fits(result, expected) => diag.help("add `()` to call it"),
+            _ => diag,
+        });
+    }
+
+    /// The type of one branch of an `if` or `match` used as a value.
+    fn branch(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        match (&expr.kind, expected) {
+            (ExprKind::Block(block), _) => self.value_block(block, expected),
+            (ExprKind::Return(_) | ExprKind::Fail(_) | ExprKind::Break | ExprKind::Continue, _) => {
+                self.expr(expr, None);
+                self.body.left = true;
+                Ty::Never
+            }
+            (_, Some(ty)) => {
+                self.check(expr, ty);
+                ty.clone()
+            }
+            _ => self.expr(expr, None),
+        }
+    }
+
+    fn value_block(&mut self, block: &Block, expected: Option<&Ty>) -> Ty {
+        self.scoped(|c| {
+            let Some((last, before)) = block.stmts.split_last() else {
+                c.error_help(block.span, "this block has no value", "end it with an expression");
+                return Ty::Unknown;
+            };
+            for stmt in before {
+                c.stmt(stmt);
+            }
+            if let StmtKind::Expr(value) = &last.kind {
+                return c.branch(value, expected);
+            }
+            c.stmt(last);
+            if c.body.left {
+                return Ty::Never;
+            }
+            c.error_help(last.span, "this block has no value", "end it with an expression");
+            Ty::Unknown
+        })
+    }
+
+    fn merge(&mut self, results: Vec<(Ty, Span)>, expected: Option<&Ty>) -> Ty {
+        if let Some(expected) = expected {
+            return if results.iter().all(|(t, _)| *t == Ty::Never) { Ty::Never } else { expected.clone() };
+        }
+        let mut all = Ty::Never;
+        for (ty, span) in results {
+            match self.join(&all, &ty) {
+                Some(joined) => all = joined,
+                None => {
+                    let message = format!("this is `{}`, but earlier branches give `{}`", self.show(&ty), self.show(&all));
+                    self.error(span, message);
+                }
+            }
+        }
+        all
+    }
+
+    /// Runs code and gathers the errors its calls can fail with.
+    fn collect<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> (T, Sink) {
+        let outer = self.body.sink.replace(Sink::default());
+        let result = run(self);
+        let sink = std::mem::replace(&mut self.body.sink, outer).unwrap_or_default();
+        (result, sink)
+    }
+
+    /// Runs code whose failing calls need their own `try`.
+    fn separate<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.body.sink.take();
+        let result = run(self);
+        self.body.sink = outer;
+        result
+    }
+
+    /// Records that a call can fail.
+    /// `Unknown` in the list means that it is unclear whether the call can fail.
+    fn raise(&mut self, fails: &[Ty], span: Span) {
+        if let Some(sink) = &mut self.body.sink {
+            for fail in fails {
+                if *fail == Ty::Unknown {
+                    sink.unknown = true;
+                } else if !sink.fails.contains(fail) {
+                    sink.fails.push(fail.clone());
+                }
+            }
+        } else if fails.iter().any(|f| *f != Ty::Unknown) {
+            let message = format!("this can fail with `{}`", self.show_all(fails));
+            self.error_help(span, message, "write `try` to pass the error on, or handle it with `catch`");
+        }
+    }
+
+    /// Records that errors leave the current function.
+    fn leave_with(&mut self, fails: Vec<Ty>, span: Span) {
+        for fail in fails {
+            if let Ty::Errors(all) = fail {
+                self.leave_with(all, span);
+                continue;
+            }
+            if let Some(allowed) = &self.body.exits.allowed {
+                if !allowed.contains(&fail) && fail != Ty::Unknown {
+                    let help = if allowed.is_empty() {
+                        format!("add `fails {}` to the signature, or handle it with `catch`", self.show(&fail))
+                    } else {
+                        format!("add `| {}` to its `fails`, or handle it with `catch`", self.show(&fail))
+                    };
+                    let message = format!("`{}` cannot leave this code", self.show(&fail));
+                    self.error_help(span, message, help);
+                }
+            } else if !self.body.exits.fails.contains(&fail) {
+                self.body.exits.fails.push(fail);
+            }
+        }
+    }
+
+    /// Works out the type of an expression. `expected` guides literals; it is not enforced here.
+    fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Int(text) => self.whole_number(text, false, expected, span),
+            ExprKind::Float(_) => Ty::Float,
+            ExprKind::Char(_) => Ty::Char,
+            ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::None => Ty::None,
+            ExprKind::Str(parts) => {
+                for part in parts {
+                    if let StrPart::Expr(value) = part {
+                        let ty = self.expr(value, None);
+                        if matches!(ty, Ty::Void | Ty::Func { .. }) {
+                            let message = format!("`{}` cannot be written as text", self.show(&ty));
+                            self.error(value.span, message);
+                        }
+                    }
+                }
+                Ty::Str
+            }
+            ExprKind::SelfValue => match &self.body.this {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.error(span, "`self` exists only inside a type");
+                    Ty::Unknown
+                }
+            },
+            ExprKind::Name(name) => self.name_value(name, span),
+            ExprKind::Variant(_) => self.variant_value(expr, &[], expected),
+            ExprKind::Call { function, args, .. } if matches!(function.kind, ExprKind::Variant(_)) => {
+                self.separate(|c| c.variant_value(function, args, expected))
+            }
+            ExprKind::Member { .. } | ExprKind::Index { .. } | ExprKind::Call { .. } => {
+                let (ty, stops) = self.chain(expr, expected);
+                if stops { ty.optional() } else { ty }
+            }
+            ExprKind::List(items) => self.list_value(items, expected, span),
+            ExprKind::Map(entries) => self.map_value(entries, expected, span),
+            ExprKind::Tuple(parts) => {
+                let types = match expected.map(Ty::present) {
+                    Some(Ty::Tuple(types)) if types.len() == parts.len() => types.iter().map(Some).collect(),
+                    _ => vec![None; parts.len()],
+                };
+                Ty::Tuple(parts.iter().zip(types).map(|(p, t)| self.element_value(p, t)).collect())
+            }
+            ExprKind::With { object, fields } => self.with_value(object, fields),
+            ExprKind::Unary { op: UnaryOp::Not, value } => {
+                self.check(value, &Ty::Bool);
+                Ty::Bool
+            }
+            ExprKind::Unary { op: UnaryOp::Negate, value } => {
+                if let ExprKind::Int(text) = &value.kind {
+                    return self.whole_number(text, true, expected, span);
+                }
+                let ty = self.expr(value, expected);
+                let unsigned = matches!(ty, Ty::Sized(name) if name.starts_with('U'));
+                if ty != Ty::Unknown && (!ty.is_number() || unsigned) {
+                    let message = format!("`{}` cannot be negated", self.show(&ty));
+                    self.error(span, message);
+                    return Ty::Unknown;
+                }
+                ty
+            }
+            ExprKind::Binary { op, left, right } => self.binary(*op, left, right, expected),
+            ExprKind::Try(value) => {
+                let (ty, sink) = self.collect(|c| c.expr(value, expected));
+                if sink.fails.is_empty() && !sink.unknown {
+                    let start = Span::new(span.start, span.start + "try".len());
+                    self.error_help(start, "nothing here can fail", "remove the `try`");
+                }
+                let mut fails = sink.fails;
+                if sink.unknown {
+                    fails.push(Ty::Unknown);
+                }
+                self.leave_with(fails, span);
+                ty
+            }
+            ExprKind::Fallback { value, fallback } => {
+                let ty = self.expr(value, expected);
+                if !ty.is_optional() && !matches!(ty, Ty::Unknown | Ty::Never) {
+                    let message = format!("this `{}` is never `none`, so `??` does nothing", self.show(&ty));
+                    self.error_help(value.span, message, "remove the `??` and what follows it");
+                }
+                self.fallback(ty.present().clone(), ty == Ty::None, fallback, expected)
+            }
+            ExprKind::Catch { value, fallback } => {
+                let (ty, _) = self.caught(value, expected);
+                if ty == Ty::Void && !is_jump(fallback) {
+                    self.maybe(|c| c.expr(fallback, None));
+                    self.error_help(fallback.span, "there is no value to replace here", "use `catch e { ... }`");
+                    return Ty::Void;
+                }
+                self.fallback(ty, false, fallback, expected)
+            }
+            ExprKind::CatchBlock { value, error, body } => {
+                let (ty, error_type) = self.caught(value, expected);
+                let result = self.maybe(|c| {
+                    c.body.left = false;
+                    c.scoped(|c| {
+                        c.declare(error, error_type, Kind::Constant);
+                        if ty == Ty::Void {
+                            c.block(body);
+                            return Ty::Void;
+                        }
+                        c.value_block(body, Some(expected.unwrap_or(&ty)))
+                    })
+                });
+                self.join(&ty, &result).unwrap_or(ty)
+            }
+            ExprKind::Closure { params, body } => self.closure(params, body, expected, span),
+            ExprKind::If { condition, then, otherwise } => {
+                let Some(otherwise) = otherwise else {
+                    let count = self.errors.len();
+                    self.expr_stmt(expr);
+                    self.errors.truncate(count);
+                    self.error_help(span, "an `if` used as a value needs an `else`", "add `else { ... }`");
+                    return Ty::Unknown;
+                };
+                let (a, b) = self.branches(
+                    condition,
+                    |c| c.value_block(then, expected),
+                    |c| c.branch(otherwise, expected),
+                );
+                self.merge(vec![(a, then.span), (b, otherwise.span)], expected)
+            }
+            ExprKind::Match { value, arms } => {
+                let results = self.match_arms(value, arms, span, |c, body| c.branch(body, expected));
+                self.merge(results, expected)
+            }
+            ExprKind::Block(block) => self.value_block(block, expected),
+            ExprKind::Unsafe(block) => {
+                let outer = std::mem::replace(&mut self.body.in_unsafe, true);
+                let ty = self.value_block(block, expected);
+                self.body.in_unsafe = outer;
+                ty
+            }
+            ExprKind::Return(value) => {
+                self.return_value(value.as_deref(), span);
+                Ty::Never
+            }
+            ExprKind::Fail(value) => {
+                let ty = self.separate(|c| c.expr(value, None));
+                if self.can_be_error(&ty) {
+                    self.leave_with(vec![ty], span);
+                } else {
+                    let message = format!("`{}` cannot be an error", self.show(&ty));
+                    self.error_help(value.span, message, "use a `data` or `enum` value");
+                }
+                Ty::Never
+            }
+            ExprKind::Break | ExprKind::Continue => {
+                let is_break = expr.kind == ExprKind::Break;
+                match self.body.loops.last_mut() {
+                    Some(broken) => *broken |= is_break,
+                    None => {
+                        let word = if is_break { "break" } else { "continue" };
+                        self.error(span, format!("`{word}` works only inside a loop"));
+                    }
+                }
+                Ty::Never
+            }
+        }
+    }
+
+    fn whole_number(&mut self, text: &str, negative: bool, expected: Option<&Ty>, span: Span) -> Ty {
+        let ty = match expected.map(Ty::present) {
+            Some(ty) if ty.is_number() => ty.clone(),
+            Some(Ty::Unknown) => return Ty::Unknown,
+            _ => Ty::Int,
+        };
+        let value = text.parse::<i128>().map(|v| if negative { -v } else { v });
+        if let Some((low, high)) = ty.range()
+            && !value.is_ok_and(|v| (low..=high).contains(&v))
+        {
+            let message = format!("this number does not fit in `{}`", self.show(&ty));
+            self.error_help(span, message, format!("it holds {low} to {high}"));
+        }
+        ty
+    }
+
+    fn return_value(&mut self, value: Option<&Expr>, span: Span) {
+        let expected = self.body.exits.expected.clone();
+        match (value, expected) {
+            (Some(value), Some(Ty::Void)) => {
+                self.expr(value, None);
+                self.error_help(value.span, "nothing can be returned here", "remove the value, or state a return type");
+            }
+            (Some(value), Some(ty)) => self.separate(|c| c.check(value, &ty)),
+            (Some(value), None) => {
+                let seen = self.body.exits.seen.clone();
+                let ty = self.separate(|c| c.expr(value, seen.as_ref()));
+                self.see_result(ty, value.span);
+            }
+            (None, Some(Ty::Void | Ty::Unknown)) => {}
+            (None, Some(ty)) => {
+                let message = format!("this must return a `{}`", self.show(&ty));
+                self.error(span, message);
+            }
+            (None, None) => self.see_result(Ty::Void, span),
+        }
+    }
+
+    fn see_result(&mut self, ty: Ty, span: Span) {
+        let seen = self.body.exits.seen.clone().unwrap_or(Ty::Never);
+        match self.join(&seen, &ty) {
+            Some(joined) => self.body.exits.seen = Some(joined),
+            None => {
+                let message = format!("this returns `{}`, but an earlier `return` gives `{}`", self.show(&ty), self.show(&seen));
+                self.error_help(span, message, "replace `func` with the return type you want");
+            }
+        }
+    }
+
+    /// The type of `value ?? fallback`, or of `value catch fallback`.
+    fn fallback(&mut self, value: Ty, only_none: bool, fallback: &Expr, expected: Option<&Ty>) -> Ty {
+        let other = self.maybe(|c| c.expr(fallback, Some(expected.unwrap_or(&value))));
+        if only_none {
+            return other;
+        }
+        match self.join(&value, &other) {
+            Some(ty) => ty,
+            None if expected.is_some_and(|e| self.fits(&value, e) && self.fits(&other, e)) => {
+                expected.cloned().unwrap_or(Ty::Unknown)
+            }
+            None => {
+                self.mismatch(&other, &value, fallback.span);
+                value
+            }
+        }
+    }
+
+    /// Checks code followed by `catch`. Returns its type and the type of the caught error.
+    fn caught(&mut self, value: &Expr, expected: Option<&Ty>) -> (Ty, Ty) {
+        let (ty, mut sink) = self.collect(|c| c.expr(value, expected));
+        let error = match (sink.unknown, sink.fails.len()) {
+            (true, _) => Ty::Unknown,
+            (false, 0) => {
+                self.error_help(value.span, "nothing here can fail", "remove the `catch` and what follows it");
+                Ty::Unknown
+            }
+            (false, 1) => sink.fails.remove(0),
+            _ => Ty::Errors(sink.fails),
+        };
+        (ty, error)
+    }
+
+    fn name_value(&mut self, name: &str, span: Span) -> Ty {
+        if let Some(index) = self.local(name) {
+            let present = self.body.present.contains(name);
+            let local = &mut self.body.locals[index];
+            local.used = true;
+            return if present { local.ty.present().clone() } else { local.ty.clone() };
+        }
+        if let Some(this) = self.body.this.clone() {
+            match self.member(&this, name) {
+                Found::Nothing | Found::Library(..) => {}
+                found => {
+                    let ty = self.found_value(found, name, span);
+                    return if self.body.present.contains(name) { ty.present().clone() } else { ty };
+                }
+            }
+        }
+        if let Some(ty) = self.constants.get(name) {
+            return if self.body.present.contains(name) { ty.present().clone() } else { ty.clone() };
+        }
+        if let Some(&id) = self.function_names.get(name) {
+            return self.found_value(Found::Function(id), name, span);
+        }
+        if self.skipped_names.contains(name) {
+            return Ty::Unknown;
+        }
+        if LATER_NAMES.contains(&name) {
+            return self.skip(&if name == "ui" { "windows (`ui`)".into() } else { format!("`{name}`") });
+        }
+        if let Some(function) = library("Global", name) {
+            return self.found_value(Found::Library(function, Known::new()), name, span);
+        }
+        if MODULES.iter().any(|(n, _)| *n == name) {
+            self.error_help(span, format!("`{name}` is a module, not a value"), "use something from it, as in `fs.read_text(path)`");
+            return Ty::Unknown;
+        }
+        if self.type_names.contains_key(name) || self.is_builtin_type(name) {
+            if LATER_TYPES.contains(&name) {
+                return self.skip(&format!("`{name}`"));
+            }
+            if self.type_names.get(name) == Some(&None) {
+                return Ty::Unknown;
+            }
+            self.error_help(span, format!("`{name}` is a type, not a value"), format!("write `{name}(...)` to make one"));
+            return Ty::Unknown;
+        }
+        let diag = Diag::new(span, format!("there is nothing named `{name}` here"));
+        if self.top_names.contains(name) && !self.body.is_entry {
+            self.errors.push(diag.help("the entry file's statements are not visible in functions; pass it as a parameter"));
+            return Ty::Unknown;
+        }
+        let mut known: Vec<String> = self.body.locals.iter().map(|l| l.name.clone()).collect();
+        known.extend(self.function_names.keys().chain(self.constants.keys()).cloned());
+        known.extend(MODULES.iter().map(|(n, _)| n.to_string()).chain(["print".to_string()]));
+        self.errors.push(suggest(diag, name, known.iter().map(String::as_str)));
+        Ty::Unknown
+    }
+
+    /// Something found by name, used as a value rather than called.
+    fn found_value(&mut self, found: Found<'a>, name: &str, span: Span) -> Ty {
+        let signature = match found {
+            Found::Value { ty, .. } => return ty,
+            Found::Nothing => return Ty::Unknown,
+            Found::Function(id) => {
+                self.calls(id, span);
+                self.signature(id, span)
+            }
+            Found::TraitFunction(function) => {
+                self.unknown_effects(function, span);
+                self.bare_signature(function, false)
+            }
+            Found::Library(function, known) => {
+                let mut signature = self.bare_signature(function, true);
+                if has_attribute(function, "io") {
+                    self.impure(span, format!("uses `{name}`"));
+                }
+                for param in &mut signature.params {
+                    param.ty = param.ty.fill(&known);
+                }
+                signature.result = signature.result.fill(&known);
+                signature
+            }
+        };
+        if !signature.generics.is_empty() {
+            self.error_help(span, format!("`{name}` has type parameters, so it cannot be passed around"), format!("wrap it, as in `x => {name}(x)`"));
+            return Ty::Unknown;
+        }
+        let params = signature.params.into_iter().map(|p| p.ty).collect();
+        Ty::Func { params, result: Box::new(signature.result), fails: signature.fails }
+    }
+
+    fn calls(&mut self, id: usize, span: Span) {
+        let info = &self.functions[id];
+        let (node, name, foreign) = (info.node, info.decl.name.text.clone(), info.foreign);
+        if foreign && !self.body.in_unsafe {
+            self.error_help(span, format!("`{name}` is foreign code"), "call it inside `unsafe { ... }`");
+        }
+        self.effects[self.body.node].calls.push((node, span, name));
+    }
+
+    /// A trait function may do anything unless it is marked `pure`.
+    fn unknown_effects(&mut self, function: &Function, span: Span) {
+        if !function.pure {
+            self.impure(span, format!("calls `{}`, which its trait does not mark `pure`", function.name.text));
+        }
+    }
+
+    fn variant_value(&mut self, expr: &Expr, args: &[Arg], expected: Option<&Ty>) -> Ty {
+        let ExprKind::Variant(name) = &expr.kind else { return Ty::Unknown };
+        let Some(ty) = expected.map(|t| t.present().clone()) else {
+            self.quiet_args(args);
+            self.error_help(expr.span, format!("the type of `.{}` is not clear here", name.text), format!("write the enum too, as in `Shape.{}`", name.text));
+            return Ty::Unknown;
+        };
+        match self.variant(&ty, name) {
+            Some((_, fields)) => {
+                self.build(&name.text, fields, args, expr.span);
+                ty
+            }
+            None => {
+                self.quiet_args(args);
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn quiet_args(&mut self, args: &[Arg]) {
+        for arg in args {
+            let count = self.errors.len();
+            self.expr(&arg.value, None);
+            // Without a known parameter these say little.
+            let errors = self.errors.split_off(count);
+            self.errors.extend(errors.into_iter().filter(|e| e.message.starts_with("there is no")));
+        }
+    }
+
+    /// Checks the arguments that make a `data` or variant value.
+    fn build(&mut self, name: &str, fields: Vec<ParamInfo>, args: &[Arg], span: Span) {
+        let signature = Signature {
+            name: name.into(),
+            generics: Vec::new(),
+            params: fields,
+            result: Ty::Void,
+            fails: Vec::new(),
+            passes_errors: false,
+        };
+        self.call(signature, Known::new(), &[], args, span, None);
+    }
+
+    fn element_value(&mut self, value: &Expr, expected: Option<&Ty>) -> Ty {
+        match expected {
+            Some(ty) => {
+                self.check(value, ty);
+                ty.clone()
+            }
+            None => self.expr(value, None),
+        }
+    }
+
+    /// The common type of a list's elements, or of a map's keys or values.
+    fn common<'e>(&mut self, items: impl Iterator<Item = &'e Expr>, expected: Option<&Ty>, what: &str) -> Ty {
+        let mut all = Ty::Never;
+        for item in items {
+            let guide = expected.cloned().or_else(|| (all != Ty::Never).then(|| all.clone()));
+            let ty = match expected {
+                Some(_) => self.element_value(item, expected),
+                None => self.expr(item, guide.as_ref()),
+            };
+            if ty.is_optional() {
+                self.error_help(item.span, format!("{what} cannot hold optional values"), "add `?? ...`, or leave it out");
+                all = Ty::Unknown;
+                continue;
+            }
+            match self.join(&all, &ty) {
+                Some(joined) => all = joined,
+                None => {
+                    let message = format!("this is `{}`, but the ones before are `{}`", self.show(&ty), self.show(&all));
+                    self.error(item.span, message);
+                }
+            }
+        }
+        all
+    }
+
+    fn list_value(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
+        let element = match expected.map(Ty::present) {
+            Some(Ty::List(element)) => Some((**element).clone()),
+            Some(Ty::Unknown) => Some(Ty::Unknown),
+            _ => None,
+        };
+        let found = self.common(items.iter(), element.as_ref(), "a list");
+        if let Some(element) = element {
+            return Ty::List(Box::new(element));
+        }
+        if items.is_empty() {
+            self.error_help(span, "the type of this empty list is not clear", "state it, as in `Int[] numbers`");
+            return Ty::Unknown;
+        }
+        Ty::List(Box::new(found))
+    }
+
+    fn map_value(&mut self, entries: &[(Expr, Expr)], expected: Option<&Ty>, span: Span) -> Ty {
+        let (key, value) = match expected.map(Ty::present) {
+            Some(Ty::Map(key, value)) => (Some((**key).clone()), Some((**value).clone())),
+            Some(Ty::Unknown) => (Some(Ty::Unknown), Some(Ty::Unknown)),
+            _ => (None, None),
+        };
+        let found_key = self.common(entries.iter().map(|(k, _)| k), key.as_ref(), "a map");
+        let found_value = self.common(entries.iter().map(|(_, v)| v), value.as_ref(), "a map");
+        if let (Some(key), Some(value)) = (key, value) {
+            return Ty::Map(Box::new(key), Box::new(value));
+        }
+        if entries.is_empty() {
+            self.error_help(span, "the type of this empty map is not clear", "state it, as in `Map<String, Int> counts`");
+            return Ty::Unknown;
+        }
+        if !self.satisfies(&found_key, &Bound::Hash) {
+            let message = format!("`{}` cannot be the key of a map", self.show(&found_key));
+            self.error(span, message);
+        }
+        Ty::Map(Box::new(found_key), Box::new(found_value))
+    }
+
+    fn with_value(&mut self, object: &Expr, changes: &[(Name, Expr)]) -> Ty {
+        let ty = self.expr(object, None);
+        let fields = match &ty {
+            Ty::Named(id) => match &self.types[*id].kind {
+                TypeKindInfo::Data(fields) => Some(fields.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if fields.is_none() && ty != Ty::Unknown {
+            let message = format!("`with` copies `data` values, and this is `{}`", self.show(&ty));
+            self.error(object.span, message);
+        }
+        for (i, (name, value)) in changes.iter().enumerate() {
+            let Some(fields) = &fields else {
+                self.expr(value, None);
+                continue;
+            };
+            if changes[..i].iter().any(|(n, _)| n.text == name.text) {
+                self.error(name.span, format!("`{}` is given twice", name.text));
+            }
+            match fields.iter().find(|f| f.name == name.text) {
+                Some(field) => self.check(value, &field.ty.clone()),
+                None => {
+                    self.expr(value, None);
+                    self.no_member(&ty, name);
+                }
+            }
+        }
+        ty
+    }
+
+    fn closure(&mut self, params: &[Name], body: &Body_, expected: Option<&Ty>, span: Span) -> Ty {
+        let (types, result) = match expected.map(Ty::present) {
+            Some(Ty::Func { params: types, result, .. }) => {
+                if types.len() != params.len() {
+                    let message = format!("this closure takes {}, but {} expected", count(params.len(), "value"), if types.len() == 1 { "1 is".into() } else { format!("{} are", types.len()) });
+                    self.error(span, message);
+                }
+                let result = (!is_open(result)).then(|| (**result).clone());
+                let mut types = types.clone();
+                if types.iter().any(is_open) {
+                    self.error_help(span, "the types of this closure's parameters are not clear", "state the type parameters, as in `name<Int>(...)`");
+                    types.fill(Ty::Unknown);
+                }
+                (types, result)
+            }
+            other => {
+                if !params.is_empty() && other != Some(&Ty::Unknown) {
+                    let message = "the types of this closure's parameters are not clear";
+                    self.error_help(span, message, "pass it directly to the function that uses it");
+                }
+                (Vec::new(), None)
+            }
+        };
+        let exits = Exits { expected: result, ..Exits::default() };
+        let outer_exits = std::mem::replace(&mut self.body.exits, exits);
+        let outer_loops = std::mem::take(&mut self.body.loops);
+        let outer_left = self.body.left;
+        let outer_present = self.body.present.clone();
+        // A variable may have changed by the time the closure runs.
+        let variables: HashSet<String> =
+            self.body.locals.iter().filter(|l| l.kind == Kind::Variable).map(|l| l.name.clone()).collect();
+        self.body.present.retain(|n| !variables.contains(n));
+        let (result, fails) = self.separate(|c| {
+            c.scoped(|c| {
+                for (i, name) in params.iter().enumerate() {
+                    let ty = types.get(i).cloned().unwrap_or(Ty::Unknown);
+                    c.declare(name, ty, Kind::Parameter);
+                }
+                c.function_body(body, span)
+            })
+        });
+        self.body.exits = outer_exits;
+        self.body.loops = outer_loops;
+        self.body.left = outer_left;
+        self.body.present = outer_present;
+        let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
+        Ty::Func { params, result: Box::new(result), fails }
+    }
+
+    fn binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr, expected: Option<&Ty>) -> Ty {
+        use BinaryOp::*;
+        if matches!(op, And | Or) {
+            self.check(left, &Ty::Bool);
+            let (yes, no) = self.learn(left);
+            self.maybe(|c| {
+                c.body.present.extend(if op == And { yes } else { no });
+                c.check(right, &Ty::Bool);
+            });
+            return Ty::Bool;
+        }
+        let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
+        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_))) };
+        // A literal takes the type of the other side, so look at the other side first.
+        let (a, b) = if is_flexible(left) && !is_flexible(right) {
+            let b = self.expr(right, guide);
+            (self.expr(left, Some(b.present())), b)
+        } else {
+            let a = self.expr(left, guide);
+            let b = self.expr(right, Some(a.present()));
+            (a, b)
+        };
+        if !compares {
+            return self.arithmetic(op, &a, &b, left.span, right.span);
+        }
+        if a.is_unknown() || b.is_unknown() || a == Ty::Never || b == Ty::Never {
+            return Ty::Bool;
+        }
+        let span = left.span.to(right.span);
+        if matches!(op, Equal | NotEqual) {
+            self.equality(&a, &b, span);
+        } else if a != b || !self.satisfies(&a, &Bound::Ord) {
+            let optional = if a.is_optional() { Some(left.span) } else { b.is_optional().then_some(right.span) };
+            if let Some(span) = optional {
+                self.error_help(span, "this may be `none`, so it has no order", "add `?? ...` or check it first");
+            } else {
+                let message = if a == b { format!("`{}` has no order", self.show(&a)) } else { self.differ(&a, &b) };
+                self.error(span, message);
+            }
+        }
+        Ty::Bool
+    }
+
+    fn differ(&self, a: &Ty, b: &Ty) -> String {
+        format!("`{}` and `{}` cannot be compared", self.show(a), self.show(b))
+    }
+
+    fn equality(&mut self, a: &Ty, b: &Ty, span: Span) {
+        if *a == Ty::None || *b == Ty::None {
+            let other = if *a == Ty::None { b } else { a };
+            if !other.is_optional() {
+                let message = format!("this `{}` is never `none`", self.show(other));
+                self.error_help(span, message, "remove the check");
+            }
+            return;
+        }
+        if a.present() != b.present() {
+            let message = self.differ(a, b);
+            self.error(span, message);
+        } else if !self.satisfies(a, &Bound::Eq) {
+            let message = format!("`{}` cannot be compared", self.show(a));
+            self.error(span, message);
+        }
+    }
+
+    fn arithmetic(&mut self, op: BinaryOp, a: &Ty, b: &Ty, left: Span, right: Span) -> Ty {
+        use BinaryOp::*;
+        if a.is_unknown() || b.is_unknown() || *a == Ty::Never || *b == Ty::Never {
+            return Ty::Unknown;
+        }
+        let sign = match op {
+            Add => "+",
+            Sub => "-",
+            Mul => "*",
+            Div => "/",
+            Rem => "%",
+            AddWrap => "+%",
+            SubWrap => "-%",
+            _ => "*%",
+        };
+        for (ty, span) in [(a, left), (b, right)] {
+            if ty.is_optional() {
+                self.error_help(span, format!("this may be `none`, so `{sign}` cannot use it"), "add `?? ...` or check it first");
+                return Ty::Unknown;
+            }
+        }
+        let whole_only = matches!(op, Rem | AddWrap | SubWrap | MulWrap);
+        if a == b && a.is_number() && (!whole_only || a.is_whole()) {
+            return a.clone();
+        }
+        if op == Add
+            && let (Ty::List(_), Ty::List(_)) = (a, b)
+            && a == b
+        {
+            return a.clone();
+        }
+        let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
+        let diag = Diag::new(left.to(right), message);
+        self.errors.push(match (a, b) {
+            (Ty::Str, _) | (_, Ty::Str) if op == Add => diag.help("put both in one string, as in `\"{a}{b}\"`"),
+            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => diag.help("convert the `Int` with `.to_float()`"),
+            (Ty::List(element), other) if op == Add && self.fits(other, element) => diag.help("put it in a list, as in `+ [item]`"),
+            _ => diag,
+        });
+        Ty::Unknown
+    }
+
+    // ------------------------------------------------------------ Members and calls
+
+    fn member(&self, ty: &Ty, name: &str) -> Found<'a> {
+        if let Ty::Named(id) = ty {
+            match &self.types[*id].kind {
+                TypeKindInfo::Data(fields) => {
+                    if let Some(field) = fields.iter().find(|f| f.name == name) {
+                        return Found::Value { ty: field.ty.clone(), computed: false };
+                    }
+                }
+                TypeKindInfo::Distinct(base) if name == "value" => {
+                    return Found::Value { ty: base.clone(), computed: true };
+                }
+                TypeKindInfo::Trait(functions) => {
+                    if let Some(function) = functions.iter().find(|f| f.name.text == name) {
+                        return Found::TraitFunction(function);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for attached in self.attached.iter().filter(|a| a.ty == *ty) {
+            if let Some(computed) = attached.computed.iter().find(|c| c.name.text == name) {
+                return Found::Value { ty: computed.ty.clone(), computed: true };
+            }
+            if let Some(&id) = attached.functions.iter().find(|f| self.functions[**f].decl.name.text == name) {
+                return Found::Function(id);
+            }
+        }
+        if let Ty::Param(param) = ty {
+            let bounds = self.body.generics.iter().find(|(n, _)| n == param).map_or(&[][..], |(_, b)| b);
+            for bound in bounds {
+                if let Bound::Trait(id) = bound
+                    && let TypeKindInfo::Trait(functions) = self.types[*id].kind
+                    && let Some(function) = functions.iter().find(|f| f.name.text == name)
+                {
+                    return Found::TraitFunction(function);
+                }
+            }
+        }
+        let mut known = Known::new();
+        let group = match ty {
+            Ty::Str => "Text",
+            Ty::Int | Ty::Sized(_) => "Whole",
+            Ty::List(element) => {
+                known.insert("T".into(), (**element).clone());
+                "List"
+            }
+            Ty::Map(key, value) => {
+                known.insert("K".into(), (**key).clone());
+                known.insert("V".into(), (**value).clone());
+                "Map"
+            }
+            Ty::Entry(key, _) if name == "key" => return Found::Value { ty: (**key).clone(), computed: true },
+            Ty::Entry(_, value) if name == "value" => return Found::Value { ty: (**value).clone(), computed: true },
+            _ => return Found::Nothing,
+        };
+        library(group, name).map_or(Found::Nothing, |f| Found::Library(f, known))
+    }
+
+    fn no_member(&mut self, ty: &Ty, name: &Name) {
+        let diag = Diag::new(name.span, format!("`{}` has no `{}`", self.show(ty), name.text));
+        if let Ty::Optional(inner) = ty
+            && !matches!(self.member(inner, &name.text), Found::Nothing)
+        {
+            let help = format!("it may be `none`; write `?.{}` or check it first", name.text);
+            self.errors.push(diag.help(help));
+            return;
+        }
+        let mut known: Vec<String> = Vec::new();
+        if let Ty::Named(id) = ty {
+            match &self.types[*id].kind {
+                TypeKindInfo::Data(fields) => known.extend(fields.iter().map(|f| f.name.clone())),
+                TypeKindInfo::Trait(functions) => known.extend(functions.iter().map(|f| f.name.text.clone())),
+                TypeKindInfo::Distinct(_) => known.push("value".into()),
+                TypeKindInfo::Enum(_) => {}
+            }
+        }
+        for attached in self.attached.iter().filter(|a| a.ty == *ty) {
+            known.extend(attached.computed.iter().map(|c| c.name.text.clone()));
+            known.extend(attached.functions.iter().map(|f| self.functions[*f].decl.name.text.clone()));
+        }
+        let group = match ty {
+            Ty::Str => "Text",
+            Ty::List(_) => "List",
+            Ty::Map(..) => "Map",
+            _ => "",
+        };
+        for item in &prelude().items {
+            if let ItemKind::Trait { name, functions } = &item.kind
+                && name.text == group
+            {
+                known.extend(functions.iter().map(|f| f.name.text.clone()));
+            }
+        }
+        self.errors.push(suggest(diag, &name.text, known.iter().map(String::as_str)));
+    }
+
+    /// Checks `a.b`, `a[b]` and `f(a)`, which may follow each other. The second result is true if a `?.`
+    /// earlier in the chain may stop it, making the whole chain optional.
+    fn chain(&mut self, expr: &Expr, expected: Option<&Ty>) -> (Ty, bool) {
+        match &expr.kind {
+            ExprKind::Member { object, name, optional } => {
+                if let Some(ty) = self.static_member(object, name, None, expr.span) {
+                    return (ty, false);
+                }
+                let (ty, stops) = self.receiver(object, *optional);
+                if ty == Ty::Unknown {
+                    return (Ty::Unknown, stops);
+                }
+                let found = self.member(&ty, &name.text);
+                match &found {
+                    Found::Nothing => {
+                        self.no_member(&ty, name);
+                        return (Ty::Unknown, stops);
+                    }
+                    Found::Library(function, known) if has_attribute(function, "property") => {
+                        let signature = self.bare_signature(function, true);
+                        return (signature.result.fill(known), stops);
+                    }
+                    Found::Value { computed: true, .. } => self.uses_computed(&ty, &name.text, name.span),
+                    _ => {}
+                }
+                (self.found_value(found, &name.text, name.span), stops)
+            }
+            ExprKind::Index { object, index } => {
+                let (ty, stops) = self.receiver(object, false);
+                let result = match &ty {
+                    Ty::List(element) => {
+                        self.separate(|c| c.check(index, &Ty::Int));
+                        (**element).clone()
+                    }
+                    Ty::Map(key, value) => {
+                        self.separate(|c| c.check(index, key));
+                        (**value).clone().optional()
+                    }
+                    Ty::Unknown => {
+                        self.separate(|c| c.expr(index, None));
+                        Ty::Unknown
+                    }
+                    _ => {
+                        self.separate(|c| c.expr(index, None));
+                        let diag = Diag::new(object.span, format!("`{}` has no elements", self.show(&ty)));
+                        self.errors.push(if ty.is_optional() { diag.help("it may be `none`; check it first") } else { diag });
+                        Ty::Unknown
+                    }
+                };
+                (result, stops)
+            }
+            ExprKind::Call { function, types, args } => self.call_expr(function, types, args, expr.span, expected),
+            _ => (self.expr(expr, None), false),
+        }
+    }
+
+    fn uses_computed(&mut self, ty: &Ty, name: &str, span: Span) {
+        let found = self
+            .attached
+            .iter()
+            .filter(|a| a.ty == *ty)
+            .find_map(|a| a.computed.iter().find(|c| c.name.text == name).map(|c| c.node));
+        if let Some(node) = found {
+            self.effects[self.body.node].calls.push((node, span, name.into()));
+        }
+    }
+
+    /// The value before a `.`, `?.` or `[`.
+    fn receiver(&mut self, object: &Expr, optional: bool) -> (Ty, bool) {
+        let (ty, stops) = self.chain(object, None);
+        if !optional {
+            return (ty, stops);
+        }
+        if !ty.is_optional() && ty != Ty::Unknown {
+            let message = format!("this `{}` is never `none`", self.show(&ty));
+            self.error_help(object.span, message, "use `.` instead of `?.`");
+        }
+        (ty.present().clone(), true)
+    }
+
+    /// `Shape.Circle`, `Int.parse` or `fs.read_text`, where the first part is not a value.
+    fn static_member(&mut self, object: &Expr, name: &Name, call: Option<(&[Type], &[Arg], Option<&Ty>)>, span: Span) -> Option<Ty> {
+        let ExprKind::Name(first) = &object.kind else { return None };
+        if self.local(first).is_some() {
+            return None;
+        }
+        if let Some((_, group)) = MODULES.iter().find(|(n, _)| n == first) {
+            if self.function_names.contains_key(first) || self.constants.contains_key(first) {
+                return None;
+            }
+            let Some(function) = library(group, &name.text) else {
+                self.quiet_args(call.map_or(&[], |(_, args, _)| args));
+                let full = format!("{first}.{}", name.text);
+                if LATER_FUNCTIONS.contains(&full.as_str()) {
+                    self.raise(&[Ty::Unknown], span);
+                    return Some(self.skip(&format!("`{full}`")));
+                }
+                self.error(name.span, format!("`{first}` has no `{}`", name.text));
+                return Some(Ty::Unknown);
+            };
+            if has_attribute(function, "property") {
+                let ty = self.bare_signature(function, true).result;
+                return Some(match call {
+                    None => ty,
+                    Some((_, args, _)) => {
+                        self.quiet_args(args);
+                        self.error_help(name.span, format!("`{}` is not a function", name.text), "remove the `()`");
+                        Ty::Unknown
+                    }
+                });
+            }
+            let Some((types, args, expected)) = call else {
+                return Some(self.found_value(Found::Library(function, Known::new()), &name.text, name.span));
+            };
+            if has_attribute(function, "io") {
+                self.impure(span, format!("uses `{first}.{}`", name.text));
+            }
+            let signature = self.bare_signature(function, true);
+            return Some(self.call(signature, Known::new(), types, args, span, expected));
+        }
+        let ty = match first.as_str() {
+            "Int" => Ty::Int,
+            "Float" => Ty::Float,
+            _ => match SIZED.iter().find(|(n, ..)| n == first) {
+                Some((sized, ..)) => Ty::Sized(sized),
+                None => Ty::Named(self.type_names.get(first).copied().flatten()?),
+            },
+        };
+        if ty.is_number() {
+            let signature = |param: Ty| Signature {
+                name: name.text.clone(),
+                generics: Vec::new(),
+                params: vec![ParamInfo { name: "value".into(), ty: param, has_default: false }],
+                result: ty.clone().optional(),
+                fails: Vec::new(),
+                passes_errors: false,
+            };
+            return Some(match (name.text.as_str(), call) {
+                ("min" | "max", None) if ty.is_whole() => ty,
+                ("parse", Some((types, args, _))) => self.call(signature(Ty::Str), Known::new(), types, args, span, None),
+                ("from", Some((types, args, _))) if ty.is_whole() => {
+                    self.call(signature(Ty::Int), Known::new(), types, args, span, None)
+                }
+                _ => {
+                    self.quiet_args(call.map_or(&[], |(_, args, _)| args));
+                    self.error(name.span, format!("`{first}` has no `{}`", name.text));
+                    Ty::Unknown
+                }
+            });
+        }
+        if !matches!(&ty, Ty::Named(id) if matches!(self.types[*id].kind, TypeKindInfo::Enum(_))) {
+            self.quiet_args(call.map_or(&[], |(_, args, _)| args));
+            self.error_help(name.span, format!("the type `{first}` has no `{}`", name.text), "a member belongs to a value, not to its type");
+            return Some(Ty::Unknown);
+        }
+        let args = call.map_or(&[][..], |(_, args, _)| args);
+        Some(match self.variant(&ty, name) {
+            Some((_, fields)) => {
+                self.separate(|c| c.build(&name.text, fields, args, span));
+                ty
+            }
+            None => {
+                self.quiet_args(args);
+                Ty::Unknown
+            }
+        })
+    }
+
+    fn call_expr(&mut self, function: &Expr, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> (Ty, bool) {
+        match &function.kind {
+            ExprKind::Name(name) if self.local(name).is_none() => {
+                if self.type_names.contains_key(name) || self.is_builtin_type(name) {
+                    return (self.make_value(name, args, function.span, span), false);
+                }
+                let found = match self.body.this.clone().map(|this| self.member(&this, name)) {
+                    Some(found @ (Found::Function(_) | Found::TraitFunction(_))) => found,
+                    Some(Found::Value { .. }) => Found::Nothing,
+                    _ => match self.function_names.get(name) {
+                        Some(&id) => Found::Function(id),
+                        None => library("Global", name).map_or(Found::Nothing, |f| Found::Library(f, Known::new())),
+                    },
+                };
+                if !matches!(found, Found::Nothing) {
+                    return (self.call_found(found, name, types, args, span, expected), false);
+                }
+            }
+            ExprKind::Member { object, name, optional } => {
+                if let Some(ty) = self.static_member(object, name, Some((types, args, expected)), span) {
+                    return (ty, false);
+                }
+                let (ty, stops) = self.receiver(object, *optional);
+                if ty == Ty::Unknown {
+                    self.quiet_args(args);
+                    self.raise(&[Ty::Unknown], span);
+                    return (Ty::Unknown, stops);
+                }
+                let found = self.member(&ty, &name.text);
+                match &found {
+                    Found::Nothing => {
+                        self.quiet_args(args);
+                        self.no_member(&ty, name);
+                        self.raise(&[Ty::Unknown], span);
+                        return (Ty::Unknown, stops);
+                    }
+                    Found::Value { ty, .. } => {
+                        let ty = ty.clone();
+                        return (self.call_value(&ty, args, span, name.span), stops);
+                    }
+                    Found::Library(function, _) if has_attribute(function, "property") => {
+                        self.error_help(name.span, format!("`{}` is not a function", name.text), "remove the `()`");
+                        return (Ty::Unknown, stops);
+                    }
+                    Found::Library(function, _) => {
+                        let element = if let Ty::List(element) = &ty { element.present().clone() } else { Ty::Unknown };
+                        let wrong = (has_attribute(function, "number") && !element.is_number() && element != Ty::Unknown)
+                            || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown));
+                        if wrong {
+                            let message = format!("`{}` does not work on `{}`", name.text, self.show(&ty));
+                            self.error(name.span, message);
+                            return (Ty::Unknown, stops);
+                        }
+                    }
+                    _ => {}
+                }
+                return (self.call_found(found, &name.text, types, args, span, expected), stops);
+            }
+            _ => {}
+        }
+        let ty = self.expr(function, None);
+        (self.call_value(&ty, args, span, function.span), false)
+    }
+
+    /// Calls something that is a value of a function type.
+    fn call_value(&mut self, ty: &Ty, args: &[Arg], span: Span, at: Span) -> Ty {
+        let Ty::Func { params, result, fails } = ty else {
+            self.quiet_args(args);
+            self.raise(&[Ty::Unknown], span);
+            if *ty != Ty::Unknown {
+                let message = format!("this is `{}`, not a function", self.show(ty));
+                self.error(at, message);
+            }
+            return Ty::Unknown;
+        };
+        let params = params.iter().map(|ty| ParamInfo { name: String::new(), ty: ty.clone(), has_default: false }).collect();
+        let (result, fails) = ((**result).clone(), fails.clone());
+        let signature = Signature { name: "this function".into(), generics: Vec::new(), params, result, fails, passes_errors: false };
+        self.call(signature, Known::new(), &[], args, span, None)
+    }
+
+    fn call_found(&mut self, found: Found<'a>, name: &str, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let (signature, known) = match found {
+            Found::Function(id) => {
+                self.calls(id, span);
+                (self.signature(id, span), Known::new())
+            }
+            Found::TraitFunction(function) => {
+                self.unknown_effects(function, span);
+                (self.bare_signature(function, false), Known::new())
+            }
+            Found::Library(function, known) => {
+                if has_attribute(function, "io") {
+                    self.impure(span, format!("uses `{name}`"));
+                }
+                (self.bare_signature(function, true), known)
+            }
+            Found::Value { .. } | Found::Nothing => return Ty::Unknown,
+        };
+        self.call(signature, known, types, args, span, expected)
+    }
+
+    /// `Config(...)` or `UserId(5)`
+    fn make_value(&mut self, name: &str, args: &[Arg], at: Span, span: Span) -> Ty {
+        if LATER_TYPES.contains(&name) {
+            self.quiet_args(args);
+            return self.skip(&format!("`{name}`"));
+        }
+        let Some(Some(id)) = self.type_names.get(name).copied() else {
+            self.quiet_args(args);
+            self.raise(&[Ty::Unknown], span);
+            if self.is_builtin_type(name) {
+                let help = if name == "Map" { "write `[:]`" } else { "write the value itself, or use `parse`" };
+                self.error_help(at, format!("`{name}` is not made this way"), help);
+            }
+            return Ty::Unknown;
+        };
+        let fields = match &self.types[id].kind {
+            TypeKindInfo::Data(fields) => fields.clone(),
+            TypeKindInfo::Distinct(base) => {
+                vec![ParamInfo { name: "value".into(), ty: base.clone(), has_default: false }]
+            }
+            TypeKindInfo::Enum(all) => {
+                let help = format!("choose a variant, as in `{name}.{}`", all.first().map_or("", |(n, _)| n));
+                self.quiet_args(args);
+                self.error_help(at, format!("`{name}` is an enum"), help);
+                return Ty::Named(id);
+            }
+            TypeKindInfo::Trait(_) => {
+                self.quiet_args(args);
+                self.error(at, format!("`{name}` is a trait, so it has no values of its own"));
+                return Ty::Unknown;
+            }
+        };
+        self.separate(|c| c.build(name, fields, args, span));
+        Ty::Named(id)
+    }
+
+    /// Checks a call and returns its result. `known` holds type parameters already worked out.
+    fn call(&mut self, signature: Signature, mut known: Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        if !types.is_empty() {
+            if types.len() == signature.generics.len() {
+                for (written, (name, _)) in types.iter().zip(&signature.generics) {
+                    let ty = self.element(written, "a type parameter");
+                    known.insert(name.clone(), ty);
+                }
+            } else {
+                let message = format!("`{}` takes {}", signature.name, count(signature.generics.len(), "type parameter"));
+                self.error(span, message);
+            }
+        }
+        // Match arguments to parameters.
+        let mut chosen: Vec<Option<&Expr>> = vec![None; signature.params.len()];
+        for (i, arg) in args.iter().enumerate() {
+            let index = match &arg.label {
+                Some(label) => signature.params.iter().position(|p| p.name == label.text),
+                None => (i < signature.params.len()).then_some(i),
+            };
+            match index {
+                Some(index) if chosen[index].is_none() => chosen[index] = Some(&arg.value),
+                Some(index) => {
+                    self.error(arg.value.span, format!("`{}` is given twice", signature.params[index].name));
+                }
+                None => {
+                    self.separate(|c| c.expr(&arg.value, None));
+                    match &arg.label {
+                        Some(label) => {
+                            let diag = Diag::new(label.span, format!("`{}` has no parameter `{}`", signature.name, label.text));
+                            let names = signature.params.iter().map(|p| p.name.as_str());
+                            self.errors.push(suggest(diag, &label.text, names));
+                        }
+                        None => {
+                            let message = format!("`{}` takes {}", signature.name, count(signature.params.len(), "value"));
+                            self.error(arg.value.span, message);
+                        }
+                    }
+                }
+            }
+        }
+        let missing: Vec<String> = signature
+            .params
+            .iter()
+            .zip(&chosen)
+            .filter(|(p, c)| c.is_none() && !p.has_default)
+            .map(|(p, _)| if p.name.is_empty() { "a value".into() } else { format!("`{} {}`", self.show(&p.ty.fill(&known)), p.name) })
+            .collect();
+        if !missing.is_empty() {
+            self.error(span, format!("`{}` still needs {}", signature.name, missing.join(", ")));
+        }
+        // Closures come last, because the other arguments may settle their parameter types.
+        let mut fails: Vec<Ty> = Vec::new();
+        for closures in [false, true] {
+            for (param, value) in signature.params.iter().zip(&chosen) {
+                let Some(value) = value else { continue };
+                let is_closure = matches!(value.kind, ExprKind::Closure { .. });
+                if is_closure != closures {
+                    continue;
+                }
+                let ty = self.argument(value, &param.ty, &mut known, &signature);
+                if signature.passes_errors
+                    && let Ty::Func { fails: more, .. } = ty
+                {
+                    fails.extend(more);
+                }
+            }
+        }
+        for (name, bounds) in &signature.generics {
+            if !known.contains_key(name)
+                && let Some(expected) = expected
+            {
+                unify(&signature.result, expected.present(), &mut known, name);
+            }
+            let Some(ty) = known.get(name).cloned() else {
+                if missing.is_empty() {
+                    let help = format!("state it, as in `{}<Int>(...)`, or give the result a type", signature.name);
+                    self.error_help(span, format!("the type `{name}` of `{}` is not clear", signature.name), help);
+                }
+                known.insert(name.clone(), Ty::Unknown);
+                continue;
+            };
+            if ty.is_optional() {
+                self.error_help(span, format!("`{name}` of `{}` would be `{}`, but type parameters cannot be optional", signature.name, self.show(&ty)), "remove missing values first, with `filter` or `??`");
+                known.insert(name.clone(), Ty::Unknown);
+                continue;
+            }
+            for bound in bounds {
+                if !self.satisfies(&ty, bound) {
+                    let what = match bound {
+                        Bound::Ord => "has no order",
+                        Bound::Hash => "cannot be a key",
+                        Bound::Eq => "cannot be compared",
+                        Bound::Trait(id) => &format!("is not `{}`", self.types[*id].name),
+                    };
+                    let message = format!("`{}` needs `{name}: {}`, but `{}` {what}", signature.name, self.show_bound(bound), self.show(&ty));
+                    self.error(span, message);
+                }
+            }
+        }
+        fails.extend(signature.fails.iter().map(|f| f.fill(&known)));
+        self.raise(&fails, span);
+        signature.result.fill(&known)
+    }
+
+    fn show_bound(&self, bound: &Bound) -> String {
+        match bound {
+            Bound::Eq => "Eq".into(),
+            Bound::Hash => "Hash".into(),
+            Bound::Ord => "Ord".into(),
+            Bound::Trait(id) => self.types[*id].name.clone(),
+        }
+    }
+
+    fn argument(&mut self, value: &Expr, wanted: &Ty, known: &mut Known, signature: &Signature) -> Ty {
+        let open: Vec<&String> = signature
+            .generics
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| !known.contains_key(*name) && wanted.any(&mut |t| matches!(t, Ty::Param(p) if p == *name)))
+            .collect();
+        let filled = wanted.fill(known);
+        if open.is_empty() {
+            let ty = self.separate(|c| c.expr(value, Some(&filled)));
+            let branches = matches!(value.kind, ExprKind::If { .. } | ExprKind::Match { .. });
+            if !branches && !self.fits_argument(&ty, &filled, signature.passes_errors) {
+                self.mismatch(&ty, &filled, value.span);
+            }
+            return ty;
+        }
+        // Closures still need their parameter types; other values are read on their own.
+        // `?` marks the open ones, so they are not confused with the caller's own type parameters.
+        let marks = open.iter().map(|name| (name.to_string(), Ty::Param(format!("?{name}")))).collect();
+        let marked = filled.fill(&marks);
+        let guide = matches!(value.kind, ExprKind::Closure { .. }).then_some(&marked);
+        let ty = self.separate(|c| c.expr(value, guide));
+        for name in open {
+            unify(wanted, &ty, known, name);
+        }
+        let filled = wanted.fill(known);
+        if !has_open_params(&filled, signature, known) && !self.fits_argument(&ty, &filled, signature.passes_errors) {
+            self.mismatch(&ty, &filled, value.span);
+        }
+        ty
+    }
+
+    fn fits_argument(&self, ty: &Ty, wanted: &Ty, passes_errors: bool) -> bool {
+        match (ty, wanted) {
+            (Ty::Func { params, result, .. }, Ty::Func { .. }) if passes_errors => {
+                let quiet = Ty::Func { params: params.clone(), result: result.clone(), fails: Vec::new() };
+                self.fits(&quiet, wanted)
+            }
+            _ => self.fits(ty, wanted),
+        }
+    }
+}
+
+impl Shapes<Ty> for Checker<'_> {
+    fn shapes(&self, ty: &Ty) -> Option<Vec<Shape>> {
+        Some(match ty {
+            Ty::Bool => vec![Shape::Bool(true), Shape::Bool(false)],
+            Ty::Optional(_) => vec![Shape::None, Shape::Present],
+            Ty::Tuple(_) => vec![Shape::Tuple],
+            Ty::Errors(all) => (0..all.len()).map(Shape::Case).collect(),
+            Ty::Named(id) => match &self.types[*id].kind {
+                TypeKindInfo::Enum(all) => (0..all.len()).map(Shape::Case).collect(),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn parts(&self, ty: &Ty, shape: &Shape) -> Vec<Ty> {
+        match (ty, shape) {
+            (Ty::Optional(inner), Shape::Present) => vec![(**inner).clone()],
+            (Ty::Tuple(parts), Shape::Tuple) => parts.clone(),
+            (Ty::Errors(all), Shape::Case(i)) => vec![all[*i].clone()],
+            (Ty::Named(id), Shape::Case(i)) => match &self.types[*id].kind {
+                TypeKindInfo::Enum(all) => all[*i].1.iter().map(|f| f.ty.clone()).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn write(&self, ty: &Ty, shape: &Shape, parts: &[String]) -> String {
+        match (ty, shape) {
+            (_, Shape::None) => "none".into(),
+            (Ty::Optional(_), Shape::Present) => if parts[0] == "_" { "a value".into() } else { parts[0].clone() },
+            (_, Shape::Bool(b)) => b.to_string(),
+            (_, Shape::Tuple) => format!("({})", parts.join(", ")),
+            (_, Shape::Literal(text)) => text.clone(),
+            (Ty::Errors(all), Shape::Case(i)) => format!("{} e", self.show(&all[*i])),
+            (Ty::Named(id), Shape::Case(i)) => match &self.types[*id].kind {
+                TypeKindInfo::Enum(all) if parts.is_empty() => format!(".{}", all[*i].0),
+                TypeKindInfo::Enum(all) => format!(".{}({})", all[*i].0, parts.join(", ")),
+                _ => "_".into(),
+            },
+            _ => "_".into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Helpers
+
+fn is_jump(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Return(_) | ExprKind::Fail(_) | ExprKind::Break | ExprKind::Continue)
+}
+
+/// Values that take their type from what is around them.
+fn is_flexible(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Variant(_) | ExprKind::None | ExprKind::List(_) => true,
+        ExprKind::Unary { op: UnaryOp::Negate, value } => is_flexible(value),
+        ExprKind::Call { function, .. } => matches!(function.kind, ExprKind::Variant(_)),
+        ExprKind::Binary { left, right, .. } => is_flexible(left) && is_flexible(right),
+        _ => false,
+    }
+}
+
+/// Whether a type mentions a type parameter that is still being worked out.
+fn is_open(ty: &Ty) -> bool {
+    ty.any(&mut |t| matches!(t, Ty::Param(name) if name.starts_with('?')))
+}
+
+fn has_open_params(ty: &Ty, signature: &Signature, known: &Known) -> bool {
+    ty.any(&mut |t| matches!(t, Ty::Param(p) if !known.contains_key(p) && signature.generics.iter().any(|(n, _)| n == p)))
+}
+
+/// Finds what the type parameter `name` must be for `wanted` to become `found`.
+fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
+    match (wanted, found) {
+        (Ty::Param(p), _) if p == name => {
+            if !known.contains_key(name) && *found != Ty::Never {
+                known.insert(name.into(), found.clone());
+            }
+        }
+        (Ty::Optional(a), Ty::Optional(b)) => unify(a, b, known, name),
+        (Ty::Optional(_), Ty::None) => {}
+        (Ty::Optional(a), _) => unify(a, found, known, name),
+        (Ty::List(a), Ty::List(b)) => unify(a, b, known, name),
+        (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => {
+            unify(a, c, known, name);
+            unify(b, d, known, name);
+        }
+        (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name)),
+        (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => {
+            a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name));
+            unify(ra, rb, known, name);
+        }
+        _ => {}
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    match n {
+        0 => format!("no {what}s"),
+        1 => format!("1 {what}"),
+        _ => format!("{n} {what}s"),
+    }
+}
+
+fn literal_text(value: &ExprKind) -> String {
+    match value {
+        ExprKind::Int(text) | ExprKind::Float(text) => text.clone(),
+        ExprKind::Char(c) => format!("{c:?}"),
+        ExprKind::Str(parts) => match parts.first() {
+            Some(StrPart::Text(text)) => format!("{text:?}"),
+            _ => "\"\"".into(),
+        },
+        ExprKind::Unary { value, .. } => format!("-{}", literal_text(&value.kind)),
+        _ => "_".into(),
+    }
+}
+
+/// Adds "did you mean" if a known name is a near miss.
+fn suggest<'n>(diag: Diag, name: &str, known: impl IntoIterator<Item = &'n str>) -> Diag {
+    let limit = (name.chars().count().div_ceil(3)).clamp(1, 3);
+    let best = known.into_iter().map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= limit).min();
+    match best {
+        Some((_, known)) => diag.help(format!("did you mean `{known}`?")),
+        None => diag,
+    }
+}
+
+/// How many letters must change to turn one word into the other.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (corner + usize::from(x != *y)).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+// Finding which variables are assigned. `inside` says whether the code counts yet, and `closures` whether
+// entering a closure makes it count.
+
+fn assigned_in_block(block: &Block, inside: bool, closures: bool, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        assigned_in_stmt(stmt, inside, closures, out);
+    }
+}
+
+fn assigned_in_stmt(stmt: &Stmt, inside: bool, closures: bool, out: &mut HashSet<String>) {
+    let mut expr = |e: &Expr| assigned_in_expr(e, inside, closures, out);
+    match &stmt.kind {
+        StmtKind::Declare { value, .. } => value.iter().for_each(expr),
+        StmtKind::Use { value, .. } | StmtKind::Assert { value, .. } => expr(value),
+        StmtKind::Expr(value) => expr(value),
+        StmtKind::Assign { place, value, .. } => {
+            expr(place);
+            expr(value);
+            let mut root = place;
+            while let ExprKind::Member { object, .. } | ExprKind::Index { object, .. } = &root.kind {
+                root = object;
+            }
+            if let (ExprKind::Name(name), true) = (&root.kind, inside) {
+                out.insert(name.clone());
+            }
+        }
+        StmtKind::For { items, body, .. } => {
+            expr(items);
+            assigned_in_block(body, inside, closures, out);
+        }
+        StmtKind::While { condition, body } => {
+            expr(condition);
+            assigned_in_block(body, inside, closures, out);
+        }
+        StmtKind::Scope { body, .. } => assigned_in_block(body, inside, closures, out),
+        StmtKind::Defer(Body_::Block(body)) => assigned_in_block(body, inside, closures, out),
+        StmtKind::Defer(Body_::Expr(value)) => expr(value),
+        StmtKind::Widget { widget, children } => {
+            expr(widget);
+            assigned_in_block(children, inside, closures, out);
+        }
+    }
+}
+
+fn assigned_in_expr(e: &Expr, inside: bool, closures: bool, out: &mut HashSet<String>) {
+    let mut expr = |e: &Expr| assigned_in_expr(e, inside, closures, out);
+    match &e.kind {
+        ExprKind::Closure { body, .. } => match &**body {
+            Body_::Block(block) => assigned_in_block(block, inside || closures, closures, out),
+            Body_::Expr(value) => assigned_in_expr(value, inside || closures, closures, out),
+        },
+        ExprKind::Block(block) | ExprKind::Unsafe(block) => assigned_in_block(block, inside, closures, out),
+        ExprKind::If { condition, then, otherwise } => {
+            expr(condition);
+            otherwise.iter().for_each(|e| expr(e));
+            assigned_in_block(then, inside, closures, out);
+        }
+        ExprKind::Match { value, arms } => {
+            expr(value);
+            for arm in arms {
+                arm.guard.iter().for_each(&mut expr);
+                expr(&arm.body);
+            }
+        }
+        ExprKind::CatchBlock { value, body, .. } => {
+            expr(value);
+            assigned_in_block(body, inside, closures, out);
+        }
+        ExprKind::Fallback { value, fallback } | ExprKind::Catch { value, fallback } => {
+            expr(value);
+            expr(fallback);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr(left);
+            expr(right);
+        }
+        ExprKind::Index { object, index } => {
+            expr(object);
+            expr(index);
+        }
+        ExprKind::Call { function, args, .. } => {
+            expr(function);
+            args.iter().for_each(|a| expr(&a.value));
+        }
+        ExprKind::With { object, fields } => {
+            expr(object);
+            fields.iter().for_each(|(_, v)| expr(v));
+        }
+        ExprKind::Member { object, .. } => expr(object),
+        ExprKind::Unary { value, .. } | ExprKind::Try(value) | ExprKind::Fail(value) => expr(value),
+        ExprKind::Return(value) => value.iter().for_each(|e| expr(e)),
+        ExprKind::List(items) | ExprKind::Tuple(items) => items.iter().for_each(expr),
+        ExprKind::Map(entries) => entries.iter().for_each(|(k, v)| {
+            expr(k);
+            expr(v);
+        }),
+        ExprKind::Str(parts) => parts.iter().for_each(|p| {
+            if let StrPart::Expr(e) = p {
+                expr(e);
+            }
+        }),
+        _ => {}
+    }
+}

@@ -1,0 +1,80 @@
+// Signatures of the standard library, as far as the checker knows it.
+// A trait here is a group of functions: a module, or the methods of a built-in type.
+//   @property  read without parentheses
+//   @io        does input or output, so it is not pure
+//   @number    only for lists of numbers
+//   @strings   only for lists of strings
+
+trait Global {
+    @io void print(String text)
+}
+
+trait Fs {
+    @io String read_text(String path) fails IoError
+    @io void write_text(String path, String text) fails IoError
+}
+
+trait Json {
+    X decode<X>(String text) fails JsonError
+    String encode<X>(X value)
+}
+
+trait Env {
+    @property String[] args()
+}
+
+trait Text {
+    @property Int length()
+    Bool is_empty()
+    Bool is_blank()
+    Bool contains(String part)
+    Bool starts_with(String part)
+    Bool ends_with(String part)
+    String lowercase()
+    String uppercase()
+    String trim()
+    String replace(String old, String new)
+    String[] split(String separator)
+    String[] split_whitespace()
+    String[] lines()
+}
+
+trait Whole {
+    Float to_float()
+}
+
+// T is the element type.
+trait List {
+    @property Int length()
+    @property T? first()
+    @property T? last()
+    Bool is_empty()
+    T? get(Int index)
+    Bool contains(T item)
+    T[] take(Int count)
+    T[] drop(Int count)
+    T[] reverse()
+    T[] remove_at(Int index)
+    (Int, T)[] enumerate()
+    U[] map<U>((T) => U change)
+    T[] filter((T) => Bool keep)
+    T? find((T) => Bool test)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    T[] sort_by<U: Ord>((T) => U key)
+    Map<U, T[]> group_by<U: Hash>((T) => U key)
+    (T[], T[]) partition((T) => Bool test)
+    @number T sum()
+    @strings String join(String separator)
+}
+
+// K is the key type and V the value type.
+trait Map {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    Map<K, V> remove(K key)
+}
