@@ -245,6 +245,12 @@ impl Hub {
         }
     }
 
+    /// Whether the thread that asks is the only one.
+    pub fn is_alone(&self) -> bool {
+        let state = self.lock();
+        state.running + state.returning + state.waiting == 1 && state.queue.is_empty()
+    }
+
     pub fn changes(&self) -> u64 {
         self.lock().changes
     }

@@ -1431,9 +1431,13 @@ impl<'a, 'o> Machine<'a, 'o> {
             Err(problem) => return wrong(problem),
         };
         let outer = std::mem::replace(&mut self.foreign_at, span);
-        let this: *mut Self = self;
-        // SAFETY: C code may call back, which uses this machine through the pointer. Nothing else uses it meanwhile.
-        unsafe { call.run(this.cast()) };
+        if crate::check::has_attribute(info.decl, "blocking") && !self.is_alone() {
+            self.call_apart(&mut call);
+        } else {
+            let this: *mut Self = self;
+            // SAFETY: C code may call back, which uses this machine through the pointer. Nothing else uses it meanwhile.
+            unsafe { call.run(this.cast()) };
+        }
         self.foreign_at = outer;
         if let Some(stop) = self.foreign_stop.take() {
             return Err(stop);

@@ -228,8 +228,46 @@ fn a_problem_in_a_callback_waits_for_c() {
 fn c_keeps_functions() {
     let functions = "data Handler(Int32 factor, (Int32) => Int32 call, ((Int32) => Int32)? other)\nvoid remember(keep ((Int32) => Int32)? call)\nInt32 call_remembered(Int32 n)\nInt32 set_handler(in Handler handler)";
     // One test, because the library remembers one function for the whole process.
-    let source = "void start(Int32 plus) {\n unsafe { remember(n => n + plus) }\n}\nstart(100)\nprint(\"{unsafe { call_remembered(1) }}\")\nunsafe { remember(none) }\nprint(\"{unsafe { call_remembered(1) }}\")\nprint(\"{unsafe { set_handler(Handler(3, n => n * 5, none)) }} {unsafe { call_remembered(4) }}\")";
-    prints(&library(functions, source), "101\n-1\n3 20");
+    let source = "void start(Int32 plus) {\n unsafe { remember(n => n + plus) }\n}\nstart(100)\nprint(\"{unsafe { call_remembered(1) }}\")\nunsafe { remember(none) }\nprint(\"{unsafe { call_remembered(1) }}\")\nprint(\"{unsafe { set_handler(Handler(3, n => n * 5, none)) }} {unsafe { call_remembered(4) }}\")\nscope s { print(\"{s.start(() => unsafe { slowly(5) }).join()}\") }";
+    prints(&library(&format!("{functions}\n@blocking Int32 slowly(Int32 n) = \"call_remembered\""), source), "101\n-1\n3 20\n25");
+}
+
+const SIGNALS: &str = "void signal(Int32 which)\n@blocking Bool wait_for_signal(Int32 which)\n@blocking Int32 each(Int32 count, (Int32) => Int32 visit)\nInt32 each_here(Int32 count, (Int32) => Int32 visit) = \"each\"";
+
+#[test]
+fn others_go_on_during_blocking_calls() {
+    // Each would wait in vain if the call held up the task that gives the signal. The signals have different numbers,
+    // because all tests share the library.
+    prints(&library(SIGNALS, "scope s {\n var! t = s.start(() => unsafe { wait_for_signal(1) })\n s.start(() => unsafe { signal(1) })\n print(\"{t.join()}\")\n}"), "true");
+    // The code that started the tasks waits in C itself.
+    prints(&library(SIGNALS, "scope s {\n s.start(() => unsafe { signal(2) })\n print(\"{unsafe { wait_for_signal(2) }}\")\n}"), "true");
+    // More parallel tasks than threads that may compute at once.
+    prints(&library(SIGNALS, "scope s {\n Task<Bool>[] all\n while all.length < 100 { all += [s.spawn(() => unsafe { wait_for_signal(3) })] }\n s.spawn(() => unsafe { signal(3) })\n print(\"{all.map(t => t.join()).filter(b => b).length}\")\n}"), "100");
+    // Nobody else is there.
+    prints(&library(SIGNALS, "unsafe { signal(4) }\nprint(\"{unsafe { wait_for_signal(4) }}\")"), "true");
+    // What C returns after the task was cancelled is dropped, and `defer` still runs.
+    prints(
+        &library(SIGNALS, "scope s {\n var! t = s.start(() => {\n defer print(\"end\")\n _ = unsafe { wait_for_signal(5) }\n while true { _ = 1 }\n })\n s.start(() => {\n t.cancel()\n unsafe { signal(5) }\n })\n}\nprint(\"after\")"),
+        "end\nafter",
+    );
+}
+
+#[test]
+fn c_calls_back_during_blocking_calls() {
+    // The function changes what it captured, waits for another task, and calls C again.
+    let source = "var! (to, from) = channel<Int32>(capacity: 1)\nInt32 total\nscope s {\n var! t = s.start(() => unsafe { each(4, i => {\n total += from.receive() ?? 0\n total += unsafe { each(3, _j => 1) }\n return if i < 2 { 1 } else { 0 }\n }) })\n Int32[]! numbers = [10, 20, 30]\n s.start(() => { for n in numbers { to.send(n) } })\n print(\"{t.join()} {total}\")\n}";
+    prints(&library(SIGNALS, source), "3 69");
+    // In a parallel task.
+    prints(&library(SIGNALS, "scope s {\n var! t = s.spawn(() => {\n Int32 n = 0\n _ = unsafe { each(5, i => {\n n += i\n return 1\n }) }\n return n\n })\n print(\"{t.join()}\")\n}"), "10");
+    let (out, problem) = run(&library(SIGNALS, "Int zero\nscope s { s.start(() => { _ = unsafe { each(5, i => {\n print(\"{i}\")\n if i == 2 { print(\"{1 / zero}\") }\n return 1\n}) } }) }\nprint(\"after\")"));
+    assert_eq!((out.as_str(), problem.as_deref()), ("0\n1\n2\n", Some("this divides by zero")));
+}
+
+#[test]
+fn calls_to_c_end_in_any_order() {
+    // The first call ends while a function of the second one waits.
+    let source = "var! (to_a, a) = channel<Int>(capacity: 9)\nvar! (to_b, b) = channel<Int>(capacity: 9)\nscope s {\n s.start(() => { _ = unsafe { each_here(1, _i => {\n _ = a.receive()\n return 1\n }) }\n print(\"a\")\n to_b.send(1)\n to_b.send(2) })\n s.start(() => { _ = unsafe { each_here(2, _i => {\n to_a.send(1)\n _ = b.receive()\n return 1\n }) }\n print(\"b\") })\n}";
+    prints(&library(SIGNALS, source), "a\nb");
 }
 
 /// The way to read what is at an address: C copies it.

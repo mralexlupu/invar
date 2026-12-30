@@ -594,6 +594,33 @@ fn a_window_responds_while_a_handler_waits() {
     assert_eq!(out, "closed\n");
 }
 
+/// `usleep` is not in the standard library of Windows.
+#[cfg(unix)]
+#[test]
+fn a_window_responds_during_a_blocking_call() {
+    let source = "extern \"C\" { @blocking Int32 usleep(UInt32 time) }
+        entity S {
+            Int n
+            func slow() {
+                _ = unsafe { usleep(900000) }
+                n += 100
+            }
+            func add() { n += 1 }
+            view {
+                Text(\"n {n}\")
+                Button(\"Slow\", slow)
+                Button(\"Add\", add)
+            }
+        }
+        try ui.run(\"S\", S())";
+    with(source, |user| {
+        user.click("Slow");
+        user.click("Add");
+        assert!(user.shows("\"n 1\""));
+        user.waits_for(|u| u.shows("\"n 101\""));
+    });
+}
+
 #[test]
 fn a_flood_of_values_leaves_room_for_the_user() {
     let source = "func pour(Sender<Int> out) { while true { out.send(1) } }

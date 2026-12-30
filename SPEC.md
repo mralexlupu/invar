@@ -495,7 +495,13 @@ extern "C" from "shell32" {
   = "memcpy"`.
 - Foreign functions cannot be passed around as values. Undoing an action does not undo what foreign code did.
 - If foreign code crashes, the program ends at once, which loses as much as a power cut.
-- Foreign calls that may block are marked `@blocking` and will run on a separate thread. For now they hold up the program.
+- Foreign functions that may take long are marked `@blocking`. While one runs, the task that called it waits, and other
+  tasks and windows go on. Without the mark, a call holds up all tasks that take turns with it.
+  - C runs the function on any thread, so do not mark one that depends on its thread, such as one that handles the
+    messages of a window. Several calls can run at the same time, if tasks make them; if the library does not allow that,
+    use a `Mutex`.
+  - Functions that C calls back run in the task that made the call, and may wait.
+  - Cancelling does not end C code: the task stops once C has returned.
 - Not possible yet: C's `float` and `long`, arrays, unions, structs without the usual gaps between fields, and functions
   with `...`.
 

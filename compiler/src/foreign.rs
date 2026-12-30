@@ -3,6 +3,7 @@
 use crate::ast::{Function, Passing, ResultType};
 use crate::check::{TypeInfo, TypeKindInfo, has_attribute};
 use crate::run::Machine;
+use crate::tasks::Hub;
 use crate::types::Ty;
 use crate::value::Value;
 use libffi::low::ffi_cif;
@@ -14,6 +15,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 /// The most room for text that C can get at once, in characters of its kind.
@@ -496,19 +498,38 @@ extern "C" fn called(_: &ffi_cif, result: &mut u64, args: *const *const c_void, 
         std::process::abort()
     };
     if held.thread != std::thread::current().id() {
-        stop("from another thread");
+        // During a call that runs apart, the program's thread is waiting for this.
+        let relay = RELAY.get();
+        // SAFETY: `Relay::run` put it there, and takes it away before it ends.
+        match unsafe { relay.as_ref() } {
+            Some(relay) if relay.thread == held.thread => return relay.ask(Request { result, args, held }),
+            _ => stop("from another thread"),
+        }
     }
-    let machine: *mut Machine<'static, 'static> = held.current.get().cast();
+    let machine = held.current.get();
     if machine.is_null() {
         stop("while no call to C was running");
     }
+    // SAFETY: `Call::run` put the machine there, and leaves it alone until C returns. The rest comes from libffi.
+    unsafe { answer(machine, result, args, held) };
+    // Another task may have ended its call to C while the function waited.
+    held.current.set(machine);
+}
+
+/// Runs a function of the program for C.
+///
+/// # Safety
+/// `machine` is the `Machine` that made `held`, on its own thread, and nothing else uses it. C still waits for `result`,
+/// and `args` are what it passed.
+unsafe fn answer(machine: *mut c_void, result: &mut u64, args: *const *const c_void, held: &Held<'static>) {
+    let machine: *mut Machine<'static, 'static> = machine.cast();
     let callable = held.callable.clone();
     let given = callable.params.iter().enumerate().map(|(i, ty)| {
         // SAFETY: libffi passes the address of each argument, and `callable` describes them as the program did.
         unsafe { ty.take(std::slice::from_raw_parts((*args.add(i)).cast(), ty.size()), held.wide) }
     });
     let given: Result<Vec<_>, _> = given.collect();
-    // SAFETY: `Call::run` put it there, and leaves it alone until C returns.
+    // SAFETY: the caller promises it.
     let answer = unsafe { (*machine).called_from_c(&held.function, given) };
     if matches!(callable.result.kind, Kind::Void) {
         return;
@@ -521,6 +542,123 @@ extern "C" fn called(_: &ffi_cif, result: &mut u64, args: *const *const c_void, 
         Some(Value::Pointer(address)) => *address as u64,
         _ => 0,
     };
+}
+
+/// C code on another thread calls a function of the program.
+pub(crate) struct Request {
+    result: *mut u64,
+    args: *const *const c_void,
+    held: *const Held<'static>,
+}
+// SAFETY: C waits while the program's thread uses these.
+unsafe impl Send for Request {}
+
+/// What a call that runs apart has to say.
+pub(crate) enum News {
+    Asks(Request),
+    Done(LastError),
+}
+
+#[derive(Default)]
+struct Exchange {
+    news: Option<News>,
+    answered: bool,
+    /// Nobody answers any more.
+    abandoned: bool,
+    /// The thread uses nothing of the call any more.
+    ended: bool,
+}
+
+/// Connects a call to C on a thread of its own with the thread of the program.
+pub(crate) struct Relay {
+    hub: Arc<Hub>,
+    thread: ThreadId,
+    exchange: Mutex<Exchange>,
+    changed: Condvar,
+}
+
+thread_local! {
+    /// On a thread that was made for a call to C: what connects it with the program.
+    static RELAY: Cell<*const Relay> = const { Cell::new(std::ptr::null()) };
+}
+
+/// A call that goes to another thread.
+pub(crate) struct Errand(*mut Call<'static>);
+// SAFETY: the program's thread leaves the call alone until the other one is done with it.
+unsafe impl Send for Errand {}
+
+impl Relay {
+    pub fn new(hub: Arc<Hub>) -> Arc<Self> {
+        Arc::new(Relay { hub, thread: std::thread::current().id(), exchange: Mutex::default(), changed: Condvar::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Exchange> {
+        self.exchange.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Calls the C function, on the thread that this is called on.
+    pub fn run(&self, errand: Errand) {
+        RELAY.set(self);
+        // SAFETY: whoever made the errand waits for the end of this. No text or value of the program is touched here.
+        let error = unsafe { (*errand.0).invoke() };
+        RELAY.set(std::ptr::null());
+        {
+            let mut exchange = self.lock();
+            exchange.news = Some(News::Done(error));
+            exchange.ended = true;
+        }
+        self.changed.notify_all();
+        self.hub.poke();
+    }
+
+    /// Lets the program's thread run a function, and waits for that.
+    fn ask(&self, request: Request) {
+        // C gets zero if nobody answers.
+        // SAFETY: libffi made room for the result.
+        unsafe { *request.result = 0 };
+        {
+            let mut exchange = self.lock();
+            if exchange.abandoned {
+                return;
+            }
+            exchange.news = Some(News::Asks(request));
+        }
+        self.hub.poke();
+        let mut exchange = self.lock();
+        while !exchange.answered && !exchange.abandoned {
+            exchange = self.changed.wait(exchange).unwrap_or_else(|e| e.into_inner());
+        }
+        exchange.answered = false;
+    }
+
+    /// What happened on the other thread, if anything did.
+    pub fn news(&self) -> Option<News> {
+        self.lock().news.take()
+    }
+
+    /// Does what C asks for.
+    ///
+    /// # Safety
+    /// `machine` is the running `Machine`, and nothing uses it until this returns.
+    pub unsafe fn serve(&self, request: Request, machine: *mut c_void) {
+        // SAFETY: C waits in `ask`, so all of it is still there, and this is the thread that `held` belongs to.
+        unsafe { answer(machine, &mut *request.result, request.args, &*request.held) };
+        self.lock().answered = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Holds this thread until C is done with a call, even if the interpreter itself crashes.
+pub(crate) struct Attendance(pub Arc<Relay>);
+impl Drop for Attendance {
+    fn drop(&mut self) {
+        let mut exchange = self.0.lock();
+        exchange.abandoned = true;
+        self.0.changed.notify_all();
+        while !exchange.ended {
+            exchange = self.0.changed.wait(exchange).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// A C function that has been found.
@@ -570,17 +708,33 @@ impl<'a> Call<'a> {
     /// # Safety
     /// `machine` is the running `Machine`, and nothing uses it until this returns, except functions that C calls.
     pub unsafe fn run(&mut self, machine: *mut c_void) {
-        let given: Vec<Arg> = self.cells.iter().map(|c| Arg::new(&c.0[0])).collect();
         let outer = self.supplies.current.replace(machine);
+        // SAFETY: the caller promises it.
+        let error = unsafe { self.invoke() };
+        self.last_error.set(error);
+        self.supplies.current.set(outer);
+    }
+
+    /// The same call for another thread. It must be done with it before anything else uses this.
+    pub fn errand(&mut self) -> Errand {
+        Errand((&raw mut *self).cast())
+    }
+
+    pub fn set_last_error(&self, error: LastError) {
+        self.last_error.set(error);
+    }
+
+    /// Uses nothing that belongs to the program's thread.
+    unsafe fn invoke(&mut self) -> LastError {
+        let given: Vec<Arg> = self.cells.iter().map(|c| Arg::new(&c.0[0])).collect();
         // SAFETY: `layout` was made from the same types as `cells` and `result`, and everything that `cells` points to
         // lives as long as this. That these types match the C function is what the program promises with `unsafe`.
         unsafe {
             let ret = if matches!(self.ready.result.kind, Kind::Void) { Ret::void() } else { Ret::new(&mut self.result.0[0]) };
             self.last_error.get().restore();
             self.ready.layout.call_return_into(self.ready.code, &given, ret);
-            self.last_error.set(LastError::now());
+            LastError::now()
         }
-        self.supplies.current.set(outer);
     }
 
     /// What the call gives.
@@ -738,7 +892,7 @@ fn room(size: &Value) -> Result<usize, String> {
 /// What Windows remembers about the last failed call. The interpreter makes calls of its own between two calls of the
 /// program, so this is put back before the next one, which may be `GetLastError`.
 #[derive(Clone, Copy)]
-struct LastError(u32);
+pub(crate) struct LastError(u32);
 
 #[cfg(windows)]
 impl LastError {

@@ -257,6 +257,23 @@ pub extern "C" fn call_elsewhere(call: extern "C" fn(i32) -> i32) -> i32 {
     std::thread::spawn(move || call(1)).join().unwrap_or(-1)
 }
 
+static SIGNALS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+static SIGNALLED: std::sync::Condvar = std::sync::Condvar::new();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn signal(which: i32) {
+    SIGNALS.lock().unwrap().push(which);
+    SIGNALLED.notify_all();
+}
+
+/// Waits for a signal. Gives false if none comes for a long time.
+#[unsafe(no_mangle)]
+pub extern "C" fn wait_for_signal(which: i32) -> bool {
+    let time = std::time::Duration::from_secs(10);
+    let (_guard, result) = SIGNALLED.wait_timeout_while(SIGNALS.lock().unwrap(), time, |all| !all.contains(&which)).unwrap();
+    !result.timed_out()
+}
+
 /// # Safety
 /// `compare` only reads.
 #[unsafe(no_mangle)]

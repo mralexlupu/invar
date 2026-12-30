@@ -5,6 +5,7 @@
 //! itself. A task that waits looks again, in each of its turns, whether it can go on.
 
 use super::*;
+use crate::foreign::{Attendance, Call, News, Relay};
 use crate::tasks::{Halt, Outcome, Task};
 use corosensei::{Coroutine, CoroutineResult, Yielder, stack::DefaultStack};
 use std::cell::RefCell;
@@ -163,6 +164,33 @@ impl<'a, 'o> Machine<'a, 'o> {
             match done {
                 Ok(Ok(value)) => return value.expect("the thread took it"),
                 Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Whether no other task exists that could go on while this code does something.
+    pub(super) fn is_alone(&self) -> bool {
+        self.turns.pause.is_null() && self.turns.routines.is_empty() && self.hub.is_alone()
+    }
+
+    /// Calls a C function that may take long on a thread of its own. Other tasks run meanwhile, and so do functions of
+    /// the program that C calls, in this task.
+    pub(super) fn call_apart(&mut self, call: &mut Call<'a>) {
+        let relay = Relay::new(self.hub.clone());
+        let (theirs, errand) = (relay.clone(), call.errand());
+        let this: *mut Self = self;
+        if std::thread::Builder::new().stack_size(crate::TASK_STACK).spawn(move || theirs.run(errand)).is_err() {
+            // There are too many threads, so it has to happen here.
+            // SAFETY: as in `call_foreign`.
+            return unsafe { call.run(this.cast()) };
+        }
+        let _attendance = Attendance(relay.clone());
+        loop {
+            match self.wait(Wait::Outside, |_| relay.news()) {
+                // SAFETY: C waits for this, and nothing else uses the machine meanwhile.
+                Ok(News::Asks(request)) => unsafe { relay.serve(request, (&raw mut *self).cast()) },
+                Ok(News::Done(error)) => return call.set_last_error(error),
                 Err(_) => {}
             }
         }
