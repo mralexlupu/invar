@@ -100,6 +100,9 @@ impl<'a> Machine<'a, '_> {
     }
 
     fn ask(&mut self, question: Ask) -> Eval<'a> {
+        if self.is_task {
+            return self.failure("UiError", "a parallel task cannot open a dialog");
+        }
         let link = &self.window.link;
         let answer = link.to.send(Message::Ask(question)).ok().and_then(|()| link.from.recv().ok());
         match answer {
@@ -110,6 +113,9 @@ impl<'a> Machine<'a, '_> {
     }
 
     fn open_window(&mut self, title: &str, shown: Value<'a>, span: Span) -> Eval<'a> {
+        if self.is_task {
+            return self.failure("UiError", "a parallel task cannot open a window");
+        }
         if self.window.is_open {
             return self.failure("UiError", "a window is already open");
         }

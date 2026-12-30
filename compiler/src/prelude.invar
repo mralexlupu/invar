@@ -4,14 +4,23 @@
 //   @io        does input or output, so it is not pure
 //   @number    only for lists of numbers
 //   @strings   only for lists of strings
+//   @called    cannot be passed around, only called
 
 trait Global {
     @io void print(String text)
+    @io (Sender<X>, Receiver<X>) channel<X>(Int capacity)
 }
 
 trait Fs {
     @io String read_text(String path) fails IoError
     @io void write_text(String path, String text) fails IoError
+    @io Bytes read_bytes(String path) fails IoError
+    // Every file in a folder and the folders inside it. Folders that cannot be read count as empty.
+    @io String[] walk(String folder)
+}
+
+trait Hash {
+    Bytes sha256(Bytes data)
 }
 
 trait Json {
@@ -45,6 +54,27 @@ trait Text {
     String[] split(String separator)
     String[] split_whitespace()
     String[] lines()
+}
+
+trait Bytes {
+    @property Int length()
+    String hex()
+}
+
+// T is the result type. `join` can also fail with the task's own errors.
+trait Task {
+    @io @called T join()
+    @io void cancel()
+}
+
+trait Sender {
+    @io void send(T value)
+    @io void close()
+}
+
+trait Receiver {
+    // `none` once the channel has closed and nothing is left in it.
+    @io T? receive()
 }
 
 trait Whole {

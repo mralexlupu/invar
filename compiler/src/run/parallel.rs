@@ -1,0 +1,224 @@
+//! Runs scopes and tasks.
+
+use super::*;
+use crate::tasks::{Halt, Outcome, Parcel, STUCK, Scope, Task, channel};
+
+/// The most values that can wait in a channel.
+const MAX_CAPACITY: i64 = 1_000_000;
+
+/// What a task runs.
+enum Work<'a> {
+    /// The body of a closure, with the names it uses.
+    Code(&'a Body, Vec<(&'a str, Parcel)>, Option<Parcel>),
+    Function(usize),
+}
+
+/// Waits for the tasks of a scope even if the interpreter itself crashes, because they use what it holds.
+struct Guard(Arc<Scope>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.cancel();
+        self.0.finish();
+    }
+}
+
+impl<'a, 'o> Machine<'a, 'o> {
+    /// Stops here if the task was cancelled.
+    pub(super) fn go_on(&self) -> Eval<'a, ()> {
+        // An action happens completely or not at all, and it never waits, so it is left to finish.
+        if !self.is_cleaning && self.marks.is_empty() && self.token.is_cancelled() { Err(Stop::Cancel) } else { Ok(()) }
+    }
+
+    fn halted<T>(&self, halt: Halt, span: Span) -> Eval<'a, T> {
+        match halt {
+            Halt::Cancelled => Err(Stop::Cancel),
+            Halt::Stuck => crash(span, STUCK),
+        }
+    }
+
+    pub(super) fn scope(&mut self, name: &'a Name, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let scope = Scope::new(self.hub.clone(), self.token.clone());
+        let guard = Guard(scope.clone());
+        let outer = std::mem::replace(&mut self.token, scope.token.clone());
+        let size = env.vars.len();
+        bind(env, &name.text, Value::Scope(scope.clone()));
+        let result = self.block(body, env);
+        env.vars.truncate(size);
+        self.token = outer;
+        if result.is_err() {
+            // The code left early, so nobody needs the tasks.
+            scope.cancel();
+        }
+        let trouble = scope.finish();
+        drop(guard);
+        match (trouble.as_deref(), result) {
+            (_, Err(stop @ Stop::Crash(_))) => Err(stop),
+            (Some(Outcome::Crashed(diag)), _) => {
+                let mut diag = diag.clone();
+                if diag.span == Span::default() {
+                    diag.span = span;
+                }
+                Err(Stop::Crash(diag))
+            }
+            _ if !self.is_cleaning && self.token.is_cancelled() => Err(Stop::Cancel),
+            (Some(Outcome::Failed(error, place)), _) => Err(Stop::Leave(error.unpack(), *place)),
+            (_, result) => result,
+        }
+    }
+
+    pub(super) fn spawn(&mut self, scope: &Arc<Scope>, arg: &'a Expr, span: Span, env: &Env<'a>) -> Eval<'a> {
+        let lost = || crash(arg.span, "this uses a value that belongs to one task; this is a bug in Invar");
+        let work = match (&arg.kind, self.program.globals.get(&arg.span)) {
+            (ExprKind::Closure { body, .. }, _) => {
+                let used = self.program.captures.get(&arg.span);
+                let mut vars = Vec::new();
+                for name in used.iter().flat_map(|u| &u.names) {
+                    let Some(value) = local(env, name) else { return lost() };
+                    let Some(parcel) = Parcel::pack(&value.borrow()) else { return lost() };
+                    vars.push((name.as_str(), parcel));
+                }
+                let this = match &env.this {
+                    Some(this) if used.is_some_and(|u| u.this) => match Parcel::pack(this) {
+                        Some(parcel) => Some(parcel),
+                        None => return lost(),
+                    },
+                    _ => None,
+                };
+                Work::Code(body, vars, this)
+            }
+            (_, Some(Global::Function(id))) => Work::Function(*id),
+            _ => return lost(),
+        };
+        let (sources, program, args, out, hub, quiet) = (self.sources, self.program, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
+        let ids = self.next_id.clone();
+        let run = move |token: &Arc<crate::tasks::Token>| {
+            // Its windows would be nobody's, so the other end of the link is dropped at once.
+            let (link, _) = crate::ui::connect();
+            let mut machine = Machine::new(sources, program, args, out, link);
+            machine.hub = hub;
+            machine.token = token.clone();
+            machine.next_id = ids;
+            machine.is_task = true;
+            machine.quiet = quiet;
+            let result = match work {
+                Work::Code(body, vars, this) => {
+                    let mut env = Env { vars: Vec::new(), this: this.map(|t| t.unpack()) };
+                    for (name, parcel) in vars {
+                        bind(&mut env, name, parcel.unpack());
+                    }
+                    machine.body(body, &mut env)
+                }
+                Work::Function(id) => machine.call_declared(id, None, Vec::new(), span),
+            };
+            let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Invar")));
+            let outcome = match result {
+                Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
+                Err(Stop::Fail(error) | Stop::Leave(error, _)) => Parcel::pack(&error).map_or_else(lost, |e| Outcome::Failed(e, span)),
+                Err(Stop::Crash(diag)) => Outcome::Crashed(diag),
+                Err(Stop::Cancel | Stop::Return(_) | Stop::Break | Stop::Continue) => Outcome::Cancelled,
+            };
+            // Saves the stores that the task opened.
+            match machine.finish(None) {
+                Some(problem) if !matches!(outcome, Outcome::Crashed(_)) => Outcome::Crashed(Box::new(problem)),
+                _ => outcome,
+            }
+        };
+        // SAFETY: `scope` above waits for every task before it returns, whatever happens. The program, its source and
+        // the output live longer than this machine.
+        match unsafe { scope.start(run) } {
+            Some(task) => Ok(Value::Task(task)),
+            None => crash(span, "this scope has ended, so it cannot start tasks"),
+        }
+    }
+
+    pub fn call_task(&mut self, task: &Task, name: &str, span: Span) -> Eval<'a> {
+        if name == "cancel" {
+            task.cancel();
+            return Ok(Value::Void);
+        }
+        match task.join(&self.token) {
+            Ok(outcome) => match &*outcome {
+                Outcome::Done(value) => Ok(value.unpack()),
+                Outcome::Failed(error, _) => Err(Stop::Fail(error.unpack())),
+                Outcome::Cancelled => crash(span, "this task was cancelled, so it has no result"),
+                Outcome::Crashed(diag) => Err(Stop::Crash(diag.clone())),
+            },
+            Err(halt) => self.halted(halt, span),
+        }
+    }
+
+    pub fn call_channel(&mut self, end: &Value<'a>, name: &str, value: &Value<'a>, span: Span) -> Eval<'a> {
+        match (end, name) {
+            (Value::Sender(end), "close") => {
+                end.close();
+                Ok(Value::Void)
+            }
+            (Value::Sender(end), _) => {
+                let Some(parcel) = Parcel::pack(value) else { return unsupported(span, "sending this") };
+                match end.send(&self.token, parcel) {
+                    Ok(true) => Ok(Value::Void),
+                    Ok(false) => crash(span, "this channel is closed, so nothing can be sent"),
+                    Err(halt) => self.halted(halt, span),
+                }
+            }
+            (Value::Receiver(end), _) => match end.receive(&self.token) {
+                Ok(parcel) => Ok(parcel.map_or(Value::None, |p| p.unpack())),
+                Err(halt) => self.halted(halt, span),
+            },
+            _ => unsupported(span, "this"),
+        }
+    }
+
+    pub fn make_channel(&mut self, capacity: i64, span: Span) -> Eval<'a> {
+        if !(1..=MAX_CAPACITY).contains(&capacity) {
+            return crash(span, format!("the capacity of a channel is from 1 to {MAX_CAPACITY}, and this is {capacity}"));
+        }
+        let (sender, receiver) = channel(self.hub.clone(), capacity as usize);
+        Ok(Value::Tuple(parts(vec![Value::Sender(sender), Value::Receiver(receiver)])))
+    }
+
+    /// `for x in receiver`
+    pub(super) fn for_received(&mut self, receiver: &Value<'a>, pattern: &'a Pattern, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
+        let Value::Receiver(end) = receiver else { return unsupported(span, "this loop") };
+        loop {
+            let item = match end.receive(&self.token) {
+                Ok(Some(parcel)) => parcel.unpack(),
+                Ok(None) => return Ok(()),
+                Err(halt) => return self.halted(halt, span),
+            };
+            let size = env.vars.len();
+            self.matches(pattern, &item, env)?;
+            let result = self.block(body, env);
+            env.vars.truncate(size);
+            match result {
+                Ok(_) | Err(Stop::Continue) => {}
+                Err(Stop::Break) => return Ok(()),
+                Err(stop) => return Err(stop),
+            }
+        }
+    }
+
+    /// Every file in a folder and the folders inside it, in the order of their names.
+    pub fn walk(&self, folder: &str) -> Eval<'a> {
+        let mut found = Vec::new();
+        let mut folders = vec![std::path::PathBuf::from(folder)];
+        while let Some(folder) = folders.pop() {
+            self.go_on()?;
+            // One that cannot be read counts as empty.
+            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            let mut inside = Vec::new();
+            for entry in entries {
+                // A link to a folder could lead back here, so links are not followed.
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => inside.push(entry.path()),
+                    Ok(kind) if kind.is_file() => found.extend(entry.path().to_str().map(Value::text)),
+                    _ => {}
+                }
+            }
+            folders.extend(inside.into_iter().rev());
+        }
+        Ok(Value::list(found))
+    }
+}

@@ -1,7 +1,8 @@
 //! The type checker. It covers variables, functions, optionals, errors, data, enums and traits.
-//! It also covers entities, actions, rules, stores, views and imports. Parallel code is recorded as skipped, never
-//! silently accepted.
+//! It also covers entities, actions, rules, stores, views, imports and parallel code. What it does not know yet is
+//! recorded as skipped, never silently accepted.
 
+mod parallel;
 mod saving;
 mod upgrades;
 mod views;
@@ -20,11 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
-const LATER_TYPES: &[&str] =
-    &["Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic"];
-const LATER_NAMES: &[&str] = &["hash", "channel", "same"];
-const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open", "ui.start"];
-pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
+const LATER_TYPES: &[&str] = &["Set", "Buffer", "Scope", "Mutex", "Atomic"];
+const LATER_NAMES: &[&str] = &["same"];
+const LATER_FUNCTIONS: &[&str] = &["fs.open", "ui.start"];
+pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
     pub errors: Vec<Diag>,
@@ -51,8 +51,17 @@ pub(crate) struct Program<'a> {
     pub globals: HashMap<Span, Global>,
     /// The versions of each store that can be saved.
     pub upgrades: HashMap<usize, Upgrades<'a>>,
+    /// What the closure of each `spawn` uses from around it, by the closure's place.
+    pub captures: HashMap<Span, Captures>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Captures {
+    pub names: Vec<String>,
+    /// Whether it uses `self`.
+    pub this: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,8 +117,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, has_window })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -283,6 +292,10 @@ struct Local {
     kind: Kind,
     span: Span,
     used: bool,
+    /// Where a parallel task uses it.
+    sent: Option<Span>,
+    /// Whether it changes after its declaration.
+    assigned: bool,
 }
 
 /// Collects what `return` and `try` do in the function or closure being checked.
@@ -315,6 +328,10 @@ struct Body {
     sink: Option<Sink>,
     /// One entry per loop: whether it has a `break`.
     loops: Vec<bool>,
+    /// The scopes around this code, and the errors of the tasks they start.
+    scopes: Vec<(String, Vec<Ty>)>,
+    /// The closures around this code that run as parallel tasks.
+    borders: Vec<parallel::Border>,
     /// True after code that always leaves, such as `return`.
     left: bool,
     this: Option<Ty>,
@@ -363,6 +380,7 @@ struct Checker<'a> {
     upgrades: HashMap<usize, Upgrades<'a>>,
     /// Stores that the program opens from a file.
     opened: HashSet<usize>,
+    captures: HashMap<Span, Captures>,
     has_window: bool,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
@@ -402,6 +420,7 @@ impl<'a> Checker<'a> {
             globals: HashMap::new(),
             upgrades: HashMap::new(),
             opened: HashSet::new(),
+            captures: HashMap::new(),
             has_window: false,
             saved_names: HashMap::new(),
             body: Body::default(),
@@ -672,7 +691,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Id", "Map", "Entry", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Bytes", "Id", "Map", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1150,6 +1169,9 @@ impl<'a> Checker<'a> {
         if LATER_TYPES.contains(&name.as_str()) {
             return self.skip(&format!("`{name}`"));
         }
+        if ["Bytes", "Task", "Sender", "Receiver"].contains(&name.as_str()) {
+            return self.parallel_type(name, args, span);
+        }
         if name == "Id" {
             return match args.iter().map(|a| self.resolve(a)).collect::<Vec<_>>().as_slice() {
                 [Ty::Named(id)] if self.entity(*id).is_some() => Ty::Id(*id),
@@ -1185,7 +1207,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Map"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Money", "Date", "Pointer", "Bytes", "Map", "Task", "Sender", "Receiver"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -1270,7 +1292,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) => false,
                     Ty::List(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -1337,6 +1359,7 @@ impl<'a> Checker<'a> {
             (Ty::Func { params: a, result: ra, fails: fa }, Ty::Func { params: b, result: rb, fails: fb }) => {
                 a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
             }
+            (Ty::Task(a, fa), Ty::Task(b, fb)) => (**b == Ty::Void || self.fits(a, b)) && fa.iter().all(|f| fb.contains(f)),
             (_, Ty::Named(id)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
                 self.satisfies(from, &Bound::Trait(*id))
             }
@@ -1907,12 +1930,16 @@ impl<'a> Checker<'a> {
         }
         self.body.present.remove(&name.text);
         let used = name.text.starts_with('_') || self.errors.len() > count;
-        self.body.locals.push(Local { name: name.text.clone(), ty, kind, span: name.span, used });
+        self.body.locals.push(Local { name: name.text.clone(), ty, kind, span: name.span, used, sent: None, assigned: false });
     }
 
     fn close_scope(&mut self, size: usize) {
         for local in self.body.locals.split_off(size) {
             self.body.present.remove(&local.name);
+            if let (Some(sent), true) = (local.sent, local.assigned) {
+                let help = format!("copy it into a constant first, as in `var! copy = {}`", local.name);
+                self.error_help(sent, format!("`{}` changes, so a parallel task cannot use it", local.name), help);
+            }
             if !local.used {
                 let help = "remove it, or start its name with `_`";
                 self.error_help(local.span, format!("`{}` is never used", local.name), help);
@@ -2017,14 +2044,7 @@ impl<'a> Checker<'a> {
                     self.body.left |= matches!(condition.kind, ExprKind::Bool(true));
                 }
             }
-            StmtKind::Scope { name, body } => {
-                self.skip("parallel code");
-                self.scoped(|c| {
-                    c.declare(name, Ty::Unknown, Kind::Constant);
-                    c.body.locals.last_mut().unwrap().used = true;
-                    c.block(body);
-                });
-            }
+            StmtKind::Scope { name, body } => self.scope(name, body),
             StmtKind::Defer(body) => self.maybe(|c| match body {
                 Body_::Block(block) => c.block(block),
                 Body_::Expr(value) => {
@@ -2109,6 +2129,13 @@ impl<'a> Checker<'a> {
         let ty = self.expr(items, None);
         let element = match &ty {
             Ty::List(element) => (**element).clone(),
+            Ty::Receiver(element) => {
+                self.impure(items.span, "waits for another task".into());
+                if variable {
+                    self.error_help(pattern.span, "what comes out of a channel cannot be changed there", "remove the `var`");
+                }
+                (**element).clone()
+            }
             Ty::Unknown | Ty::Never => Ty::Unknown,
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
@@ -2121,7 +2148,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && ty != Ty::Unknown {
+        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_)) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -2245,6 +2272,7 @@ impl<'a> Checker<'a> {
             && self.entity(id).is_some()
             && !matches!(self.member(&Ty::Named(id), name), Found::Nothing)
         {
+            self.uses_self(place.span);
             return self.own_field(id, name, place.span);
         }
         if let ExprKind::Member { object, name, .. } = &place.kind
@@ -2265,7 +2293,10 @@ impl<'a> Checker<'a> {
                 let local = &self.body.locals[index];
                 let (kind, ty, ty_name) = (local.kind, local.ty.clone(), self.show(&local.ty));
                 match kind {
-                    Kind::Variable => return Some(ty),
+                    Kind::Variable => {
+                        self.changes_local(index, place.span);
+                        return Some(ty);
+                    }
                     Kind::Bound if self.body.binding => return Some(ty),
                     Kind::Bound => {
                         let help = "change the list itself, in a function of the entity";
@@ -2362,7 +2393,7 @@ impl<'a> Checker<'a> {
                 while let ExprKind::Try(value) = &inner.kind {
                     inner = value;
                 }
-                if self.body.last_action == Some(inner.span) {
+                if self.body.last_action == Some(inner.span) || matches!(ty, Ty::Task(..)) {
                     return;
                 }
                 let reported = self.errors[count..].iter().any(|e| e.span == expr.span);
@@ -2729,8 +2760,10 @@ impl<'a> Checker<'a> {
                     if let StrPart::Expr(value) = part {
                         let ty = self.expr(value, None);
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
-                        if matches!(ty, Ty::Void | Ty::Func { .. }) {
+                        if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_)) {
                             self.error(value.span, message);
+                        } else if *ty.present() == Ty::Bytes {
+                            self.error_help(value.span, message, "write `.hex()` or `.length`");
                         } else if self.entity_of(ty.present()).is_some() {
                             self.error_help(value.span, message, "write one of its fields instead");
                         }
@@ -2738,8 +2771,11 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Str
             }
-            ExprKind::SelfValue => match &self.body.this {
-                Some(ty) => ty.clone(),
+            ExprKind::SelfValue => match self.body.this.clone() {
+                Some(ty) => {
+                    self.uses_self(span);
+                    ty
+                }
                 None => {
                     self.error(span, "`self` exists only inside a type");
                     Ty::Unknown
@@ -2752,7 +2788,8 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Member { .. } | ExprKind::Index { .. } | ExprKind::Call { .. } => {
                 let (ty, stops) = self.chain(expr, expected);
-                if stops { ty.optional() } else { ty }
+                // A call that returns nothing still does so when `?.` skips it.
+                if stops && ty != Ty::Void { ty.optional() } else { ty }
             }
             ExprKind::List(items) => self.list_value(items, expected, span),
             ExprKind::Map(entries) => self.map_value(entries, expected, span),
@@ -2971,6 +3008,11 @@ impl<'a> Checker<'a> {
     fn name_value(&mut self, name: &str, span: Span) -> Ty {
         if let Some(index) = self.local(name) {
             let present = self.body.present.contains(name);
+            if self.body.locals[index].ty == Ty::Scope {
+                self.error_help(span, format!("`{name}` is a scope, which can only start tasks"), format!("write `{name}.spawn(() => ...)`"));
+                return Ty::Unknown;
+            }
+            self.uses_local(index, span);
             let local = &mut self.body.locals[index];
             local.used = true;
             return if present { local.ty.present().clone() } else { local.ty.clone() };
@@ -2979,6 +3021,7 @@ impl<'a> Checker<'a> {
             match self.member(&this, name) {
                 Found::Nothing | Found::Library(..) => {}
                 found => {
+                    self.uses_self(span);
                     self.remember(&this, &found, span);
                     if let Found::Value { computed: true, .. } = found {
                         self.uses_computed(&this, name, span);
@@ -3065,6 +3108,10 @@ impl<'a> Checker<'a> {
                 let mut signature = self.bare_signature(function, true);
                 if has_attribute(function, "io") {
                     self.impure(span, format!("uses `{name}`"));
+                }
+                if has_attribute(function, "called") {
+                    self.error_help(span, format!("`{name}` must be called"), "add `()`");
+                    return Ty::Unknown;
                 }
                 for param in &mut signature.params {
                     param.ty = param.ty.fill(&known);
@@ -3486,6 +3533,15 @@ impl<'a> Checker<'a> {
                 known.insert("V".into(), (**value).clone());
                 "Map"
             }
+            Ty::Bytes => "Bytes",
+            Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) => {
+                known.insert("T".into(), (**value).clone());
+                match ty {
+                    Ty::Task(..) => "Task",
+                    Ty::Sender(_) => "Sender",
+                    _ => "Receiver",
+                }
+            }
             Ty::Entry(key, _) if name == "key" => return Found::Value { ty: (**key).clone(), computed: true },
             Ty::Entry(_, value) if name == "value" => return Found::Value { ty: (**value).clone(), computed: true },
             _ => return Found::Nothing,
@@ -3526,6 +3582,10 @@ impl<'a> Checker<'a> {
             Ty::Map(..) => "Map",
             Ty::Money => "Amount",
             Ty::Date => "Day",
+            Ty::Bytes => "Bytes",
+            Ty::Task(..) => "Task",
+            Ty::Sender(_) => "Sender",
+            Ty::Receiver(_) => "Receiver",
             _ => "",
         };
         for item in &prelude().items {
@@ -3783,12 +3843,23 @@ impl<'a> Checker<'a> {
                 };
                 if !matches!(found, Found::Nothing) {
                     if let Some(this) = self.body.this.clone() {
+                        if !matches!(self.member(&this, name), Found::Nothing | Found::Library(..)) {
+                            self.uses_self(function.span);
+                        }
                         self.remember(&this, &found, function.span);
                     }
-                    return (self.call_found(found, name, types, args, span, expected), false);
+                    let ty = self.call_found(found, name, types, args, span, expected);
+                    self.check_channel(&ty, span);
+                    return (ty, false);
                 }
             }
             ExprKind::Member { object, name, optional } => {
+                if let ExprKind::Name(first) = &object.kind
+                    && let Some(index) = self.local(first)
+                    && self.body.locals[index].ty == Ty::Scope
+                {
+                    return (self.scope_call(index, name, args, span), false);
+                }
                 if let Some(ty) = self.static_member(object, name, Some((types, args, expected)), span) {
                     return (ty, false);
                 }
@@ -3806,6 +3877,11 @@ impl<'a> Checker<'a> {
                     self.quiet_args(args);
                     self.raise(&[Ty::Unknown], span);
                     return (Ty::Unknown, stops);
+                }
+                if let ("join", Ty::Task(result, fails)) = (name.text.as_str(), &ty) {
+                    self.impure(span, "waits for another task".into());
+                    let signature = Signature { name: "join".into(), generics: Vec::new(), params: Vec::new(), result: (**result).clone(), fails: fails.clone(), passes_errors: false };
+                    return (self.call(signature, Known::new(), &[], args, span, None), stops);
                 }
                 let found = self.member(&ty, &name.text);
                 self.remember(&ty, &found, name.span);
@@ -3975,7 +4051,13 @@ impl<'a> Checker<'a> {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
             if self.is_builtin_type(name) {
-                let help = if name == "Map" { "write `[:]`" } else { "write the value itself, or use `parse`" };
+                let help = match name {
+                    "Map" => "write `[:]`",
+                    "Task" => "start one in a `scope`, with `spawn`",
+                    "Sender" | "Receiver" => "write `var! (sender, receiver) = channel<Int>(capacity: 16)`",
+                    "Bytes" => "read them from a file with `fs.read_bytes`",
+                    _ => "write the value itself, or use `parse`",
+                };
                 self.error_help(at, format!("`{name}` is not made this way"), help);
             }
             return Ty::Unknown;
@@ -4241,9 +4323,18 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Money => "Money".into(),
         Ty::Date => "Date".into(),
         Ty::Pointer => "Pointer".into(),
+        Ty::Bytes => "Bytes".into(),
+        Ty::Scope => "Scope".into(),
+        Ty::Sender(t) => format!("Sender<{}>", write_type(t, name)),
+        Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
+        Ty::Task(t, fails) => {
+            let result = if **t == Ty::Void { String::new() } else { format!("<{}>", write_type(t, name)) };
+            let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
+            format!("Task{result}{fails}")
+        }
         Ty::Id(id) => format!("Id<{}>", name(*id)),
         Ty::Void => "void".into(),
-        Ty::List(t) if matches!(**t, Ty::Func { .. }) => format!("({})[]", write_type(t, name)),
+        Ty::List(t) if matches!(**t, Ty::Func { .. }) || matches!(&**t, Ty::Task(_, fails) if !fails.is_empty()) => format!("({})[]", write_type(t, name)),
         Ty::List(t) => format!("{}[]", write_type(t, name)),
         Ty::Map(k, v) => format!("Map<{}, {}>", write_type(k, name), write_type(v, name)),
         Ty::Entry(k, v) => format!("Entry<{}, {}>", write_type(k, name), write_type(v, name)),
@@ -4297,7 +4388,8 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         (Ty::Optional(a), Ty::Optional(b)) => unify(a, b, known, name),
         (Ty::Optional(_), Ty::None) => {}
         (Ty::Optional(a), _) => unify(a, found, known, name),
-        (Ty::List(a), Ty::List(b)) => unify(a, b, known, name),
+        (Ty::List(a), Ty::List(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => unify(a, b, known, name),
+        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) => unify(a, b, known, name),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => {
             unify(a, c, known, name);
             unify(b, d, known, name);

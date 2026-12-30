@@ -2,12 +2,14 @@
 
 use crate::ast::{Body, Name};
 use crate::check::{FunctionInfo, Program, TypeKindInfo};
+use crate::tasks::{ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) type Slot<'a> = Rc<RefCell<Value<'a>>>;
 
@@ -24,6 +26,7 @@ pub(crate) enum Value<'a> {
     /// Days since 1970-01-01.
     Date(i64),
     Str(Rc<str>),
+    Bytes(Rc<[u8]>),
     Char(char),
     List(Rc<Parts<'a>>),
     Map(Rc<Table<'a>>),
@@ -37,6 +40,10 @@ pub(crate) enum Value<'a> {
     Func(Rc<Func<'a>>),
     /// Never zero.
     Pointer(usize),
+    Scope(Arc<Scope>),
+    Task(Arc<Task>),
+    Sender(Arc<SenderEnd>),
+    Receiver(Arc<ReceiverEnd>),
 }
 
 /// The values inside another value.
@@ -172,6 +179,11 @@ impl PartialEq for Value<'_> {
             (Id(s, a), Id(t, b)) => s == t && a == b,
             (Func(a), Func(b)) => Rc::ptr_eq(a, b),
             (Pointer(a), Pointer(b)) => a == b,
+            (Bytes(a), Bytes(b)) => a == b,
+            (Scope(a), Scope(b)) => Arc::ptr_eq(a, b),
+            (Task(a), Task(b)) => Arc::ptr_eq(a, b),
+            (Sender(a), Sender(b)) => Arc::ptr_eq(a, b),
+            (Receiver(a), Receiver(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -183,11 +195,12 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Func(_) => {}
+            Void | None | Float(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) | Money(a) => a.hash(state),
             Str(a) => a.hash(state),
+            Bytes(a) => a.hash(state),
             Char(a) => a.hash(state),
             List(a) | Tuple(a) | Data(_, a) => a.hash(state),
             // Equal maps may differ in order.
@@ -234,7 +247,7 @@ impl<'a> Value<'a> {
         match (self, ty) {
             (Value::Void, Ty::Void) | (Value::Bool(_), Ty::Bool) | (Value::Int(_), Ty::Int) => true,
             (Value::Float(_), Ty::Float) | (Value::Money(_), Ty::Money) | (Value::Date(_), Ty::Date) => true,
-            (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) | (Value::Pointer(_), Ty::Pointer) => true,
+            (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) | (Value::Pointer(_), Ty::Pointer) | (Value::Bytes(_), Ty::Bytes) => true,
             (Value::Sized(a, _), Ty::Sized(b)) => a == b,
             (Value::None, Ty::Optional(_)) => true,
             (value, Ty::Optional(inner)) => value.has_type(inner),
@@ -283,6 +296,11 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Str(text) => text.to_string(),
         Value::Char(c) if quoted => format!("{c:?}"),
         Value::Char(c) => c.to_string(),
+        Value::Bytes(bytes) => hex(bytes),
+        Value::Scope(_) => "a scope".into(),
+        Value::Task(_) => "a task".into(),
+        Value::Sender(_) => "a sender".into(),
+        Value::Receiver(_) => "a receiver".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),
         Value::Map(map) if map.entries.is_empty() => "[:]".into(),
@@ -319,6 +337,10 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
             _ => "function".into(),
         },
     }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(crate) fn show_money(cents: i128) -> String {

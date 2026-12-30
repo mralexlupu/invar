@@ -309,13 +309,24 @@ store Books version 3 {
 - Sendable: numbers, strings, `data`, enums and collections whose parts are all sendable, closures whose captures are,
   and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
+- `task.join()` waits for a task and gives its result. It fails with the task's own errors, so it needs `try` or `catch`.
+  The scope fails all the same; to go on after an error, handle it inside the task. Joining a cancelled task is a bug
+  and stops the program.
+- `task.cancel()` stops a task at its next loop, call or wait. Its `defer` blocks still run to their end, and an action
+  is never cut off halfway.
+- `var! (sender, receiver) = channel<Int>(capacity: 16)` makes a channel. `sender.send(x)` waits while it is full.
+  `receiver.receive()` waits for a value and gives `none` once the channel is closed and empty; `for x in receiver` does
+  that until the end. A channel closes with `sender.close()`, or when its last sender is gone. Sending to a closed
+  channel is a bug; what is sent when no receiver is left is dropped.
+- If every task waits for another one, the program stops with an error instead of hanging.
+- A constant that holds an entity cannot be used in a parallel task.
 - `Mutex<T>` requires a sendable `T`.
 - An entity's counter is used by one domain only, so it needs no locking. Objects shared between domains count atomically.
 - Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.
 - Whether a function can suspend is inferred. For a `pub` function it is part of the module's recorded interface.
 
-This rules out data races. It does not rule out deadlocks or logic races: within a domain, entity state can change
+This rules out data races. It does not rule out waiting in a circle or logic races: within a domain, entity state can change
 across any call that suspends.
 The compiler warns when a field is assigned a value computed from what it held before such a call.
 

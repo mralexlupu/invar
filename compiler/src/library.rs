@@ -6,6 +6,7 @@ use crate::json;
 use crate::run::{Eval, Machine, arithmetic, crash};
 use crate::types::Ty;
 use crate::value::*;
+use sha2::Digest;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -17,13 +18,20 @@ impl<'a> Machine<'a, '_> {
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
         match (group, this) {
             ("Ui", _) => self.call_ui(name, first, second, span),
-            ("Global" | "Env" | "Fs" | "Json", _) => match (name, first, second) {
+            ("Global" | "Env" | "Fs" | "Hash" | "Json", _) => match (name, first, second) {
                 ("print", Value::Str(text), _) => self.write(&text, span),
                 ("args", ..) => Ok(Value::list(self.args.iter().map(|a| Value::text(a.as_str())).collect())),
                 ("read_text", Value::Str(path), _) => match std::fs::read_to_string(&*path) {
                     Ok(text) => Ok(Value::text(text)),
                     Err(error) => self.failure("IoError", format!("cannot read {path}: {error}")),
                 },
+                ("read_bytes", Value::Str(path), _) => match std::fs::read(&*path) {
+                    Ok(bytes) => Ok(Value::Bytes(bytes.into())),
+                    Err(error) => self.failure("IoError", format!("cannot read {path}: {error}")),
+                },
+                ("walk", Value::Str(folder), _) => self.walk(&folder),
+                ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Rc::from(&sha2::Sha256::digest(&*bytes)[..]))),
+                ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
                 ("write_text", Value::Str(path), Value::Str(text)) => match std::fs::write(&*path, text.as_bytes()) {
                     Ok(()) => Ok(Value::Void),
                     Err(error) => self.failure("IoError", format!("cannot write {path}: {error}")),
@@ -36,6 +44,13 @@ impl<'a> Machine<'a, '_> {
                 _ => missing(name),
             },
             (_, Value::Str(text)) => text_method(&text, name, &first, &second, span)?.map_or_else(|| missing(name), Ok),
+            (_, Value::Bytes(bytes)) => match name {
+                "length" => Ok(Value::Int(bytes.len() as i64)),
+                "hex" => Ok(Value::text(hex(&bytes))),
+                _ => missing(name),
+            },
+            (_, Value::Task(task)) => self.call_task(&task, name, span),
+            (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
             (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),
             (_, Value::Sized(_, n)) if name == "to_float" => Ok(Value::Float(n as f64)),
             (_, Value::Money(cents)) => match (name, first) {

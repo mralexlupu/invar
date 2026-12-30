@@ -38,8 +38,8 @@ impl<'a> Machine<'a, '_> {
             let created = self.create(id, Vec::new(), span)?;
             let Value::Entity(store) = &created else { return unsupported(span, "this store") };
             let row = self.row(store).map_err(|p| io(self, p))?;
-            let batch = Batch { ops: vec![Op::Put(0, store.id, row)], next_id: self.next_id };
-            let header = Header { store: program.types[id].name.clone(), version, shape: lines, next_id: self.next_id };
+            let batch = Batch { ops: vec![Op::Put(0, store.id, row)], next_id: self.next_id.load(Ordering::Relaxed) };
+            let header = Header { store: program.types[id].name.clone(), version, shape: lines, next_id: self.next_id.load(Ordering::Relaxed) };
             file.rewrite(&header, &[], &tables, &batch).map_err(|p| io(self, p))?;
             self.keep(store.clone(), path, span, types, file.start(tables));
             return Ok(created);
@@ -99,7 +99,7 @@ impl<'a> Machine<'a, '_> {
         }
         *store.tables.borrow_mut() =
             all[1..].iter().map(|entities| parts(entities.iter().cloned().map(Value::Entity).collect())).collect();
-        self.next_id = self.next_id.max(header.next_id);
+        self.next_id.fetch_max(header.next_id, Ordering::Relaxed);
         self.stores.retain(|s| s.strong_count() > 0);
         self.stores.push(Rc::downgrade(&store));
         self.entities.extend(all.iter().flatten().map(Rc::downgrade));
@@ -125,7 +125,7 @@ impl<'a> Machine<'a, '_> {
             }
             let old: Vec<String> = header.shape.iter().filter_map(|l| l.strip_prefix("entity ").map(String::from)).collect();
             let header = Header { shape: lines, version, ..header };
-            let batch = Batch { ops, next_id: self.next_id };
+            let batch = Batch { ops, next_id: self.next_id.load(Ordering::Relaxed) };
             file.rewrite(&header, &old, &tables, &batch).map_err(|p| io(self, p))?;
         }
         self.wide.append(&mut wide);
@@ -221,7 +221,7 @@ impl<'a> Machine<'a, '_> {
                 ops.push(if entity.removed.get() { Op::Delete(table, entity.id) } else { Op::Put(table, entity.id, self.row(entity)?) });
             }
             if !ops.is_empty() {
-                out.push((i, Batch { ops, next_id: self.next_id }));
+                out.push((i, Batch { ops, next_id: self.next_id.load(Ordering::Relaxed) }));
             }
         }
         Ok(out)

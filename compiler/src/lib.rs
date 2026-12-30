@@ -12,6 +12,7 @@ mod patterns;
 mod run;
 pub mod sources;
 mod storage;
+mod tasks;
 mod testing;
 mod types;
 pub mod ui;
@@ -23,10 +24,13 @@ use check::Report;
 use diag::Diag;
 pub use sources::Sources;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use ui::{Frontend, NoWindows};
 
 /// Nested code uses the stack, so work on it happens on a thread with plenty.
 const STACK_SIZE: usize = 256 * 1024 * 1024;
+/// There can be many parallel tasks, so each gets less.
+const TASK_STACK: usize = 64 * 1024 * 1024;
 
 /// Runs `work` on such a thread, and `meanwhile` on this one.
 fn with_stack<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: impl FnOnce()) -> T {
@@ -125,7 +129,7 @@ fn start<T: Send>(
             if !report.errors.is_empty() || !report.skipped.is_empty() {
                 return Err(report);
             }
-            let mut machine = run::Machine::new(sources, &program, args, out, link);
+            let mut machine = run::Machine::new(sources, &program, args, Arc::new(Mutex::new(out)), link);
             Ok(work(sources, &mut machine))
         },
         || ui::serve(ends, frontend),

@@ -108,6 +108,8 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Entity(_) | Value::Id(..) => return Err("an entity".into()),
         Value::Func(_) => return Err("a function".into()),
         Value::Pointer(_) => return Err("a pointer".into()),
+        Value::Bytes(_) => return Err("`Bytes`".into()),
+        Value::Scope(_) | Value::Task(_) | Value::Sender(_) | Value::Receiver(_) => return Err("a part of a running program".into()),
     })
 }
 

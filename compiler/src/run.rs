@@ -2,6 +2,7 @@
 //!
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
+mod parallel;
 mod stores;
 mod upgrades;
 mod windows;
@@ -10,16 +11,23 @@ use crate::ast::*;
 use crate::check::{Global, Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
+use crate::tasks::{Hub, Token};
 use crate::types::{SIZED, Ty};
 use crate::value::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use stores::SavedStore;
 use windows::Window;
 
 /// How much stack a program may use. The thread has more, for the interpreter's own needs.
 const MAX_STACK: usize = 192 * 1024 * 1024;
+const MAX_TASK_STACK: usize = 40 * 1024 * 1024;
+
+/// Where output goes. Tasks take turns to write a line.
+pub(crate) type Out<'o> = Arc<Mutex<&'o mut (dyn Write + Send)>>;
 
 /// Why normal running stopped.
 pub(crate) enum Stop<'a> {
@@ -32,6 +40,8 @@ pub(crate) enum Stop<'a> {
     Leave(Value<'a>, Span),
     /// A bug in the program. Nothing catches it.
     Crash(Box<Diag>),
+    /// The task was cancelled. Nothing catches it, but `defer` still runs.
+    Cancel,
 }
 
 pub(crate) type Eval<'a, T = Value<'a>> = Result<T, Stop<'a>>;
@@ -115,7 +125,8 @@ enum Step<'a> {
 pub(crate) struct Machine<'a, 'o> {
     pub program: &'a Program<'a>,
     pub args: Vec<String>,
-    out: &'o mut (dyn Write + Send),
+    sources: &'a Sources,
+    out: Out<'o>,
     pub quiet: bool,
     headers: HashMap<usize, &'a [Param]>,
     variants: HashMap<usize, &'a [Variant]>,
@@ -141,8 +152,16 @@ pub(crate) struct Machine<'a, 'o> {
     foreign_stop: Option<Stop<'a>>,
     /// The call to C that is running.
     foreign_at: Span,
-    next_id: u64,
+    /// Shared by all tasks, so that an entity's `id` is never used twice.
+    next_id: Arc<AtomicU64>,
     stack_base: usize,
+    hub: Arc<Hub>,
+    /// Says when to stop.
+    token: Arc<Token>,
+    /// This runs a parallel task, not the program itself.
+    is_task: bool,
+    /// Inside `defer`, which always runs to its end.
+    is_cleaning: bool,
 }
 
 fn stack_address() -> usize {
@@ -155,10 +174,11 @@ fn key(entity: &Rc<Entity>) -> usize {
 }
 
 impl<'a, 'o> Machine<'a, 'o> {
-    pub fn new(sources: &'a Sources, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send), link: crate::ui::Link) -> Self {
+    pub fn new(sources: &'a Sources, program: &'a Program<'a>, args: Vec<String>, out: Out<'o>, link: crate::ui::Link) -> Self {
         let mut machine = Machine {
             program,
             args,
+            sources,
             out,
             quiet: false,
             headers: HashMap::new(),
@@ -179,8 +199,12 @@ impl<'a, 'o> Machine<'a, 'o> {
             foreign: crate::foreign::Foreign::new(sources.folder.clone()),
             foreign_stop: None,
             foreign_at: Span::new(0, 0),
-            next_id: 1,
+            next_id: Arc::new(AtomicU64::new(1)),
             stack_base: stack_address(),
+            hub: Hub::new(),
+            token: Token::new(None),
+            is_task: false,
+            is_cleaning: false,
         };
         for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             machine.declare(item);
@@ -216,7 +240,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.log.clear();
         self.marks.clear();
         self.reading = None;
-        self.next_id = 1;
+        self.next_id.store(1, Ordering::Relaxed);
     }
 
     fn type_id(&self, name: &str) -> Option<usize> {
@@ -289,7 +313,7 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     pub fn write(&mut self, text: &str, span: Span) -> Eval<'a> {
         if !self.quiet
-            && let Err(error) = writeln!(self.out, "{text}")
+            && let Err(error) = writeln!(self.out.lock().unwrap_or_else(|e| e.into_inner()), "{text}")
         {
             return crash(span, format!("cannot write the output: {error}"));
         }
@@ -340,10 +364,12 @@ impl<'a, 'o> Machine<'a, 'o> {
                 break;
             }
             env.vars.truncate(names);
+            let was_cleaning = std::mem::replace(&mut self.is_cleaning, true);
             let done = match body {
                 Body::Block(block) => self.block(block, env),
                 Body::Expr(value) => self.expr(value, env),
             };
+            self.is_cleaning = was_cleaning;
             if let Err(stop) = done {
                 result = Err(stop);
             }
@@ -375,6 +401,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body, env)?,
             StmtKind::While { condition, body } => {
                 while self.expr(condition, env)?.is_true() {
+                    self.go_on()?;
                     match self.block(body, env) {
                         Ok(_) | Err(Stop::Continue) => {}
                         Err(Stop::Break) => break,
@@ -402,7 +429,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
             }
             StmtKind::Use { .. } => return unsupported(stmt.span, "`use`"),
-            StmtKind::Scope { .. } => return unsupported(stmt.span, "parallel code"),
+            StmtKind::Scope { name, body } => {
+                self.scope(name, body, name.span, env)?;
+            }
             StmtKind::Widget { .. } => return unsupported(stmt.span, "a widget here"),
         }
         Ok(Value::Void)
@@ -438,8 +467,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(place) => self.read(place)?,
             None => self.expr(items, env)?,
         };
-        let Value::List(list) = list else { return unsupported(items.span, "this loop") };
+        let Value::List(list) = list else { return self.for_received(&list, pattern, body, items.span, env) };
         for index in 0..list.len() {
+            self.go_on()?;
             let item = list[index].clone();
             let size = env.vars.len();
             self.matches(pattern, &item, env)?;
@@ -775,7 +805,17 @@ impl<'a, 'o> Machine<'a, 'o> {
             Constant::Running => return crash(span, format!("the constant `{name}` needs its own value")),
         };
         self.constants[id] = Constant::Running;
-        let value = self.expr(value, &mut Env::default())?;
+        let result = match self.expr(value, &mut Env::default()) {
+            Ok(found) if self.is_task && any_entity(&found, &mut |_| true) => {
+                crash(span, format!("the constant `{name}` holds an entity, so a parallel task cannot use it"))
+            }
+            result => result,
+        };
+        if result.is_err() {
+            // A cancelled scope ends, but the code around it may go on and need the constant.
+            self.constants[id] = Constant::Waiting(value);
+        }
+        let value = result?;
         self.constants[id] = Constant::Done(value.clone());
         Ok(value)
     }
@@ -1181,6 +1221,12 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
             }
             ExprKind::Member { object, name, optional } => {
+                if let ExprKind::Name(first) = &object.kind
+                    && let Some(scope) = local(env, first).and_then(|slot| if let Value::Scope(scope) = &*slot.borrow() { Some(scope.clone()) } else { None })
+                {
+                    let [arg] = args else { return unsupported(span, "this") };
+                    return self.spawn(&scope, &arg.value, span, env).map(Some);
+                }
                 if let Some(value) = self.static_member(object, name, Some(args), span, env)? {
                     return Ok(Some(value));
                 }
@@ -1288,7 +1334,8 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn guard_stack(&self, span: Span) -> Eval<'a, ()> {
-        if self.stack_base.abs_diff(stack_address()) > MAX_STACK {
+        self.go_on()?;
+        if self.stack_base.abs_diff(stack_address()) > if self.is_task { MAX_TASK_STACK } else { MAX_STACK } {
             return crash(span, "functions call each other too deeply; is there an end to it?");
         }
         Ok(())
@@ -1327,7 +1374,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             result: &signature.result,
         };
         // C code may print too, or end the program.
-        let _ = self.out.flush();
+        let _ = self.out.lock().unwrap_or_else(|e| e.into_inner()).flush();
         let wrong = |problem: String| crash(span, format!("`{name}` cannot be used: {problem}"));
         let mut call = match self.foreign.prepare(id, &program.types, wanted, args) {
             Ok(call) => call,
@@ -1430,14 +1477,13 @@ impl<'a, 'o> Machine<'a, 'o> {
         let TypeKindInfo::Entity(info) = &self.program.types[id].kind else { return unsupported(span, "this") };
         let entity = Rc::new(Entity {
             ty: id,
-            id: self.next_id,
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
             fields: Parts::from(fields).into(),
             tables: vec![Rc::default(); info.tables.len()].into(),
             stored: info.is_store.into(),
             removed: false.into(),
             owner: 0.into(),
         });
-        self.next_id += 1;
         if info.is_store {
             entity.owner.set(key(&entity));
             self.stores.retain(|s| s.strong_count() > 0);
@@ -1853,6 +1899,10 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Date(_) => "Day",
         Value::List(_) => "List",
         Value::Map(_) => "Map",
+        Value::Bytes(_) => "Bytes",
+        Value::Task(_) => "Task",
+        Value::Sender(_) => "Sender",
+        Value::Receiver(_) => "Receiver",
         _ => "",
     }
 }

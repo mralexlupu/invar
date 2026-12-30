@@ -27,7 +27,7 @@ fn rejects(cases: &[(&str, &str)]) {
 
 #[test]
 fn fully_supported_samples_are_correct() {
-    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "07_counter_app", "08_todo_app", "11_notes_app", "12_invoicing_app", "10_c_interop_and_tests", "13_staff"] {
+    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "06_parallel_hash", "07_counter_app", "08_todo_app", "11_notes_app", "12_invoicing_app", "10_c_interop_and_tests", "13_staff"] {
         let path = format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"));
         accepts(&[&std::fs::read_to_string(path).unwrap()]);
     }
@@ -46,7 +46,7 @@ fn other_samples_give_no_false_errors_and_say_they_are_partial() {
         assert_eq!(report.errors, [], "in {}", path.display());
         partial += usize::from(!report.skipped.is_empty());
     }
-    assert_eq!(partial, 2);
+    assert_eq!(partial, 1);
 }
 
 #[test]

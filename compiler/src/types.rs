@@ -13,6 +13,14 @@ pub enum Ty {
     Date,
     /// An address that C code gave out. Only C code can do something with it.
     Pointer,
+    Bytes,
+    /// A `scope` that is running. Programs cannot write this type.
+    Scope,
+    /// A parallel task: its result and the errors it can fail with.
+    Task(Box<Ty>, Vec<Ty>),
+    /// The ends of a channel.
+    Sender(Box<Ty>),
+    Receiver(Box<Ty>),
     /// The identity of an entity.
     Id(usize),
     Void,
@@ -87,7 +95,8 @@ impl Ty {
             return true;
         }
         match self {
-            Ty::List(a) | Ty::Optional(a) => a.any(test),
+            Ty::List(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => a.any(test),
+            Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
             Ty::Func { params, result, fails } => {
@@ -106,6 +115,9 @@ impl Ty {
         match self {
             Ty::Param(name) => known.get(name).cloned().unwrap_or_else(|| self.clone()),
             Ty::List(a) => Ty::List(go(a)),
+            Ty::Sender(a) => Ty::Sender(go(a)),
+            Ty::Receiver(a) => Ty::Receiver(go(a)),
+            Ty::Task(a, fails) => Ty::Task(go(a), all(fails)),
             Ty::Optional(a) => a.fill(known).optional(),
             Ty::Map(a, b) => Ty::Map(go(a), go(b)),
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
