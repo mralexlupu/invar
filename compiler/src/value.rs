@@ -33,6 +33,7 @@ pub(crate) enum Value<'a> {
     Map(Rc<Table<'a>>),
     /// The elements are the keys, and every value is `Void`.
     Set(Rc<Table<'a>>),
+    Buffer(Rc<Buffer<'a>>),
     Tuple(Rc<Parts<'a>>),
     Entry(Rc<(Value<'a>, Value<'a>)>),
     Data(usize, Rc<Parts<'a>>),
@@ -49,6 +50,11 @@ pub(crate) enum Value<'a> {
     Receiver(Arc<ReceiverEnd<'a>>),
     Mutex(Arc<Lock<'a>>),
     Atomic(Arc<AtomicI64>),
+}
+
+/// A list that changes in place. It shares its elements with a frozen list until one of them changes.
+pub(crate) struct Buffer<'a> {
+    pub items: RefCell<Rc<Parts<'a>>>,
 }
 
 /// A task, and its result or error if that stayed on this thread.
@@ -89,6 +95,7 @@ impl Drop for Parts<'_> {
                         waiting.append(&mut entity.fields.get_mut().0);
                     }
                 }
+                Value::Buffer(buffer) => waiting.extend(Rc::into_inner(buffer).map(|b| Value::List(b.items.into_inner()))),
                 _ => {}
             }
         }
@@ -197,6 +204,7 @@ impl PartialEq for Value<'_> {
             (Enum(s, i, a), Enum(t, j, b)) => s == t && i == j && a == b,
             (Distinct(s, a), Distinct(t, b)) => s == t && a == b,
             (Entity(a), Entity(b)) => Rc::ptr_eq(a, b),
+            (Buffer(a), Buffer(b)) => Rc::ptr_eq(a, b),
             (Id(s, a), Id(t, b)) => s == t && a == b,
             (Func(a), Func(b)) => Rc::ptr_eq(a, b),
             (Pointer(a), Pointer(b)) => a == b,
@@ -218,7 +226,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
+            Void | None | Float(_) | Buffer(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -335,6 +343,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Sender(_) => "a sender".into(),
         Value::Receiver(_) => "a receiver".into(),
         Value::Mutex(_) => "a mutex".into(),
+        Value::Buffer(_) => "a buffer".into(),
         Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),

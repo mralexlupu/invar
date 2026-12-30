@@ -114,6 +114,7 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Func(_) => return Err("a function".into()),
         Value::Pointer(_) => return Err("a pointer".into()),
         Value::Bytes(_) => return Err("`Bytes`".into()),
+        Value::Buffer(_) => return Err("a `Buffer`".into()),
         Value::Scope(_) | Value::Task(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) => return Err("a part of a running program".into()),
     })
 }

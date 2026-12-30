@@ -479,6 +479,8 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         let list = match list {
             Value::List(list) => list,
+            // Changes to it during the loop do not matter to the loop.
+            Value::Buffer(buffer) => buffer.items.borrow().clone(),
             Value::Set(set) => parts(set.keys().cloned().collect()),
             other => return self.for_received(&other, pattern, body, items.span, env),
         };
@@ -820,9 +822,9 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         self.constants[id] = Constant::Running;
         let result = match self.expr(value, &mut Env::default()) {
-            Ok(found) if self.is_task && any_inside(&found, &mut |v| matches!(v, Value::Mutex(_) | Value::Atomic(_))) => {
+            Ok(found) if self.is_task && any_inside(&found, &mut |v| matches!(v, Value::Mutex(_) | Value::Atomic(_) | Value::Buffer(_))) => {
                 // Each task has constants of its own, so this would not be the one that others see.
-                crash(span, format!("the constant `{name}` holds a `Mutex` or `Atomic`, so a parallel task cannot use it; pass it to the task instead"))
+                crash(span, format!("the constant `{name}` holds something that can change, so a parallel task cannot use it; pass what the task needs instead"))
             }
             Ok(found) if self.is_task && any_entity(&found, &mut |_| true) => {
                 crash(span, format!("the constant `{name}` holds an entity, so a parallel task cannot use it"))
@@ -1048,6 +1050,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Some(item) => Ok(item.clone()),
                 None => out_of_range(*i, items.len(), span),
             },
+            (Value::Buffer(buffer), Value::Int(i)) => {
+                let items = buffer.items.borrow();
+                match usize::try_from(*i).ok().and_then(|i| items.get(i)) {
+                    Some(item) => Ok(item.clone()),
+                    None => outside_buffer(*i, items.len(), span),
+                }
+            }
             (Value::Map(map), key) => Ok(map.get(key).cloned().unwrap_or(Value::None)),
             _ => unsupported(span, "this index"),
         }
@@ -1220,6 +1229,16 @@ impl<'a, 'o> Machine<'a, 'o> {
             ExprKind::Name(name) if local(env, name).is_none() => {
                 if name == "Date" {
                     return self.make_date(args, span, env).map(Some);
+                }
+                if name == "Buffer" {
+                    let items = match args {
+                        [arg] => match self.expr(&arg.value, env)? {
+                            Value::List(items) => items,
+                            _ => return unsupported(span, "this buffer"),
+                        },
+                        _ => Rc::default(),
+                    };
+                    return Ok(Some(self.buffer(items)));
                 }
                 if let ("Mutex" | "Atomic", [arg]) = (name.as_str(), args) {
                     let value = self.expr(&arg.value, env)?;
@@ -1822,6 +1841,10 @@ fn out_of_range<'a, T>(index: i64, length: usize, span: Span) -> Eval<'a, T> {
     crash(span, format!("there is no element {index}; the list has {length}, counted from 0"))
 }
 
+pub(crate) fn outside_buffer<'a, T>(index: i64, length: usize, span: Span) -> Eval<'a, T> {
+    crash(span, format!("there is no element {index}; the buffer has {length}, counted from 0"))
+}
+
 /// Changes the part of a value that the steps lead to.
 fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
     let Some((step, rest)) = steps.split_first() else { return change(value) };
@@ -1832,6 +1855,14 @@ fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&m
             match usize::try_from(*i).ok().filter(|i| *i < length) {
                 Some(i) => walk(&mut Rc::make_mut(items)[i], rest, change),
                 None => out_of_range(*i, length, *span),
+            }
+        }
+        (Value::Buffer(buffer), Step::Index(Value::Int(i), span)) => {
+            let mut items = buffer.items.borrow_mut();
+            let length = items.len();
+            match usize::try_from(*i).ok().filter(|i| *i < length) {
+                Some(i) => walk(&mut Rc::make_mut(&mut items)[i], rest, change),
+                None => outside_buffer(*i, length, *span),
             }
         }
         (Value::Map(map), Step::Index(key, span)) => {
@@ -1961,6 +1992,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Sender(_) => "Sender",
         Value::Receiver(_) => "Receiver",
         Value::Mutex(_) => "Mutex",
+        Value::Buffer(_) => "Buffer",
         Value::Atomic(_) => "Atomic",
         _ => "",
     }

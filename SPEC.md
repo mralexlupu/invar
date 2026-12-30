@@ -102,7 +102,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - The compiler may store small immutable values, such as `Int` and `Bool`, directly and without a counter. A program
   cannot tell the difference, because they never change and have no identity.
 - Objects that refer to each other in a circle never reach zero. A small collector finds and frees these, some time after
-  they are last used. It looks only at objects that can be part of a circle, such as entities and closures, and never at
+  they are last used. It looks only at objects that can be part of a circle, such as entities, closures and buffers, and never at
   text, numbers or plain `data`.
 - So a program never manages memory. Files and other resources are closed with `use` or `defer`, not by freeing an object.
 
@@ -144,8 +144,14 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - `for var item in items` allows assignment to `item`, which replaces that element of `items`.
 - Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
   and `partition` (matching and not matching).
-- `Buffer<T>` is a mutable, contiguous object for performance-critical code. `buffer.freeze()` turns it into a `T[]`
-  without copying and leaves the buffer empty.
+- `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
+  `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
+  - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)` and `clear` change it too. `get(i)` gives an optional.
+  - `buffer.freeze()` turns it into a `T[]` without copying and leaves the buffer empty.
+  - `for x in buffer` goes over the elements that were there when the loop began.
+  - A function that makes a buffer and keeps it to itself can be pure, and an action may use such a buffer. Any other use
+    of a buffer counts as an effect that cannot be undone, so rules, views, computed properties and actions cannot do it.
+    Freeze the buffer and keep the list in a field instead.
 
 ## 4. Functions
 - `Float area(Float radius) { ... }`. A function that returns nothing has the return type `void`.
@@ -345,8 +351,8 @@ store Books version 3 {
   - A `Mutex` whose value leads back to itself is not freed while the program runs.
 - `Atomic(0)` is a shared `Int`, for counters. `add(n)` changes it, `next()` adds 1 and gives the new number, and
   `replace(old, new)` sets it only if it still holds `old`. It also has `get` and `set`.
-- Each parallel task has its own copy of a constant, so one that holds a `Mutex` or `Atomic` cannot be used there. Pass
-  it to the task instead.
+- Each parallel task has its own copy of a constant, so one that holds a `Mutex`, `Atomic` or `Buffer` cannot be used
+  there. Pass a `Mutex` or `Atomic` to the task instead.
 - An entity's counter is used by one domain only, so it needs no locking. Objects shared between domains count atomically.
 - Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.

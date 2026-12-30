@@ -1,7 +1,7 @@
 //! Frees objects that refer to each other in a circle, which counting references alone never frees.
 //!
-//! Every circle goes through a field of an entity or a variable that a closure captured, because all other values are
-//! immutable. So it is enough to start from entities and closures. For each object found from there, a search counts the
+//! Every circle goes through a field of an entity, a variable that a closure captured, or a buffer, because all other
+//! values are immutable. So it is enough to start from entities, closures and buffers. For each object found from there, a search counts the
 //! references that come from the others. An object with more references than that is used from outside, by a variable
 //! for example, and so is everything it leads to. The rest can never be reached again.
 //!
@@ -53,17 +53,20 @@ impl<T> Herd<T> {
     pub fn clear(&mut self) {
         *self = Self::new();
     }
-    /// Forgets the objects in a piece that are gone. Returns which piece is next.
-    fn tidy(&mut self, i: usize) -> usize {
+    fn piece(&self, i: usize) -> impl Iterator<Item = Rc<T>> {
+        self.pieces.get(i).into_iter().flatten().filter_map(Weak::upgrade)
+    }
+    /// Forgets the objects in a piece that are gone. Returns which piece is next, and how many objects this one had.
+    fn tidy(&mut self, i: usize) -> (usize, usize) {
         let before = self.pieces[i].len();
         self.pieces[i].retain(|o| o.strong_count() > 0);
         self.len -= before - self.pieces[i].len();
         if i > 0 && self.pieces[i - 1].len() + self.pieces[i].len() <= PIECE {
             let mut piece = self.pieces.remove(i);
             self.pieces[i - 1].append(&mut piece);
-            return i;
+            return (i, before);
         }
-        i + 1
+        (i + 1, before)
     }
 }
 
@@ -74,6 +77,7 @@ enum Node<'a> {
     Slot(Slot<'a>),
     Parts(Rc<Parts<'a>>),
     Map(Rc<Table<'a>>),
+    Buffer(Rc<Buffer<'a>>),
     Entry(Rc<(Value<'a>, Value<'a>)>),
     Distinct(Rc<Value<'a>>),
     Task(Rc<Started<'a>>),
@@ -86,6 +90,7 @@ enum Faint<'a> {
     Slot(Weak<RefCell<Value<'a>>>),
     Parts(Weak<Parts<'a>>),
     Map(Weak<Table<'a>>),
+    Buffer(Weak<Buffer<'a>>),
     Entry(Weak<(Value<'a>, Value<'a>)>),
     Distinct(Weak<Value<'a>>),
     Task(Weak<Started<'a>>),
@@ -100,6 +105,7 @@ macro_rules! each_kind {
             $kind::Slot($rc) => $result,
             $kind::Parts($rc) => $result,
             $kind::Map($rc) => $result,
+            $kind::Buffer($rc) => $result,
             $kind::Entry($rc) => $result,
             $kind::Distinct($rc) => $result,
             $kind::Task($rc) => $result,
@@ -115,6 +121,7 @@ impl<'a> Faint<'a> {
             Faint::Slot(weak) => Node::Slot(weak.upgrade()?),
             Faint::Parts(weak) => Node::Parts(weak.upgrade()?),
             Faint::Map(weak) => Node::Map(weak.upgrade()?),
+            Faint::Buffer(weak) => Node::Buffer(weak.upgrade()?),
             Faint::Entry(weak) => Node::Entry(weak.upgrade()?),
             Faint::Distinct(weak) => Node::Distinct(weak.upgrade()?),
             Faint::Task(weak) => Node::Task(weak.upgrade()?),
@@ -132,6 +139,7 @@ impl<'a> Node<'a> {
             Value::Func(func) => Node::Func(func.clone()),
             Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => Node::Parts(parts.clone()),
             Value::Map(map) | Value::Set(map) => Node::Map(map.clone()),
+            Value::Buffer(buffer) => Node::Buffer(buffer.clone()),
             Value::Entry(entry) => Node::Entry(entry.clone()),
             Value::Distinct(_, inner) => Node::Distinct(inner.clone()),
             Value::Task(started) => Node::Task(started.clone()),
@@ -156,6 +164,7 @@ impl<'a> Node<'a> {
             Node::Slot(rc) => Faint::Slot(Rc::downgrade(rc)),
             Node::Parts(rc) => Faint::Parts(Rc::downgrade(rc)),
             Node::Map(rc) => Faint::Map(Rc::downgrade(rc)),
+            Node::Buffer(rc) => Faint::Buffer(Rc::downgrade(rc)),
             Node::Entry(rc) => Faint::Entry(Rc::downgrade(rc)),
             Node::Distinct(rc) => Faint::Distinct(Rc::downgrade(rc)),
             Node::Task(rc) => Faint::Task(Rc::downgrade(rc)),
@@ -198,6 +207,7 @@ impl<'a> Node<'a> {
             Node::Map(map) => map.entries[piece(map.entries.len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
+            Node::Buffer(buffer) => look(&Value::List(buffer.items.try_borrow().ok()?.clone())),
             // The result or error of a task on this thread.
             Node::Task(started) => started.kept.try_borrow().ok()?.iter().for_each(|kept| look(kept.as_ref().unwrap_or_else(|e| e))),
         }
@@ -291,15 +301,33 @@ impl<'a> Spots<'a> {
     }
 }
 
+/// The objects that a search starts from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Entities,
+    Closures,
+    Buffers,
+}
+
+impl Kind {
+    fn next(self) -> Option<Kind> {
+        match self {
+            Kind::Entities => Some(Kind::Closures),
+            Kind::Closures => Some(Kind::Buffers),
+            Kind::Buffers => None,
+        }
+    }
+}
+
 /// What the next step does.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
     /// Nothing until there are enough new objects.
     Rest,
     /// Forgets objects that are gone. Then a search follows if enough are left.
-    Tidy { closures: bool, piece: usize },
+    Tidy { kind: Kind, piece: usize },
     /// Takes up all known objects.
-    Gather { closures: bool, piece: usize },
+    Gather { kind: Kind, piece: usize },
     /// Counts references. The first time, it also finds what the known objects lead to. The second time looks only at
     /// what seems unused, which leaves out most of what the program was busy with the first time.
     Count { again: bool, at: usize, from: usize },
@@ -314,12 +342,13 @@ enum Phase {
     /// Drops what was in the groups, and then what the search knew.
     Drop,
     /// Forgets the objects that were freed.
-    Finish { closures: bool, piece: usize },
+    Finish { kind: Kind, piece: usize },
 }
 
 pub(super) struct Circles<'a> {
     pace: Pace,
     closures: Herd<Func<'a>>,
+    buffers: Herd<Buffer<'a>>,
     phase: Phase,
     /// How much work is due.
     due: usize,
@@ -332,7 +361,7 @@ pub(super) struct Circles<'a> {
     /// Fewer new ones are enough while the program waits for its user.
     is_idle: bool,
     work: usize,
-    /// How many entities and closures the search has taken up and not freed.
+    /// How many entities, closures and buffers the search has taken up and not freed.
     kept: usize,
     spots: Spots<'a>,
     /// Used objects whose references are still to be followed.
@@ -351,6 +380,7 @@ impl<'a> Circles<'a> {
         Circles {
             pace,
             closures: Herd::new(),
+            buffers: Herd::new(),
             phase: Phase::Rest,
             due: 0,
             tidy_at: pace.few,
@@ -377,38 +407,37 @@ impl<'a> Circles<'a> {
     fn advance(&mut self, entities: &mut Herd<Entity<'a>>) -> usize {
         match self.phase {
             Phase::Rest => 0,
-            Phase::Tidy { closures, piece } => {
-                let (next, work) = self.tidy(entities, closures, piece);
+            Phase::Tidy { kind, piece } => {
+                let (next, work) = self.tidy(entities, kind, piece);
                 self.phase = match next {
-                    Some((closures, piece)) => Phase::Tidy { closures, piece },
+                    Some((kind, piece)) => Phase::Tidy { kind, piece },
                     None => {
-                        let known = entities.len + self.closures.len;
+                        let known = self.known(entities);
                         self.tidy_at = self.pace.few.max(known + known / 2);
                         // Most objects are not in a circle and are gone already.
                         let enough = self.left + self.wait / if self.is_idle { 4 } else { 1 };
-                        if known >= enough { Phase::Gather { closures: false, piece: 0 } } else { Phase::Rest }
+                        if known >= enough { Phase::Gather { kind: Kind::Entities, piece: 0 } } else { Phase::Rest }
                     }
                 };
                 work
             }
-            Phase::Gather { closures, piece } => {
-                let nodes: Vec<Node> = if closures {
-                    self.closures.pieces.get(piece).into_iter().flatten().filter_map(Weak::upgrade).map(Node::Func).collect()
-                } else {
-                    entities.pieces.get(piece).into_iter().flatten().filter_map(Weak::upgrade).map(Node::Entity).collect()
+            Phase::Gather { kind, piece } => {
+                let nodes: Vec<Node> = match kind {
+                    Kind::Entities => entities.piece(piece).map(Node::Entity).collect(),
+                    Kind::Closures => self.closures.piece(piece).map(Node::Func).collect(),
+                    Kind::Buffers => self.buffers.piece(piece).map(Node::Buffer).collect(),
                 };
                 for node in &nodes {
                     self.spots.add(node);
                 }
-                let pieces = if closures { self.closures.pieces.len() } else { entities.pieces.len() };
-                self.phase = if piece + 1 < pieces {
-                    Phase::Gather { closures, piece: piece + 1 }
-                } else if closures {
+                self.phase = if piece + 1 < self.pieces(entities, kind) {
+                    Phase::Gather { kind, piece: piece + 1 }
+                } else if let Some(kind) = kind.next() {
+                    Phase::Gather { kind, piece: 0 }
+                } else {
                     self.work = 0;
                     self.kept = self.spots.len;
                     Phase::Count { again: false, at: 0, from: 0 }
-                } else {
-                    Phase::Gather { closures: true, piece: 0 }
                 };
                 nodes.len()
             }
@@ -494,13 +523,13 @@ impl<'a> Circles<'a> {
                 if self.spots[at].used { 1 } else { self.check_group(at) }
             }
             Phase::Drop => self.drop_some(),
-            Phase::Finish { closures, piece } => {
-                let (next, work) = self.tidy(entities, closures, piece);
+            Phase::Finish { kind, piece } => {
+                let (next, work) = self.tidy(entities, kind, piece);
                 self.phase = match next {
-                    Some((closures, piece)) => Phase::Finish { closures, piece },
+                    Some((kind, piece)) => Phase::Finish { kind, piece },
                     None => {
                         // Those made since then count as new.
-                        self.left = self.kept.min(entities.len + self.closures.len);
+                        self.left = self.kept.min(self.known(entities));
                         self.wait = self.pace.few.max(self.left).max(self.work / 8);
                         self.tidy_at = self.left + self.wait;
                         Phase::Rest
@@ -511,15 +540,29 @@ impl<'a> Circles<'a> {
         }
     }
 
-    fn tidy(&mut self, entities: &mut Herd<Entity<'a>>, closures: bool, piece: usize) -> (Option<(bool, usize)>, usize) {
-        let pieces = if closures { self.closures.pieces.len() } else { entities.pieces.len() };
-        if piece < pieces {
-            let work = if closures { self.closures.pieces[piece].len() } else { entities.pieces[piece].len() };
-            let next = if closures { self.closures.tidy(piece) } else { entities.tidy(piece) };
-            (Some((closures, next)), work)
-        } else {
-            ((!closures).then_some((true, 0)), 1)
+    fn tidy(&mut self, entities: &mut Herd<Entity<'a>>, kind: Kind, piece: usize) -> (Option<(Kind, usize)>, usize) {
+        if piece >= self.pieces(entities, kind) {
+            return (kind.next().map(|kind| (kind, 0)), 1);
         }
+        let (next, work) = match kind {
+            Kind::Entities => entities.tidy(piece),
+            Kind::Closures => self.closures.tidy(piece),
+            Kind::Buffers => self.buffers.tidy(piece),
+        };
+        (Some((kind, next)), work)
+    }
+
+    fn pieces(&self, entities: &Herd<Entity<'a>>, kind: Kind) -> usize {
+        match kind {
+            Kind::Entities => entities.pieces.len(),
+            Kind::Closures => self.closures.pieces.len(),
+            Kind::Buffers => self.buffers.pieces.len(),
+        }
+    }
+
+    /// How many objects there are that a circle can go through, as far as is known.
+    fn known(&self, entities: &Herd<Entity<'a>>) -> usize {
+        entities.len + self.closures.len + self.buffers.len
     }
 
     /// Frees what is garbage in the group of this spot. The program cannot change anything meanwhile, so this is exact.
@@ -580,6 +623,10 @@ impl<'a> Circles<'a> {
                     self.held.push(entity.tables.take().into_iter().map(Value::List).collect::<Vec<_>>().into());
                 }
                 Node::Slot(slot) => self.held.push(vec![slot.replace(Value::Void)].into()),
+                Node::Buffer(buffer) => {
+                    self.kept = self.kept.saturating_sub(1);
+                    self.held.push(vec![Value::List(buffer.items.take())].into());
+                }
                 Node::Func(_) => self.kept = self.kept.saturating_sub(1),
                 // These go together with what holds them.
                 _ => continue,
@@ -599,6 +646,7 @@ impl<'a> Circles<'a> {
             match value {
                 Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => self.held.extend(Rc::into_inner(inner)),
                 Value::Entity(entity) => self.held.extend(Rc::into_inner(entity).map(|e| e.fields.take())),
+                Value::Buffer(buffer) => self.held.extend(Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into())),
                 Value::Map(map) | Value::Set(map) => return map.entries.len(),
                 _ => {}
             }
@@ -615,7 +663,7 @@ impl<'a> Circles<'a> {
             return piece.len();
         }
         self.spots = Spots::default();
-        self.phase = Phase::Finish { closures: false, piece: 0 };
+        self.phase = Phase::Finish { kind: Kind::Entities, piece: 0 };
         1
     }
 }
@@ -643,15 +691,22 @@ impl<'a> Machine<'a, '_> {
         Value::Func(func)
     }
 
+    pub(super) fn buffer(&mut self, items: Rc<Parts<'a>>) -> Value<'a> {
+        let buffer = Rc::new(Buffer { items: RefCell::new(items) });
+        self.circles.buffers.push(&buffer);
+        self.pay_for_new();
+        Value::Buffer(buffer)
+    }
+
     /// Does a part of the search for each new object. So the search ends before there are many more.
     fn pay_for_new(&mut self) {
         let circles = &mut self.circles;
         if circles.phase == Phase::Rest {
-            if self.entities.len + circles.closures.len < circles.tidy_at {
+            if circles.known(&self.entities) < circles.tidy_at {
                 return;
             }
             circles.is_idle = false;
-            circles.phase = Phase::Tidy { closures: false, piece: 0 };
+            circles.phase = Phase::Tidy { kind: Kind::Entities, piece: 0 };
         }
         circles.due += circles.pace.rate;
         if circles.due >= circles.pace.step {
@@ -664,11 +719,11 @@ impl<'a> Machine<'a, '_> {
     pub(super) fn search_while_idle(&mut self) -> bool {
         let circles = &mut self.circles;
         if circles.phase == Phase::Rest {
-            if self.entities.len + circles.closures.len < circles.left + circles.wait / 4 {
+            if circles.known(&self.entities) < circles.left + circles.wait / 4 {
                 return false;
             }
             circles.is_idle = true;
-            circles.phase = Phase::Tidy { closures: false, piece: 0 };
+            circles.phase = Phase::Tidy { kind: Kind::Entities, piece: 0 };
         }
         circles.step(&mut self.entities, circles.pace.step);
         true
@@ -686,7 +741,7 @@ mod tests {
     impl<'a> Machine<'a, '_> {
         /// How many entities and closures exist.
         fn alive(&self) -> usize {
-            self.entities.iter().filter(|e| e.strong_count() > 0).count() + self.circles.closures.iter().filter(|f| f.strong_count() > 0).count()
+            self.entities.iter().filter(|e| e.strong_count() > 0).count() + self.circles.closures.iter().filter(|f| f.strong_count() > 0).count() + self.circles.buffers.iter().filter(|b| b.strong_count() > 0).count()
         }
         fn finish_search(&mut self) {
             self.circles.step(&mut self.entities, usize::MAX);
@@ -704,7 +759,7 @@ mod tests {
             let problem = problem.and_then(|stop| crate::testing::problem(machine, stop, "the program"));
             let before = machine.alive();
             machine.finish_search();
-            machine.circles.phase = Phase::Gather { closures: false, piece: 0 };
+            machine.circles.phase = Phase::Gather { kind: Kind::Entities, piece: 0 };
             machine.finish_search();
             (problem, before, machine.alive())
         });
@@ -752,6 +807,21 @@ mod tests {
         assert_eq!(out, "200010000\n");
         assert!(before < 5000, "{before} were left while running");
         assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn circles_through_buffers_are_freed() {
+        // The last one has neither an entity nor a closure in it.
+        for (start, step) in [
+            ("entity Page(Buffer<Page> links) {\n}", "Buffer<Page>! links = Buffer()\n    links.add(Page(links))"),
+            ("data Node(Int n, Buffer<Node> kids)", "Buffer<Node>! kids = Buffer()\n    kids.add(Node(i, kids))"),
+        ] {
+            let source = format!("{start}\nvar i = 0\nwhile i < 20000 {{\n    i += 1\n    {step}\n}}\nprint(\"{{i}}\")");
+            let (out, before, after) = left(&source);
+            assert_eq!(out, "20000\n");
+            assert!(before < 5000, "{before} were left while running");
+            assert_eq!(after, 0);
+        }
     }
 
     #[test]
@@ -822,7 +892,7 @@ mod tests {
         let result = crate::start(&sources, vec!["test".into()], &mut Vec::new(), &mut NoWindows, |sources, machine| {
             assert!(machine.entry(&sources.modules[0].file).is_ok());
             machine.finish_search();
-            machine.circles.phase = Phase::Gather { closures: false, piece: 0 };
+            machine.circles.phase = Phase::Gather { kind: Kind::Entities, piece: 0 };
             let (mut total, mut most) = (0, 0);
             while machine.circles.phase != Phase::Rest {
                 let work = machine.circles.advance(&mut machine.entities);

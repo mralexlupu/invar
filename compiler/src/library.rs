@@ -4,7 +4,7 @@ use crate::ast::BinaryOp;
 use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
-use crate::run::{call_atomic, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
+use crate::run::{call_atomic, outside_buffer, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
 use sha2::Digest;
@@ -61,6 +61,7 @@ impl<'a> Machine<'a, '_> {
             },
             (_, Value::Task(task)) => self.call_task(&task, name, span),
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
+            (_, Value::Buffer(buffer)) => call_buffer(&buffer, name, first, second, span),
             (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),
             (_, Value::Atomic(number)) => call_atomic(&number, name, &first, &second, span),
             (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),
@@ -238,6 +239,53 @@ impl<'a> Machine<'a, '_> {
             Err(problem) => self.failure("JsonError", problem),
         }
     }
+}
+
+fn call_buffer<'a>(buffer: &Buffer<'a>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
+    let mut held = buffer.items.borrow_mut();
+    let length = held.len();
+    let place = |n: i64| match usize::try_from(n).ok().filter(|i| *i < length) {
+        Some(i) => Ok(i),
+        None => outside_buffer(n, length, span),
+    };
+    let too_large = || crash(span, "there is not enough memory for a `Buffer` of this size");
+    Ok(match (name, first, second) {
+        ("length", ..) => Value::Int(length as i64),
+        ("is_empty", ..) => Value::Bool(length == 0),
+        ("get", Value::Int(i), _) => usize::try_from(i).ok().and_then(|i| held.get(i).cloned()).unwrap_or(Value::None),
+        ("add", item, _) => {
+            Rc::make_mut(&mut held).push(item);
+            Value::Void
+        }
+        ("add_all", Value::List(items), _) => {
+            Rc::make_mut(&mut held).extend(items.iter().cloned());
+            Value::Void
+        }
+        ("remove_last", ..) => Rc::make_mut(&mut held).pop().unwrap_or(Value::None),
+        ("swap", Value::Int(a), Value::Int(b)) => {
+            let (a, b) = (place(a)?, place(b)?);
+            Rc::make_mut(&mut held).swap(a, b);
+            Value::Void
+        }
+        ("resize", Value::Int(wanted), item) => {
+            if wanted < 0 {
+                return crash(span, format!("`resize` needs a length of 0 or more, and this is {wanted}"));
+            }
+            let Ok(wanted) = usize::try_from(wanted) else { return too_large() };
+            let items = Rc::make_mut(&mut held);
+            if items.try_reserve(wanted.saturating_sub(length)).is_err() {
+                return too_large();
+            }
+            items.resize(wanted, item);
+            Value::Void
+        }
+        ("clear", ..) => {
+            *held = Rc::default();
+            Value::Void
+        }
+        ("freeze", ..) => Value::List(std::mem::take(&mut *held)),
+        _ => return unsupported(span, "this"),
+    })
 }
 
 fn decimal_method<'a>(n: Decimal, name: &str, first: &Value<'a>, second: &Value<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {

@@ -108,7 +108,7 @@ impl<'a> Parcel<'a> {
                 Func::Declared(id, None) => Parcel::Function(*id),
                 _ => return None,
             },
-            Value::Entity(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) => return None,
+            Value::Buffer(_) | Value::Entity(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) => return None,
         })
     }
 

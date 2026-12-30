@@ -155,6 +155,22 @@ trait Set {
     T[] to_list()
 }
 
+// T is the element type. `buffer[i]` reads and changes an element.
+trait Buffer {
+    @property Int length()
+    @called Bool is_empty()
+    @called T? get(Int index)
+    @called void add(T item)
+    @called void add_all(T[] items)
+    @called T? remove_last()
+    @called void swap(Int first, Int second)
+    // Cuts it off, or fills it up with `item`.
+    @called void resize(Int length, T item)
+    @called void clear()
+    // Gives what it holds as a list, without copying, and leaves it empty.
+    @called T[] freeze()
+}
+
 // Halves round away from zero.
 trait Decimal {
     Decimal round(Int decimals)

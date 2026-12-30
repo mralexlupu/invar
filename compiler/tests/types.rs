@@ -34,6 +34,39 @@ fn fully_supported_samples_are_correct() {
 }
 
 #[test]
+fn buffers_stay_where_they_are_tracked() {
+    let shared = "uses a `Buffer` that other code can change";
+    accepts(&[
+        "pure Int[] f(Int[] a) {\n var! b = Buffer(a)\n for x in b { b[0] += x }\n b.add(b.length)\n return b.freeze()\n}\nprint(\"{f([1])}\")",
+        "entity E(Int n) {\n Int total => sum(n)\n}\nInt sum(Int n) {\n var! b = Buffer<Int>()\n b.resize(3, n)\n return b[0] + b[1]\n}\nprint(\"{E(1).total}\")",
+    ]);
+    rejects(&[
+        ("pure void f(Buffer<Int> b) { b.add(1) }", shared),
+        ("pure Int f(Buffer<Int> b) => b[0]", shared),
+        ("pure Int f(Buffer<Int> b) => b.length", shared),
+        // Another name for it, a function that gets it, and a field that keeps it.
+        ("pure Int f() {\n var! b = Buffer([1])\n var! c = b\n b[0] = 2\n return c.length\n}", shared),
+        ("pure Buffer<Int> f() {\n var! b = Buffer([1])\n b.add(2)\n return b\n}", shared),
+        ("pure Int f(Buffer<Int> a) {\n var b = Buffer([1])\n b = a\n b.add(2)\n return 1\n}", shared),
+        ("entity E(Buffer<Int> b) {\n rule \"few\": b.length < 3\n}", shared),
+        ("store S {\n Buffer<Int> b = Buffer()\n action go() { b.add(1) }\n}", "cannot be undone"),
+        ("store S {\n Buffer<Int> b = Buffer()\n}\n_ = S.open(\"x\") catch return", "`freeze` it and keep the list"),
+        ("var! b = Buffer([1])\nscope s { s.spawn(() => b.add(1)) }", "`freeze` it and send the list"),
+        ("Buffer<Int> b\nprint(\"{b.length}\")", "has no default"),
+        ("var! b = Buffer()\nb.add(1)", "is not clear"),
+        ("void f(Buffer _b) {}", "`Buffer` needs the type of its elements"),
+        ("void f(Buffer<Int?> _b) {}", "a buffer cannot hold optional values"),
+        ("var! b = Buffer([1])\nb[0] = \"a\"", "expected `Int`"),
+        ("var! b = Buffer([1])\nfor var x in b { x = 2 }", "assign `buffer[i]`"),
+        ("var! b = Buffer([1])\nprint(\"{b}\")", "cannot be written as text"),
+        ("var! b = Buffer([1])\nprint(\"{b == b}\")", "cannot be compared"),
+        ("var! b = Buffer([1])\nvar! f = b.add\nf(1)", "must be called"),
+        // Still noticed when the target is an ordinary list.
+        ("var l = [1]\nl[0] = 2", "`l` is never used"),
+    ]);
+}
+
+#[test]
 fn no_sample_uses_what_is_not_supported() {
     for entry in std::fs::read_dir(format!("{}/../samples", env!("CARGO_MANIFEST_DIR"))).unwrap() {
         let path = entry.unwrap().path();

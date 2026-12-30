@@ -99,7 +99,7 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run("Buffer<Int> numbers\nprint(\"{numbers.length}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = invar::run("use numbers = [1]\nprint(\"a\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
@@ -446,6 +446,32 @@ fn sets() {
         ("Set<Set<Int>> s = [[1, 2], [2, 1], []]\nMap<Set<Int>, Int> m = [[1, 2]: 5]\nprint(\"{s} {m[[2, 1]]}\")", "[[1, 2], []] 5"),
         ("Set<T> unique<T: Hash>(T[] items) => items.to_set()\nprint(\"{unique([1, 1])}\")", "[1]"),
         ("Set<Date> a = [Date(2027, 1, 2)]\nSet<Date> b = try json.decode(json.encode(a))\nSet<Int> c = try json.decode(\"[1, 1]\")\nprint(\"{a == b} {c}\")", "true [1]"),
+    ]);
+}
+
+#[test]
+fn buffers() {
+    prints(&[
+        ("var! b = Buffer<Int>()\nb.add(1)\nb.add_all([2, 3])\nb[0] = 9\nb[1] += 5\nprint(\"{b.length} {b[0]} {b[1]} {b.get(7)} {b.is_empty()}\")\nb.swap(0, 2)\nprint(\"{b.remove_last()} {b.freeze()} {b.length} {b.remove_last()}\")", "3 9 7 none false\n9 [3, 7] 0 none"),
+        ("var! b = Buffer([1, 2, 3])\nb.resize(5, 0)\nb.resize(4, 0)\nprint(\"{b.freeze()}\")\nb.add(1)\nb.clear()\nprint(\"{b.length}\")", "[1, 2, 3, 0]\n0"),
+        // Lists never change, whichever way they share elements with a buffer.
+        ("Int[]! a = [1, 2]\nvar! b = Buffer(a)\nb[0] = 5\nvar! c = b.freeze()\nvar! d = Buffer(c)\nd[1] = 6\nprint(\"{a} {c} {d.freeze()}\")", "[1, 2] [5, 2] [5, 6]"),
+        // All names and functions reach the same buffer.
+        ("void fill(Buffer<Int> b) { b.add(7)\n b[0] += 1 }\nBuffer<Int>! b = Buffer()\nvar! same = b\nfill(b)\nprint(\"{same.freeze()} {b.length}\")", "[8] 0"),
+        ("entity Grid { Buffer<Int> cells = Buffer([1, 2])\n void set() { cells[0] = 4 } }\nvar! g = Grid()\ng.set()\ng.cells[1] *= 5\nprint(\"{g.cells[0]} {g.cells[1]}\")", "4 10"),
+        ("data P(Int x, Int y)\nvar! b = Buffer([P(1, 2)])\nb[0].y = 5\nvar! rows = [Buffer([1]), Buffer([2])]\nrows[1][0] = 3\nvar! l = Buffer([[1, 2]])\nl[0][1] = 8\nprint(\"{b[0]} {rows[1][0]} {l[0]}\")", "P(x: 1, y: 5) 3 [1, 8]"),
+        // A loop goes over what was there when it began.
+        ("var! b = Buffer([1, 2])\nfor x in b { b.add(x * 10) }\nprint(\"{b.freeze()}\")", "[1, 2, 10, 20]"),
+        ("Buffer<T> doubled<T>(T[] all) {\n var! b = Buffer(all)\n b.add_all(all)\n return b\n}\nprint(\"{doubled([1]).freeze()}\")", "[1, 1]"),
+        // In an action, a buffer of its own is fine.
+        ("store S {\n Int[] all\n action go() {\n var! b = Buffer(all)\n b.add(3)\n b[0] += 1\n all = b.freeze()\n }\n}\nS! s = S.in_memory()\ntry s.go()\nprint(\"{s.all}\")", "[4]"),
+    ]);
+    stops(&[
+        ("var! b = Buffer([1])\nprint(\"{b[1]}\")", "there is no element 1; the buffer has 1, counted from 0"),
+        ("var! b = Buffer([1])\nb[-1] = 2", "there is no element -1"),
+        ("var! b = Buffer([1])\nb.swap(0, 3)", "there is no element 3"),
+        ("var! b = Buffer([1])\nb.resize(-1, 0)", "0 or more"),
+        ("var! b = Buffer([1])\nb.resize(Int.max, 0)", "not enough memory"),
     ]);
 }
 

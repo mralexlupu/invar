@@ -92,6 +92,7 @@ impl Checker<'_> {
                 Ty::Named(id) => named.push(*id),
                 Ty::Func { sendable, .. } if !sendable => problem = Some(ANY_FUNCTION.to_string()),
                 Ty::Param(name) if !self.satisfies(t, &Bound::Sendable) => problem = Some(format!("`{name}` can be any type unless it is marked `{name}: Sendable`")),
+                Ty::Buffer(_) => problem = Some("a `Buffer` can change; `freeze` it and send the list".into()),
                 Ty::Pointer => problem = Some("only C knows what a `Pointer` leads to".into()),
                 Ty::Task(..) | Ty::Scope => problem = Some("a task belongs to the scope that started it".into()),
                 _ => {}
@@ -339,8 +340,12 @@ impl Checker<'_> {
     pub(super) fn declare_carried(&mut self, name: &Name, ty: Ty, kind: Kind, value: Option<&Expr>) {
         let is_plain = matches!(ty.present(), Ty::Func { sendable: false, .. });
         let carried = value.filter(|_| is_plain).and_then(|v| self.carried_by(v));
+        let is_new = matches!(&ty, Ty::Buffer(_))
+            && matches!(value.map(|v| &v.kind), Some(ExprKind::Call { function, .. }) if function.kind == ExprKind::Name("Buffer".into()));
         self.declare(name, ty, kind);
-        self.body.locals.last_mut().expect("just declared").carried = carried;
+        let local = self.body.locals.last_mut().expect("just declared");
+        local.carried = carried;
+        local.buffer = is_new.then(buffers::Private::default);
     }
 
     /// The type of a function where a `sendable` one is expected: marked if it can go to a parallel task.
