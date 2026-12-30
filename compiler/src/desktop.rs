@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod keyboard;
+
 const MARGIN: f32 = 14.0;
 /// The height of buttons, fields and other widgets with one line of text.
 const LINE: f32 = 30.0;
@@ -91,6 +93,7 @@ struct App<'s> {
     session: &'s mut Session,
     ask: fn(Ask) -> Answer,
     layout: Layout,
+    keyboard: keyboard::Keyboard,
     /// The size that the layout is for, and `None` when it is out of date.
     laid_out: Option<Vec2>,
     is_sized: bool,
@@ -110,7 +113,7 @@ impl eframe::App for App<'_> {
 
 impl<'s> App<'s> {
     fn new(session: &'s mut Session, ask: fn(Ask) -> Answer) -> Self {
-        App { session, ask, layout: Layout::default(), laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
+        App { session, ask, layout: Layout::default(), keyboard: Default::default(), laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -137,12 +140,21 @@ impl<'s> App<'s> {
         }
         let mut events = Vec::new();
         let screen = &self.session.screen;
+        self.keyboard.handle(&ctx, screen, &self.layout, area.size(), &mut events);
+        let by_shortcut = events.len();
+        let mut pen = Pen { layout: &self.layout, keyboard: &self.keyboard, events: &mut events };
         let mut inside = ui.new_child(UiBuilder::new().max_rect(area).id_salt("window"));
         if self.layout.height > area.height() + 0.5 {
             let size = vec2(area.width() - SCROLL_BAR, self.layout.height);
-            scroll(&mut inside, area, Id::unique("window"), size, |ui, origin| draw(ui, &screen.root, origin, &self.layout, &mut events));
+            let by = pen.scrolled_by(None);
+            scroll(&mut inside, area, Id::unique("window"), size, by, |ui, origin| draw(ui, &screen.root, origin, &mut pen));
         } else {
-            draw(&mut inside, &screen.root, area.min.to_vec2(), &self.layout, &mut events);
+            draw(&mut inside, &screen.root, area.min.to_vec2(), &mut pen);
+        }
+        for event in &events[by_shortcut..] {
+            if let Event::Click(id) | Event::Tick(id, _) = event {
+                self.keyboard.used(&screen.root, *id);
+            }
         }
         match &screen.error {
             Some(error) => {
@@ -397,28 +409,46 @@ fn galley(ctx: &Context, node: &Node, width: f32) -> Arc<Galley> {
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-fn scroll(ui: &mut Ui, rect: Rect, id: Id, size: Vec2, content: impl FnOnce(&mut Ui, Vec2)) {
+/// What drawing needs, and the events that it finds.
+struct Pen<'p> {
+    layout: &'p Layout,
+    keyboard: &'p keyboard::Keyboard,
+    events: &'p mut Vec<Event>,
+}
+
+impl Pen<'_> {
+    /// How far a key scrolls this `Scroll`, or the window.
+    fn scrolled_by(&self, id: Option<u64>) -> f32 {
+        self.keyboard.scroll.filter(|(which, _)| *which == id).map_or(0.0, |(_, by)| by)
+    }
+}
+
+fn scroll(ui: &mut Ui, rect: Rect, id: Id, size: Vec2, by: f32, content: impl FnOnce(&mut Ui, Vec2)) {
     let mut inside = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(id));
     egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).show(&mut inside, |ui| {
         let (_, content_rect) = ui.allocate_space(size);
+        if by != 0.0 {
+            ui.scroll_with_delta(vec2(0.0, by));
+        }
         content(ui, content_rect.min.to_vec2());
     });
 }
 
-fn draw(ui: &mut Ui, node: &Node, origin: Vec2, layout: &Layout, events: &mut Vec<Event>) {
-    let Some(rect) = layout.rects.get(&node.id).map(|r| r.translate(origin)) else { return };
+fn draw(ui: &mut Ui, node: &Node, origin: Vec2, pen: &mut Pen) {
+    let Some(rect) = pen.layout.rects.get(&node.id).map(|r| r.translate(origin)) else { return };
     let id = Id::unique(node.id);
     match node.kind {
         Kind::Column | Kind::Row => {
             for child in &node.children {
-                draw(ui, child, origin, layout, events);
+                draw(ui, child, origin, pen);
             }
         }
         Kind::Scroll => {
-            let size = layout.contents.get(&node.id).copied().unwrap_or(rect.size());
-            scroll(ui, rect, id, size, |ui, origin| {
+            let size = pen.layout.contents.get(&node.id).copied().unwrap_or(rect.size());
+            let by = pen.scrolled_by(Some(node.id));
+            scroll(ui, rect, id, size, by, |ui, origin| {
                 for child in &node.children {
-                    draw(ui, child, origin, layout, events);
+                    draw(ui, child, origin, pen);
                 }
             });
         }
@@ -435,21 +465,27 @@ fn draw(ui: &mut Ui, node: &Node, origin: Vec2, layout: &Layout, events: &mut Ve
             let color = ui.visuals().text_color();
             egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, rect.min, galley, color, Stroke::NONE);
         }
-        Kind::Button | Kind::ListItem | Kind::Checkbox => draw_control(ui, node, rect, id, events),
-        _ => draw_field(ui, node, rect, id, events),
+        Kind::Button | Kind::ListItem | Kind::Checkbox => draw_control(ui, node, rect, id, pen),
+        _ => draw_field(ui, node, rect, id, pen.events),
     }
 }
 
 /// Draws something that can be clicked.
-fn draw_control(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<Event>) {
-    let response = ui.interact(rect, id, if node.enabled { Sense::click() } else { Sense::hover() });
+fn draw_control(ui: &mut Ui, node: &Node, rect: Rect, id: Id, pen: &mut Pen) {
+    let sense = match node.kind {
+        _ if !node.enabled => Sense::hover(),
+        // The arrow keys lead to the others.
+        Kind::ListItem if !pen.keyboard.items.contains(&node.id) => Sense::CLICK,
+        _ => Sense::click(),
+    };
+    let response = ui.interact(rect, id, sense);
     response.widget_info(|| match node.kind {
         Kind::Checkbox => WidgetInfo::selected(Role::CheckBox, node.enabled, node.on, &node.text),
         Kind::ListItem => WidgetInfo::selected(Role::Button, node.enabled, node.on, &node.text),
         _ => WidgetInfo::labeled(Role::Button, node.enabled, &node.text),
     });
     if response.clicked() {
-        events.push(match node.kind {
+        pen.events.push(match node.kind {
             Kind::Checkbox => Event::Tick(node.id, !node.on),
             _ => Event::Click(node.id),
         });
@@ -493,8 +529,10 @@ fn draw_control(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<E
     let place = align.anchor_size(anchor, galley.size());
     let is_cut = galley.elided;
     painter.galley(place.min, galley, color);
-    if is_cut {
-        response.on_hover_text(&node.text);
+    let shortcut = node.shortcut.as_ref().map(|s| s.to_string());
+    let tip: Vec<&str> = is_cut.then_some(node.text.as_str()).into_iter().chain(shortcut.as_deref()).collect();
+    if !tip.is_empty() {
+        response.on_hover_text(tip.join("\n"));
     }
 }
 
@@ -517,7 +555,8 @@ fn draw_field(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<Eve
         let edit = TextEdit::multiline(&mut text).id(id).hint_text(hint).font(font(node.kind)).margin(vec2(8.0, 6.0));
         area.show(&mut inside, |ui| ui.add(edit.desired_width(f32::INFINITY).min_size(rect.size()))).inner
     } else {
-        let edit = TextEdit::singleline(&mut text).id(id).hint_text(hint).font(font(node.kind)).margin(vec2(8.0, 4.0));
+        // Enter would take the focus away.
+        let edit = TextEdit::singleline(&mut text).return_key(None).id(id).hint_text(hint).font(font(node.kind)).margin(vec2(8.0, 4.0));
         inside.add_sized(rect.size(), edit.align(Align2::LEFT_CENTER))
     };
     if node.invalid {
@@ -536,6 +575,10 @@ fn draw_field(ui: &mut Ui, node: &Node, rect: Rect, id: Id, events: &mut Vec<Eve
     }
     if response.changed() {
         events.push(Event::Write(node.id, text));
+    }
+    let is_enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if !modifiers.any());
+    if node.kind != Kind::TextArea && response.has_focus() && ui.input(|i| i.events.iter().any(is_enter)) {
+        events.push(Event::Enter(node.id));
     }
     if !node.hint.is_empty() && !node.text.is_empty() {
         response.on_hover_text(&node.hint);

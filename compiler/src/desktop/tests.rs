@@ -110,12 +110,13 @@ fn mouse_and_keyboard_use_buttons() {
     show(body, |robot| {
         robot.click("Add");
         robot.node("n = 1");
-        robot.key(egui::Key::Tab);
-        robot.key(egui::Key::Enter);
-        robot.node("n = 2");
+        // Tab goes on from what the mouse used.
         robot.key(egui::Key::Tab);
         robot.key(egui::Key::Space);
         assert!(robot.node("big").on);
+        robot.key(egui::Key::Tab);
+        robot.key(egui::Key::Enter);
+        robot.node("n = 2");
         assert!(robot.spoken.iter().any(|s| s == "Add"), "{:?}", robot.spoken);
     });
 }
@@ -275,5 +276,209 @@ fn a_window_changes_on_its_own() {
             robot.frame(Vec::new());
         }
         panic!("the window did not change");
+    });
+}
+
+/// The text or hint of the widget with the focus.
+fn focus(robot: &Robot) -> String {
+    let id = robot.ctx.memory(|m| m.focused());
+    let nodes = all(&robot.app.session.screen.root);
+    nodes.into_iter().find(|n| Some(Id::unique(n.id)) == id).map_or("nothing".into(), |n| if n.hint.is_empty() { n.text.clone() } else { n.hint.clone() })
+}
+
+impl Robot<'_> {
+    fn keys(&mut self, modifiers: Modifiers, key: egui::Key) {
+        for pressed in [true, false] {
+            self.frame(vec![Input::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+        }
+        self.wait();
+    }
+    /// Presses a key and checks where the focus is then.
+    fn goes(&mut self, key: egui::Key, expected: &str) {
+        self.key(key);
+        assert_eq!(focus(self), expected, "after {key:?}");
+    }
+}
+
+use egui::Key;
+
+#[test]
+fn a_list_is_one_stop() {
+    let body = "Int n = 4\nInt[] rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\nview {\n Button(\"before\", () => { })\n Scroll(height: 100, spacing: 0) {\n  for i in rows {\n   Text(\"over {i}\")\n   ListItem(\"row {i}\", selected: i == n, on_click: () => { n = i })\n  }\n }\n Button(\"after\", () => { })\n Text(\"n = {n}\")\n}";
+    show(body, |robot| {
+        robot.goes(Key::Tab, "before");
+        // It starts at the selected one.
+        robot.goes(Key::Tab, "row 4");
+        robot.goes(Key::Tab, "after");
+        robot.keys(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(focus(robot), "row 4");
+        robot.goes(Key::ArrowDown, "row 5");
+        robot.goes(Key::ArrowDown, "row 6");
+        robot.goes(Key::ArrowUp, "row 5");
+        // Moving does not choose.
+        robot.node("n = 4");
+        robot.key(Key::Enter);
+        robot.node("n = 5");
+        assert_eq!(focus(robot), "row 5");
+        robot.goes(Key::End, "row 12");
+        robot.goes(Key::ArrowDown, "row 12");
+        robot.goes(Key::PageUp, "row 10");
+        robot.goes(Key::Home, "row 1");
+        robot.goes(Key::ArrowUp, "row 1");
+        robot.goes(Key::PageDown, "row 3");
+        robot.goes(Key::Tab, "after");
+        robot.goes(Key::Tab, "before");
+        robot.keys(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(focus(robot), "after");
+    });
+}
+
+#[test]
+fn what_the_focus_goes_to_comes_into_view() {
+    let body = "Int n\nInt[] rows = [1, 2, 3, 4, 5, 6, 7, 8, 9]\nview {\n Text(\"n = {n}\")\n Scroll(height: 100, spacing: 0) {\n  for i in rows { ListItem(\"row {i}\", on_click: () => { n = i }) }\n }\n}";
+    show(body, |robot| {
+        let bottom = pos2(100.0, robot.rect("n = 0").bottom() + 8.0 + 85.0);
+        robot.key(Key::Tab);
+        robot.goes(Key::End, "row 9");
+        for _ in 0..30 {
+            robot.wait();
+        }
+        robot.click_at(bottom);
+        robot.node("n = 9");
+    });
+}
+
+#[test]
+fn tab_goes_on_where_it_was() {
+    let body = "String[] all = [\"a\", \"b\", \"c\"]\nBool on = true\nview {\n Button(\"first\", () => { })\n for x in all { Button(x, () => { all = all.filter(y => y != x) }, key: x) }\n if on { Button(\"off\", () => { on = false }) }\n Button(\"last\", () => { })\n Text(\"plain\")\n}";
+    show(body, |robot| {
+        robot.key(Key::Tab);
+        robot.key(Key::Tab);
+        robot.goes(Key::Tab, "b");
+        // It removes itself. Nothing gets the focus at once, so that pressing Enter again does nothing.
+        robot.goes(Key::Enter, "nothing");
+        robot.goes(Key::Enter, "nothing");
+        robot.goes(Key::Tab, "c");
+        robot.goes(Key::Tab, "off");
+        robot.goes(Key::Space, "nothing");
+        robot.keys(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(focus(robot), "c");
+        robot.goes(Key::Escape, "nothing");
+        robot.goes(Key::Tab, "last");
+        robot.click("plain");
+        robot.goes(Key::Tab, "first");
+    });
+    let source = "entity D {\n Int n\n rule \"r\": n >= 0\n action up() when n < 1 { n += 1 }\n}\nstore H {\n table D ds\n action make() { return ds.add(D()) }\n}\nentity S(D! d) {\n view {\n Button(\"a\", () => { })\n Button(\"Up\", action: d.up())\n Button(\"b\", () => { })\n }\n}\nH! h = H.in_memory()\nD! d = try h.make()\ntry ui.run(\"S\", S(d))";
+    with(source, |robot| {
+        robot.key(Key::Tab);
+        robot.key(Key::Tab);
+        robot.key(Key::Enter);
+        assert!(!robot.node("Up").enabled);
+        robot.goes(Key::Tab, "b");
+        robot.goes(Key::Tab, "a");
+        robot.goes(Key::Tab, "b");
+    });
+}
+
+#[test]
+fn enter_in_a_field() {
+    let body = "String name\nInt count\nString[] done\nfunc add() {\n done += [\"{name}{count}\"]\n name = \"\"\n}\nview {\n TextField(bind: name, hint: \"Name\", on_enter: add)\n NumberField(bind: count, hint: \"Count\", on_enter: add)\n TextField(bind: name, hint: \"Plain\")\n Text(\"{done}\")\n}";
+    show(body, |robot| {
+        robot.click("Name");
+        robot.type_text("a");
+        robot.goes(Key::Enter, "Name");
+        // The focus stays, so the next one can follow at once.
+        robot.type_text("b");
+        robot.goes(Key::Enter, "Name");
+        robot.node("[\"a0\", \"b0\"]");
+        robot.key(Key::Tab);
+        robot.type_text("7x");
+        assert!(robot.node("Count").invalid);
+        robot.goes(Key::Enter, "Count");
+        robot.node("[\"a0\", \"b0\"]");
+        robot.key(Key::Backspace);
+        robot.key(Key::Enter);
+        robot.node("[\"a0\", \"b0\", \"7\"]");
+        robot.key(Key::Tab);
+        robot.goes(Key::Enter, "Plain");
+        robot.node("[\"a0\", \"b0\", \"7\"]");
+    });
+}
+
+#[test]
+fn shortcuts_work_from_anywhere() {
+    let body = "Int n\nString s\nview {\n TextField(bind: s, hint: \"field\")\n TextArea(bind: s, hint: \"area\")\n Button(\"Save\", () => { n += 1 }, shortcut: \"Ctrl+S\")\n Button(\"All\", () => { n += 10 }, shortcut: \"Ctrl+Shift+S\")\n Button(\"Send\", () => { n += 100 }, shortcut: \"Ctrl+Enter\")\n Button(\"Again\", () => { n += 1000 }, shortcut: \"F5\")\n Text(\"n = {n}\")\n Button(\"Bad\", () => try fs.write_text(\"/no/such/folder/x\", \"\"))\n}";
+    show(body, |robot| {
+        robot.keys(Modifiers::COMMAND, Key::S);
+        robot.node("n = 1");
+        robot.keys(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+        robot.node("n = 11");
+        robot.click("area");
+        robot.keys(Modifiers::COMMAND, Key::Enter);
+        robot.node("n = 111");
+        assert_eq!((robot.node("area").text.as_str(), focus(robot).as_str()), ("", "area"));
+        robot.key(Key::S);
+        robot.key(Key::F5);
+        robot.node("n = 1111");
+        // Holding the keys down does it once.
+        for repeat in [false, true, true] {
+            robot.frame(vec![Input::Key { key: Key::S, physical_key: None, pressed: true, repeat, modifiers: Modifiers::COMMAND }]);
+        }
+        robot.node("n = 1112");
+        // Not under an error message.
+        robot.click("Bad");
+        robot.key(Key::F5);
+        assert!(robot.app.session.screen.error.is_some());
+        robot.node("n = 1112");
+    });
+}
+
+#[test]
+fn an_error_gives_the_focus_back() {
+    let body = "view {\n Button(\"a\", () => { })\n Button(\"Bad\", () => try fs.write_text(\"/no/such/folder/x\", \"\"))\n Button(\"b\", () => { })\n}";
+    show(body, |robot| {
+        for close in [Key::Enter, Key::Escape] {
+            robot.click("a");
+            robot.goes(Key::Tab, "Bad");
+            robot.key(Key::Enter);
+            assert!(robot.app.session.screen.error.is_some());
+            robot.key(close);
+            assert!(robot.app.session.screen.error.is_none());
+            assert_eq!(focus(robot), "Bad", "after {close:?}");
+            robot.goes(Key::Tab, "b");
+        }
+    });
+}
+
+#[test]
+fn keys_scroll() {
+    let rows = "for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] { Button(\"b{i}\", () => { n = i }) }";
+    // Where the click lands shows how far it is scrolled.
+    let click = |robot: &mut Robot, pos: Pos2| -> i64 {
+        for _ in 0..30 {
+            robot.wait();
+        }
+        robot.click_at(pos);
+        let root = robot.app.session.screen.root.clone();
+        all(&root).iter().find_map(|node| node.text.strip_prefix("n = ")).unwrap().parse().unwrap()
+    };
+    show(&format!("Int n\nview {{\n {rows}\n Text(\"n = {{n}}\")\n}}"), |robot| {
+        let top = pos2(30.0, 30.0);
+        assert_eq!(click(robot, top), 1);
+        robot.key(Key::PageDown);
+        let after = click(robot, top);
+        assert!((12..=17).contains(&after), "{after}");
+        robot.key(Key::PageUp);
+        assert_eq!(click(robot, top), 1);
+        robot.key(Key::End);
+        assert!(click(robot, top) > 13);
+        robot.key(Key::Home);
+        assert_eq!(click(robot, top), 1);
+    });
+    // Text alone has nothing that can get the focus.
+    show(&format!("Int n\nview {{\n Scroll(height: 200) {{ {rows} }}\n Text(\"n = {{n}}\")\n}}"), |robot| {
+        let top = pos2(30.0, 30.0);
+        robot.key(Key::PageDown);
+        assert!((4..=6).contains(&click(robot, top)));
     });
 }

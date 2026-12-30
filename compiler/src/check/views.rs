@@ -13,6 +13,8 @@ pub(crate) enum Wants {
     Key,
     /// A function without parameters.
     Handler,
+    /// Keys, written out.
+    Shortcut,
     /// A call of an action, which is described and not run.
     Action,
     Bind,
@@ -36,6 +38,7 @@ const fn widget(name: &'static str, kind: Widget, params: &'static [(&'static st
 
 const SPACED: &[(&str, Wants)] = &[("spacing", Wants::Number)];
 const FIELD: &[(&str, Wants)] = &[("bind", Wants::Bind), ("hint", Wants::Text)];
+const LINE_FIELD: &[(&str, Wants)] = &[("bind", Wants::Bind), ("hint", Wants::Text), ("on_enter", Wants::Handler)];
 const TEXT: &[(&str, Wants)] = &[("text", Wants::Text)];
 
 const WIDGETS: &[WidgetInfo] = &[
@@ -45,7 +48,12 @@ const WIDGETS: &[WidgetInfo] = &[
     widget("Spacer", Widget::Spacer, &[], 0),
     widget("Text", Widget::Text, TEXT, 1),
     widget("Heading", Widget::Heading, TEXT, 1),
-    widget("Button", Widget::Button, &[("text", Wants::Text), ("on_click", Wants::Handler), ("action", Wants::Action)], 1),
+    widget(
+        "Button",
+        Widget::Button,
+        &[("text", Wants::Text), ("on_click", Wants::Handler), ("action", Wants::Action), ("shortcut", Wants::Shortcut)],
+        1,
+    ),
     widget(
         "ListItem",
         Widget::ListItem,
@@ -53,10 +61,10 @@ const WIDGETS: &[WidgetInfo] = &[
         1,
     ),
     widget("Checkbox", Widget::Checkbox, &[("text", Wants::Text), ("bind", Wants::Bind)], 2),
-    widget("TextField", Widget::TextField, FIELD, 1),
+    widget("TextField", Widget::TextField, LINE_FIELD, 1),
     widget("TextArea", Widget::TextArea, FIELD, 1),
-    widget("NumberField", Widget::NumberField, FIELD, 1),
-    widget("DateField", Widget::DateField, FIELD, 1),
+    widget("NumberField", Widget::NumberField, LINE_FIELD, 1),
+    widget("DateField", Widget::DateField, LINE_FIELD, 1),
 ];
 
 pub(crate) fn find_widget(name: &str) -> Option<&'static WidgetInfo> {
@@ -300,11 +308,35 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Looks at the names in a value that is wrong anyway.
+    fn quietly_checked(&mut self, value: &Expr) {
+        let count = self.errors.len();
+        let _ = self.collect(|c| c.expr(value, None));
+        self.errors.truncate(count);
+    }
+
     fn widget_argument(&mut self, info: &WidgetInfo, wants: Wants, value: &Expr) {
         match wants {
             Wants::Text => self.check(value, &Ty::Str),
             Wants::Bool => self.check(value, &Ty::Bool),
             Wants::Number => self.check(value, &Ty::Int),
+            Wants::Shortcut => {
+                let text = match &value.kind {
+                    ExprKind::Str(parts) => match &parts[..] {
+                        [StrPart::Text(text)] => Some(text),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match text.map(|text| crate::ui::Shortcut::parse(text)) {
+                    Some(Ok(_)) => self.check(value, &Ty::Str),
+                    Some(Err(help)) => self.error_help(value.span, "this cannot be a shortcut", help),
+                    None => {
+                        self.quietly_checked(value);
+                        self.error_help(value.span, "a shortcut has to be written out", "write something like `\"Ctrl+S\"`");
+                    }
+                }
+            }
             Wants::Key => {
                 let ty = self.expr(value, None);
                 if ty.is_optional() || !self.satisfies(&ty, &Bound::Hash) {

@@ -397,7 +397,15 @@ The compiler warns when a field is assigned a value computed from what it held b
 - Only the main program and its domain can open windows and dialogs; in a parallel task they fail with `UiError`.
 - After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched
   by position unless they have a `key:`.
-- The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.
+- Tab and Shift+Tab go through the widgets in the order of the view, and go on from the last one used even if it is gone.
+  The list items directly in one `Row`, `Column` or `Scroll` are a single stop: arrow keys, Home, End, Page Up and
+  Page Down move among them, and Enter or Space uses one. Elsewhere those keys scroll, except where a field needs them.
+- `on_enter: f` on a field with one line runs `f` when Enter is pressed, unless its text is not valid. The focus stays.
+- `Button("Save", save, shortcut: "Ctrl+S")` can be used from anywhere in its window. A shortcut is written out, so that
+  the compiler can check it: `Ctrl`, `Shift` and `Alt` with a capital letter, a digit, `F1` to `F12`, `Enter`, `Delete` or
+  `Escape`. All but function keys and `Escape` need `Ctrl`, which is the command key on a Mac. Keys for editing text and
+  quitting are refused. If two enabled buttons share a shortcut, the first one is used.
+- The toolkit draws its own widgets. Input methods and screen readers are also required for 1.0.
 - Freeing memory must not hold up a window: the circle collector works in small steps, most of them while the program
   waits for its user, and frees a very large structure in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
   A very large map or set is still dropped in one go.

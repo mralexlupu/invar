@@ -35,6 +35,64 @@ impl Kind {
     }
 }
 
+/// Keys that use a button from anywhere in its window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    /// On a Mac this is the command key.
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// A capital letter, a digit, `F1` to `F12`, `Enter`, `Delete` or `Escape`.
+    pub key: String,
+}
+
+impl Shortcut {
+    /// Reads something like `Ctrl+Shift+S`. Fails with advice.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut parts: Vec<&str> = text.split('+').collect();
+        let key = parts.pop().unwrap_or_default().to_string();
+        let mut found = Shortcut { ctrl: false, shift: false, alt: false, key };
+        for part in parts {
+            let place = match part {
+                "Ctrl" => &mut found.ctrl,
+                "Shift" => &mut found.shift,
+                "Alt" => &mut found.alt,
+                _ => return Err("write it like `Ctrl+S`, `Ctrl+Shift+S` or `F5`".into()),
+            };
+            if std::mem::replace(place, true) {
+                return Err(format!("`{part}` is there twice"));
+            }
+        }
+        let key = found.key.as_str();
+        let is_function = key.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n) && key == format!("F{n}"));
+        let is_sign = key.len() == 1 && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        if !is_function && !is_sign && !["Enter", "Delete", "Escape"].contains(&key) {
+            return Err("the key is a capital letter, a digit, `F1` to `F12`, `Enter`, `Delete` or `Escape`".into());
+        }
+        if !found.ctrl && !is_function && key != "Escape" {
+            return Err("add `Ctrl`, because the key alone is needed for typing and for using widgets".into());
+        }
+        if found.ctrl && !found.alt && !found.shift && ["A", "C", "V", "X", "Y", "Z", "Q", "0"].contains(&key) {
+            return Err(format!("`{text}` already has a meaning in every window"));
+        }
+        if found.alt && key == "F4" {
+            return Err("this closes the window on many systems".into());
+        }
+        Ok(found)
+    }
+}
+
+impl std::fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (name, is_held) in [("Ctrl+", self.ctrl), ("Shift+", self.shift), ("Alt+", self.alt)] {
+            if is_held {
+                f.write_str(name)?;
+            }
+        }
+        f.write_str(&self.key)
+    }
+}
+
 /// One widget.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
@@ -55,6 +113,7 @@ pub struct Node {
     pub on: bool,
     /// A field whose text is not a value of its type.
     pub invalid: bool,
+    pub shortcut: Option<Shortcut>,
     pub children: Vec<Node>,
 }
 
@@ -73,6 +132,8 @@ pub enum Event {
     Click(u64),
     /// Changed the text of a field.
     Write(u64, String),
+    /// Pressed Enter in a field with one line.
+    Enter(u64),
     /// Changed a checkbox.
     Tick(u64, bool),
     /// Nothing, but time passed, so the date may be different.

@@ -51,6 +51,8 @@ pub(super) struct Window<'a> {
     error: Option<String>,
     errors: VecDeque<String>,
     wires: HashMap<u64, Wire<'a>>,
+    /// What Enter does in a field.
+    enters: HashMap<u64, (Value<'a>, Span)>,
     drafts: HashMap<u64, Draft<'a>>,
     /// Where the names of each `for var` around the current widget come from.
     pub(super) bound: Vec<(&'a str, Place<'a>)>,
@@ -70,6 +72,7 @@ impl Window<'_> {
             error: None,
             errors: VecDeque::new(),
             wires: HashMap::new(),
+            enters: HashMap::new(),
             drafts: HashMap::new(),
             bound: Vec::new(),
         }
@@ -148,6 +151,7 @@ fn empty_node(id: u64, kind: Kind) -> Node {
         enabled: true,
         on: false,
         invalid: false,
+        shortcut: None,
         children: Vec::new(),
     }
 }
@@ -218,6 +222,7 @@ impl<'a> Machine<'a, '_> {
         window.scopes = None;
         window.is_open = false;
         window.wires.clear();
+        window.enters.clear();
         window.drafts.clear();
         window.events.clear();
         window.error = None;
@@ -346,17 +351,19 @@ impl<'a> Machine<'a, '_> {
 
     /// Gives the task that runs the handler, if there is one.
     fn handle(&mut self, event: Event) -> Eval<'a, Option<Arc<Task<'a>>>> {
+        if let Event::Enter(id) = event {
+            // Text that is not valid has not been written, so a handler would use an old value.
+            if self.window.drafts.get(&id).is_some_and(|d| d.invalid) {
+                return Ok(None);
+            }
+            let Some((function, span)) = self.window.enters.get(&id).cloned() else { return Ok(None) };
+            return self.start_handler(function, span);
+        }
         let (Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _)) = event else { return Ok(None) };
         // The widget may be gone, if an earlier event in the same moment removed it.
         let Some(wire) = self.window.wires.get(&id).cloned() else { return Ok(None) };
         match (event, wire) {
-            (Event::Click(_), Wire::Call(function, span)) => {
-                let Some((handlers, _)) = self.window.scopes.clone() else { return Ok(None) };
-                match self.start(&handlers, function, span)? {
-                    Value::Task(started) => Ok(Some(started.task.clone())),
-                    _ => Ok(None),
-                }
-            }
+            (Event::Click(_), Wire::Call(function, span)) => self.start_handler(function, span),
             (Event::Click(_), Wire::Act(action, this, args, span)) => {
                 self.call_declared(action, Some(this), args, span).map(|_| None)
             }
@@ -378,6 +385,14 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
+    fn start_handler(&mut self, function: Value<'a>, span: Span) -> Eval<'a, Option<Arc<Task<'a>>>> {
+        let Some((handlers, _)) = self.window.scopes.clone() else { return Ok(None) };
+        match self.start(&handlers, function, span)? {
+            Value::Task(started) => Ok(Some(started.task.clone())),
+            _ => Ok(None),
+        }
+    }
+
     fn write_place(&mut self, place: &Place<'a>, value: Value<'a>) -> Eval<'a, ()> {
         self.update(place, &mut |current| {
             *current = value.clone();
@@ -389,6 +404,7 @@ impl<'a> Machine<'a, '_> {
 
     fn draw(&mut self, shown: &Value<'a>, span: Span) -> Eval<'a, Node> {
         self.window.wires.clear();
+        self.window.enters.clear();
         let mut level = Level::new(0, 0);
         if let Value::Entity(entity) = shown
             && let Some(view) = self.program.views.iter().find(|v| v.owner == Some(entity.ty) && v.name().is_empty())
@@ -532,12 +548,13 @@ impl<'a> Machine<'a, '_> {
             return crash(name.span, "widgets are inside each other too deeply; does a view contain itself without end?");
         }
         let mut node = empty_node(0, info.kind);
-        let (mut key, mut wire) = (None, None);
+        let (mut key, mut wire, mut enter) = (None, None, None);
         for (i, arg) in args.iter().enumerate() {
             let Some((param, wants)) = info.param(arg.label.as_ref().map(|l| l.text.as_str()), i) else { continue };
             let span = arg.value.span;
             match wants {
                 Wants::Bind => wire = Some(Wire::Field(self.place(&arg.value, env)?)),
+                Wants::Handler if param == "on_enter" => enter = Some((self.expr(&arg.value, env)?, span)),
                 Wants::Handler => wire = Some(Wire::Call(self.expr(&arg.value, env)?, span)),
                 Wants::Action => {
                     wire = self.describe(&arg.value, env)?;
@@ -546,6 +563,7 @@ impl<'a> Machine<'a, '_> {
                 _ => match (param, self.expr(&arg.value, env)?) {
                     ("text", Value::Str(text)) => node.text = text.to_string(),
                     ("hint", Value::Str(text)) => node.hint = text.to_string(),
+                    ("shortcut", Value::Str(text)) => node.shortcut = crate::ui::Shortcut::parse(&text).ok(),
                     ("selected", Value::Bool(on)) => node.on = on,
                     ("key", value) => key = Some(value),
                     (_, Value::Int(n)) => {
@@ -568,6 +586,9 @@ impl<'a> Machine<'a, '_> {
         }
         if let Some(wire) = wire {
             self.window.wires.insert(node.id, wire);
+        }
+        if let Some(enter) = enter {
+            self.window.enters.insert(node.id, enter);
         }
         if let Some(children) = children {
             let mut inside = Level::new(node.id, level.depth + 1);

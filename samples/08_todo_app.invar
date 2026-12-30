@@ -17,12 +17,12 @@ entity Todos {
 
     view {
         Column(spacing: 8) {
-            TextField(bind: draft)
+            TextField(bind: draft, on_enter: add)
             Button("Add", add)
             for var todo in items {
                 Checkbox(todo.text, bind: todo.done)
             }
-            Button("Save", save)
+            Button("Save", save, shortcut: "Ctrl+S")
         }
     }
 }

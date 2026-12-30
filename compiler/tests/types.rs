@@ -72,6 +72,27 @@ fn same_is_written_as_equals() {
 }
 
 #[test]
+fn shortcuts_and_enter_in_views() {
+    let view = |widget: &str| format!("entity S {{\n String s\n Int n\n func f() {{ n += 1 }}\n view {{ {widget} }}\n}}");
+    for (widget, expected) in [
+        ("Button(\"a\", f, shortcut: \"S\")", "add `Ctrl`"),
+        ("Button(\"a\", f, shortcut: \"Ctrl+s\")", "the key is a capital letter"),
+        ("Button(\"a\", f, shortcut: \"Strg+S\")", "write it like `Ctrl+S`"),
+        ("Button(\"a\", f, shortcut: \"Ctrl+Ctrl+S\")", "`Ctrl` is there twice"),
+        ("Button(\"a\", f, shortcut: \"Ctrl+C\")", "already has a meaning"),
+        ("Button(\"a\", f, shortcut: \"F13\")", "the key is a capital letter"),
+        ("Button(\"a\", f, shortcut: \"\")", "has to be written out"),
+        ("Button(\"a\", f, shortcut: s)", "has to be written out"),
+        ("Button(\"a\", f, shortcut: \"Ctrl+{s}\")", "has to be written out"),
+        ("TextField(bind: s, shortcut: \"F5\")", "`TextField` has no `shortcut`"),
+        ("TextArea(bind: s, on_enter: 5)", "`TextArea` has no `on_enter`"),
+        ("TextField(bind: s, on_enter: 5)", "a function is needed here"),
+    ] {
+        rejects(&[(&view(widget), expected)]);
+    }
+}
+
+#[test]
 fn use_needs_something_to_close() {
     rejects(&[
         ("use x = 5\nprint(\"{x}\")", "it has no function `close`"),

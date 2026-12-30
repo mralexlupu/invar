@@ -175,7 +175,7 @@ entity Screen(Books! books) {
                 }
             }
             TextField(bind: customer_name, hint: "Customer name")
-            TextField(bind: customer_email, hint: "Email")
+            TextField(bind: customer_email, hint: "Email", on_enter: add_customer)
             Button("Add customer", add_customer)
         }
     }
@@ -198,12 +198,12 @@ entity Screen(Books! books) {
                     TextField(bind: description, hint: "Description", grow: 1)
                     NumberField(bind: quantity, width: 50)
                     NumberField(bind: price, hint: "Price", width: 90)
-                    NumberField(bind: vat_percent, hint: "VAT %", width: 50)
+                    NumberField(bind: vat_percent, hint: "VAT %", width: 50, on_enter: () => try add_line(invoice))
                     Button("Add line", () => try add_line(invoice))
                 }
             } else {
                 Row(spacing: 6) {
-                    NumberField(bind: received, hint: "Amount received", width: 130)
+                    NumberField(bind: received, hint: "Amount received", width: 130, on_enter: () => try take_payment(invoice))
                     Button("Record payment", () => try take_payment(invoice))
                 }
             }
