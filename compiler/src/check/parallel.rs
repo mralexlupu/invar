@@ -29,10 +29,18 @@ const ANY_FUNCTION: &str = "a function may use anything unless its type is marke
 const COPY: &str = "copy what the task needs, such as fields or an `id`, into constants first";
 
 impl Checker<'_> {
-    /// `Bytes`, `Task<T>`, `Sender<T>` or `Receiver<T>`
+    /// `Bytes`, `Atomic`, `Task<T>`, `Sender<T>`, `Receiver<T>` or `Mutex<T>`
     pub(super) fn parallel_type(&mut self, name: &str, args: &[Type], span: Span) -> Ty {
         match (name, args) {
             ("Bytes", []) => Ty::Bytes,
+            ("Atomic", []) => Ty::Atomic,
+            ("Mutex", [item]) => {
+                let ty = self.element(item, "a `Mutex`");
+                if !matches!(ty, Ty::Param(_)) {
+                    self.must_be_sendable(&ty, "this cannot be in a `Mutex`", item.span);
+                }
+                Ty::Mutex(Box::new(ty))
+            }
             ("Task", []) => Ty::Task(Box::new(Ty::Void), Vec::new()),
             ("Task", [result]) => Ty::Task(Box::new(self.resolve(result)), Vec::new()),
             ("Sender" | "Receiver", [item]) => {
@@ -43,7 +51,7 @@ impl Checker<'_> {
                 }
                 if name == "Sender" { Ty::Sender(Box::new(ty)) } else { Ty::Receiver(Box::new(ty)) }
             }
-            ("Sender" | "Receiver", _) => {
+            ("Sender" | "Receiver" | "Mutex", _) => {
                 self.error_help(span, format!("`{name}` needs the type of its values"), format!("write something like `{name}<Int>`"));
                 Ty::Unknown
             }
@@ -52,6 +60,27 @@ impl Checker<'_> {
                 Ty::Unknown
             }
         }
+    }
+
+    /// `Mutex(value)` or `Atomic(0)`
+    pub(super) fn make_shared(&mut self, name: &str, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let is_mutex = name == "Mutex";
+        let item = if is_mutex { Ty::Param("T".into()) } else { Ty::Int };
+        let mut known = Known::new();
+        if let Some(Ty::Mutex(item)) = expected.map(Ty::present)
+            && types.is_empty()
+        {
+            known.insert("T".into(), (**item).clone());
+        }
+        let signature = Signature {
+            name: name.into(),
+            generics: if is_mutex { vec![("T".into(), vec![Bound::Sendable])] } else { Vec::new() },
+            params: vec![ParamInfo { name: "value".into(), ty: item.clone(), has_default: false }],
+            result: if is_mutex { Ty::Mutex(Box::new(item)) } else { Ty::Atomic },
+            fails: Vec::new(),
+            passes_errors: false,
+        };
+        self.call(signature, known, types, args, span, None)
     }
 
     /// Why a value of this type cannot go to another task, if it cannot.

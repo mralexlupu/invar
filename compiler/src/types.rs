@@ -21,6 +21,10 @@ pub enum Ty {
     /// The ends of a channel.
     Sender(Box<Ty>),
     Receiver(Box<Ty>),
+    /// A value that tasks share and change in turn.
+    Mutex(Box<Ty>),
+    /// A shared `Int`.
+    Atomic,
     /// The identity of an entity.
     Id(usize),
     Void,
@@ -97,7 +101,7 @@ impl Ty {
             return true;
         }
         match self {
-            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => a.any(test),
+            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) => a.any(test),
             Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
@@ -111,7 +115,7 @@ impl Ty {
     pub fn any_held(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
         match self {
             Ty::Func { .. } => test(self),
-            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => test(self) || a.any_held(test),
+            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) => test(self) || a.any_held(test),
             Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
             Ty::Tuple(all) | Ty::Errors(all) => test(self) || all.iter().any(|t| t.any_held(test)),
             _ => self.any(test),
@@ -130,6 +134,7 @@ impl Ty {
             Ty::Set(a) => Ty::Set(go(a)),
             Ty::Sender(a) => Ty::Sender(go(a)),
             Ty::Receiver(a) => Ty::Receiver(go(a)),
+            Ty::Mutex(a) => Ty::Mutex(go(a)),
             Ty::Task(a, fails) => Ty::Task(go(a), all(fails)),
             Ty::Optional(a) => a.fill(known).optional(),
             Ty::Map(a, b) => Ty::Map(go(a), go(b)),

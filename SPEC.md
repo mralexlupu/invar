@@ -335,7 +335,18 @@ store Books version 3 {
   channel is a bug; what is sent when no receiver is left is dropped.
 - If every task waits for another one, the program stops with an error instead of hanging.
 - A constant that holds an entity cannot be used in a parallel task.
-- `Mutex<T>` requires a sendable `T`.
+- `var! total = Mutex(0)` makes a value that tasks share. `T` in `Mutex<T>` must be sendable.
+  - `total.update(n => n + 1)` replaces the value. Others who want to change it wait until that is done. If the function
+    fails, the value stays as it was. `update_with` takes a function that gives the new value and a result, and returns
+    the result. `total.set(5)` waits for its turn too.
+  - `total.get()` gives the latest finished value and never waits. Computing a new value from it and then calling `set`
+    can lose a change of another task; use `update`.
+  - Changing a `Mutex` inside its own `update` would wait forever, so the program stops with an error.
+  - A `Mutex` whose value leads back to itself is not freed while the program runs.
+- `Atomic(0)` is a shared `Int`, for counters. `add(n)` changes it, `next()` adds 1 and gives the new number, and
+  `replace(old, new)` sets it only if it still holds `old`. It also has `get` and `set`.
+- Each parallel task has its own copy of a constant, so one that holds a `Mutex` or `Atomic` cannot be used there. Pass
+  it to the task instead.
 - An entity's counter is used by one domain only, so it needs no locking. Objects shared between domains count atomically.
 - Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.

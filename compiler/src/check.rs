@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
-const LATER_TYPES: &[&str] = &["Buffer", "Scope", "Mutex", "Atomic"];
+const LATER_TYPES: &[&str] = &["Buffer", "Scope"];
 const LATER_NAMES: &[&str] = &["same"];
 const LATER_FUNCTIONS: &[&str] = &["fs.open"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
@@ -702,7 +702,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Mutex", "Atomic", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1193,7 +1193,7 @@ impl<'a> Checker<'a> {
         if LATER_TYPES.contains(&name.as_str()) {
             return self.skip(&format!("`{name}`"));
         }
-        if ["Bytes", "Task", "Sender", "Receiver"].contains(&name.as_str()) {
+        if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
         }
         if name == "Id" {
@@ -1231,7 +1231,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Set", "Task", "Sender", "Receiver"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Set", "Task", "Sender", "Receiver", "Mutex", "Atomic"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -1318,7 +1318,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -2802,6 +2802,8 @@ impl<'a> Checker<'a> {
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
                         if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_)) {
                             self.error(value.span, message);
+                        } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Atomic) {
+                            self.error_help(value.span, message, "read its value with `.get()`");
                         } else if *ty.present() == Ty::Bytes {
                             self.error_help(value.span, message, "write `.hex()` or `.length`");
                         } else if self.entity_of(ty.present()).is_some() {
@@ -3587,11 +3589,13 @@ impl<'a> Checker<'a> {
                 "Set"
             }
             Ty::Bytes => "Bytes",
-            Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) => {
+            Ty::Atomic => "Atomic",
+            Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) | Ty::Mutex(value) => {
                 known.insert("T".into(), (**value).clone());
                 match ty {
                     Ty::Task(..) => "Task",
                     Ty::Sender(_) => "Sender",
+                    Ty::Mutex(_) => "Mutex",
                     _ => "Receiver",
                 }
             }
@@ -3644,6 +3648,8 @@ impl<'a> Checker<'a> {
             Ty::Task(..) => "Task",
             Ty::Sender(_) => "Sender",
             Ty::Receiver(_) => "Receiver",
+            Ty::Mutex(_) => "Mutex",
+            Ty::Atomic => "Atomic",
             _ => "",
         };
         for item in &prelude().items {
@@ -3890,6 +3896,9 @@ impl<'a> Checker<'a> {
         match &function.kind {
             ExprKind::Name(name) if self.local(name).is_none() => {
                 if self.names.types.contains_key(name) || self.is_builtin_type(name) {
+                    if name == "Mutex" || name == "Atomic" {
+                        return (self.make_shared(name, types, args, span, expected), false);
+                    }
                     return (self.make_value(name, args, function.span, span), false);
                 }
                 let found = match self.body.this.clone().map(|this| self.member(&this, name)) {
@@ -4396,6 +4405,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Scope => "Scope".into(),
         Ty::Sender(t) => format!("Sender<{}>", write_type(t, name)),
         Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
+        Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
+        Ty::Atomic => "Atomic".into(),
         Ty::Task(t, fails) => {
             let result = if **t == Ty::Void { String::new() } else { format!("<{}>", write_type(t, name)) };
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
@@ -4460,7 +4471,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         (Ty::Optional(_), Ty::None) => {}
         (Ty::Optional(a), _) => unify(a, found, known, name),
         (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => unify(a, b, known, name),
-        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) => unify(a, b, known, name),
+        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) => unify(a, b, known, name),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => {
             unify(a, c, known, name);
             unify(b, d, known, name);

@@ -389,6 +389,96 @@ fn tasks_do_run_at_the_same_time() {
     );
 }
 
+// ---------------------------------------------------------------- Shared values
+
+#[test]
+fn shared_values_lose_no_change() {
+    let work = "scope s {\n for _i in [1, 2, 3, 4, 5, 6, 7, 8] {\n s.spawn(() => {\n var n = 0\n while n < 500 {\n n += 1\n CHANGE\n }\n })\n }\n}\n";
+    prints(&format!("var! m = Mutex(0)\n{}print(\"{{m.get()}}\")", work.replace("CHANGE", "m.update(x => x + 1)")), "4000");
+    prints(&format!("var! a = Atomic(0)\n{}print(\"{{a.get()}}\")", work.replace("CHANGE", "a.add(1)")), "4000");
+    prints(&format!("var! a = Atomic(0)\nvar! m = Mutex<Set<Int>>([])\n{}print(\"{{m.get().length}}\")", work.replace("CHANGE", "if n % 10 == 0 {\n Int! id = a.next()\n m.update(x => x + [id])\n }")), "400");
+    // The change may wait, and nobody else gets in between.
+    prints(
+        "var! m = Mutex(0)
+        scope s {
+            for i in [1, 2, 3, 4] {
+                s.start(() => m.update(x => {
+                    scope inner { return inner.spawn(() => x + i).join() }
+                }))
+            }
+        }
+        print(\"{m.get()}\")",
+        "10",
+    );
+}
+
+#[test]
+fn shared_values_do_what_they_say() {
+    prints(
+        "Mutex<String[]>! m = Mutex([])
+        m.set([\"a\", \"b\"])
+        var! first = m.update_with(all => (all.drop(1), all.first ?? \"\"))
+        print(\"{first} {m.get()}\")
+        var! a = Atomic(5)
+        print(\"{a.next()} {a.replace(6, 1)} {a.replace(6, 2)} {a.get()}\")
+        a.set(-1)
+        print(\"{a.get()}\")",
+        "a [\"b\"]\n6 true false 1\n-1",
+    );
+    // Reading does not wait. An error or a cancelled task leaves the old value, and lets others in.
+    prints("var! m = Mutex(1)\nm.update(x => x + m.get())\nprint(\"{m.get()}\")", "2");
+    prints(&format!("{FAILING}var! m = Mutex(1)\nm.update(_x => try broken(\"no\")) catch _e {{ }}\nm.update(x => x + 1)\nprint(\"{{m.get()}}\")"), "2");
+    prints(
+        &format!("{ENDLESS}var! m = Mutex(1)
+        var! (started, is_started) = channel<Int>(capacity: 1)
+        scope s {{
+            var! t = s.spawn(() => m.update(x => {{ started.send(1)\n endless()\n return x }}))
+            _ = is_started.receive()
+            t.cancel()
+            m.update(x => x + 1)
+        }}
+        print(\"{{m.get()}}\")"),
+        "2",
+    );
+    // It can be sent, and kept in values and entities.
+    prints("data Box(Mutex<Int> inside)\nentity Page { Atomic hits = Atomic(0) }\nvar! b = Box(Mutex(1))\nvar! p = Page()\nvar! hits = p.hits\nscope s { s.spawn(() => { b.inside.set(7)\n hits.add(2) }) }\nprint(\"{b.inside.get()} {p.hits.get()}\")", "7 2");
+}
+
+#[test]
+fn shared_values_that_cannot_work_are_reported() {
+    let itself = "it would wait for itself";
+    stops("var! m = Mutex(1)\nm.update(x => { m.set(3)\n return x })", itself);
+    stops("var! m = Mutex(1)\nm.update(x => { scope s { s.spawn(() => m.set(3)) }\n return x })", itself);
+    stops("var! a = Atomic(Int.max)\na.add(1)", "too large");
+    stops("const Atomic HITS = Atomic(0)\nscope s { s.spawn(() => HITS.add(1)) }", "a parallel task cannot use it");
+    // Each holds what the other wants.
+    stops(
+        "var! a = Mutex(1)
+        var! b = Mutex(1)
+        var! (x, from_x) = channel<Int>(capacity: 1)
+        var! (y, from_y) = channel<Int>(capacity: 1)
+        scope s {
+            s.spawn(() => a.update(n => { x.send(1)\n _ = from_y.receive()\n b.set(2)\n return n }))
+            s.spawn(() => b.update(n => { y.send(1)\n _ = from_x.receive()\n a.set(2)\n return n }))
+        }",
+        "every task is waiting for another one",
+    );
+    for (source, expected) in [
+        ("entity C { Int n }\nvar! _m = Mutex(C())", "cannot go to a parallel task"),
+        ("entity C { Int n }\nvoid f(Mutex<C> _m) {}", "this cannot be in a `Mutex`"),
+        ("void f(Mutex _m) {}", "`Mutex` needs the type of its values"),
+        ("var! m = Mutex(1)\nprint(\"{m}\")", ".get()"),
+        ("var! m = Mutex(1)\nm.set(\"a\")", "expected `Int`"),
+        ("var! m = Mutex(1)\nprint(\"{m == m}\")", "cannot be compared"),
+        ("var! _a = Atomic(1.5)", "expected `Int`"),
+        ("store Shop {\n Mutex<Int> m = Mutex(1)\n action go() { m.set(2) }\n}", "cannot be undone"),
+        ("pure Int f(Mutex<Int> m) => m.get()", "pure"),
+        ("store Shop {\n Atomic a = Atomic(1)\n}\n_ = Shop.open(\"x\") catch return", "cannot be saved"),
+    ] {
+        rejects(source, expected);
+    }
+}
+
 // ---------------------------------------------------------------- Tasks that take turns
 
 #[test]

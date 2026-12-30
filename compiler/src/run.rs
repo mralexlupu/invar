@@ -23,6 +23,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use circles::{Circles, Herd};
+pub(crate) use parallel::call_atomic;
 use stores::SavedStore;
 use windows::Window;
 
@@ -819,6 +820,10 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         self.constants[id] = Constant::Running;
         let result = match self.expr(value, &mut Env::default()) {
+            Ok(found) if self.is_task && any_inside(&found, &mut |v| matches!(v, Value::Mutex(_) | Value::Atomic(_))) => {
+                // Each task has constants of its own, so this would not be the one that others see.
+                crash(span, format!("the constant `{name}` holds a `Mutex` or `Atomic`, so a parallel task cannot use it; pass it to the task instead"))
+            }
             Ok(found) if self.is_task && any_entity(&found, &mut |_| true) => {
                 crash(span, format!("the constant `{name}` holds an entity, so a parallel task cannot use it"))
             }
@@ -1215,6 +1220,10 @@ impl<'a, 'o> Machine<'a, 'o> {
             ExprKind::Name(name) if local(env, name).is_none() => {
                 if name == "Date" {
                     return self.make_date(args, span, env).map(Some);
+                }
+                if let ("Mutex" | "Atomic", [arg]) = (name.as_str(), args) {
+                    let value = self.expr(&arg.value, env)?;
+                    return self.make_shared(value, name == "Mutex", span).map(Some);
                 }
                 match self.program.globals.get(&function.span) {
                     Some(Global::Type(id)) => return self.make(*id, args, span, env).map(Some),
@@ -1789,15 +1798,22 @@ fn position<'a>(items: &[Value<'a>], item: &Rc<Entity<'a>>) -> Option<usize> {
 
 /// Whether a value is, or contains, an entity that passes the test.
 fn any_entity<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Rc<Entity<'a>>) -> bool) -> bool {
+    any_inside(value, &mut |v| if let Value::Entity(entity) = v { test(entity) } else { false })
+}
+
+/// Whether a value, or one inside it, passes the test. It does not look inside entities.
+fn any_inside<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Value<'a>) -> bool) -> bool {
+    if test(value) {
+        return true;
+    }
     match value {
-        Value::Entity(entity) => test(entity),
         Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
-            items.iter().any(|v| any_entity(v, test))
+            items.iter().any(|v| any_inside(v, test))
         }
-        Value::Map(map) => map.entries.iter().any(|(k, v)| any_entity(k, test) || any_entity(v, test)),
-        Value::Set(items) => items.keys().any(|v| any_entity(v, test)),
-        Value::Entry(entry) => any_entity(&entry.0, test) || any_entity(&entry.1, test),
-        Value::Distinct(_, inner) => any_entity(inner, test),
+        Value::Map(map) => map.entries.iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
+        Value::Set(items) => items.keys().any(|v| any_inside(v, test)),
+        Value::Entry(entry) => any_inside(&entry.0, test) || any_inside(&entry.1, test),
+        Value::Distinct(_, inner) => any_inside(inner, test),
         _ => false,
     }
 }
@@ -1944,6 +1960,8 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Task(_) => "Task",
         Value::Sender(_) => "Sender",
         Value::Receiver(_) => "Receiver",
+        Value::Mutex(_) => "Mutex",
+        Value::Atomic(_) => "Atomic",
         _ => "",
     }
 }

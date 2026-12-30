@@ -3,7 +3,7 @@
 use crate::ast::{Body, Name};
 use crate::check::{Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
-use crate::tasks::{ReceiverEnd, Scope, SenderEnd, Task};
+use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 
 pub(crate) type Slot<'a> = Rc<RefCell<Value<'a>>>;
 
@@ -46,6 +47,8 @@ pub(crate) enum Value<'a> {
     Task(Rc<Started<'a>>),
     Sender(Arc<SenderEnd<'a>>),
     Receiver(Arc<ReceiverEnd<'a>>),
+    Mutex(Arc<Lock<'a>>),
+    Atomic(Arc<AtomicI64>),
 }
 
 /// A task, and its result or error if that stayed on this thread.
@@ -202,6 +205,8 @@ impl PartialEq for Value<'_> {
             (Task(a), Task(b)) => Rc::ptr_eq(a, b),
             (Sender(a), Sender(b)) => Arc::ptr_eq(a, b),
             (Receiver(a), Receiver(b)) => Arc::ptr_eq(a, b),
+            (Mutex(a), Mutex(b)) => Arc::ptr_eq(a, b),
+            (Atomic(a), Atomic(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -213,7 +218,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) => {}
+            Void | None | Float(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -329,6 +334,8 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Task(_) => "a task".into(),
         Value::Sender(_) => "a sender".into(),
         Value::Receiver(_) => "a receiver".into(),
+        Value::Mutex(_) => "a mutex".into(),
+        Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),
         Value::Map(map) if map.entries.is_empty() => "[:]".into(),

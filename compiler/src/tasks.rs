@@ -11,7 +11,7 @@ use crate::check::Captures;
 use crate::value::{Env, Func, Slot, Table, Value, parts};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -40,6 +40,8 @@ pub(crate) enum Parcel<'a> {
     Id(usize, u64),
     Sender(Arc<SenderEnd<'a>>),
     Receiver(Arc<ReceiverEnd<'a>>),
+    Mutex(Arc<Lock<'a>>),
+    Atomic(Arc<AtomicI64>),
     Closure(Box<PackedClosure<'a>>),
     /// A declared function.
     Function(usize),
@@ -97,6 +99,8 @@ impl<'a> Parcel<'a> {
             Value::Enum(id, variant, items) => Parcel::Enum(*id, *variant, all(items)?),
             Value::Distinct(id, inner) => Parcel::Distinct(*id, Box::new(Parcel::pack(inner)?)),
             Value::Id(ty, id) => Parcel::Id(*ty, *id),
+            Value::Mutex(lock) => Parcel::Mutex(lock.clone()),
+            Value::Atomic(number) => Parcel::Atomic(number.clone()),
             Value::Sender(end) => Parcel::Sender(end.clone()),
             Value::Receiver(end) => Parcel::Receiver(end.clone()),
             Value::Func(func) => match &**func {
@@ -137,6 +141,8 @@ impl<'a> Parcel<'a> {
             Parcel::Enum(id, variant, items) => Value::Enum(*id, *variant, all(items)),
             Parcel::Distinct(id, inner) => Value::Distinct(*id, Rc::new(inner.unpack())),
             Parcel::Id(ty, id) => Value::Id(*ty, *id),
+            Parcel::Mutex(lock) => Value::Mutex(lock.clone()),
+            Parcel::Atomic(number) => Value::Atomic(number.clone()),
             Parcel::Sender(end) => Value::Sender(end.clone()),
             Parcel::Receiver(end) => Value::Receiver(end.clone()),
             Parcel::Closure(closure) => closure.unpack(),
@@ -154,6 +160,10 @@ pub(crate) struct Token {
 impl Token {
     pub fn new(outer: Option<Arc<Token>>) -> Arc<Token> {
         Arc::new(Token { cancelled: AtomicBool::new(false), outer })
+    }
+    /// Whether this belongs to work that `other` stands for, or to something inside it.
+    fn is_inside(&self, other: &Token) -> bool {
+        std::ptr::eq(self, other) || self.outer.as_ref().is_some_and(|t| t.is_inside(other))
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.outer.as_ref().is_some_and(|t| t.is_cancelled())
@@ -477,6 +487,45 @@ impl<'a> Task<'a> {
     /// How it ended, if it has.
     pub fn outcome(&self) -> Option<Arc<Outcome<'a>>> {
         locked(&self.outcome).clone()
+    }
+}
+
+/// A value that tasks change one after the other. It is replaced as a whole, so everyone can read it at any time.
+pub(crate) struct Lock<'a> {
+    hub: Arc<Hub>,
+    inner: Mutex<Held<'a>>,
+}
+
+struct Held<'a> {
+    value: Arc<Parcel<'a>>,
+    /// Stands for the code that is changing it.
+    holder: Option<Arc<Token>>,
+}
+
+impl<'a> Lock<'a> {
+    pub fn new(hub: Arc<Hub>, value: Parcel<'a>) -> Arc<Self> {
+        Arc::new(Lock { hub, inner: Mutex::new(Held { value: Arc::new(value), holder: None }) })
+    }
+    pub fn value(&self) -> Arc<Parcel<'a>> {
+        locked(&self.inner).value.clone()
+    }
+    /// Whether the code with this token is part of what is changing the value, so that waiting for it would never end.
+    pub fn is_held_around(&self, token: &Token) -> bool {
+        locked(&self.inner).holder.as_ref().is_some_and(|h| token.is_inside(h))
+    }
+    /// Lets only the holder of this token change the value, if nobody else is. Only for use in `Hub::look`.
+    pub fn take(&self, token: &Arc<Token>) -> Option<()> {
+        let mut held = locked(&self.inner);
+        held.holder.is_none().then(|| held.holder = Some(token.clone()))
+    }
+    /// Ends that, with a new value if there is one.
+    pub fn release(&self, value: Option<Parcel<'a>>) {
+        // The old value is dropped after the locks are gone, because it may hold the ends of a channel.
+        let _old = self.hub.update(|| {
+            let mut held = locked(&self.inner);
+            held.holder = None;
+            value.map(|value| std::mem::replace(&mut held.value, Arc::new(value)))
+        });
     }
 }
 

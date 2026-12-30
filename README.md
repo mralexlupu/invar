@@ -19,7 +19,7 @@ entity Book(String title) {
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the samples.
 The type checker covers everything except a few parts of the library; it says so when a file uses them. An interpreter
 runs programs, their windows and their tests, with the same exceptions. Tasks and channels work, and a window responds
-while its code waits. Still missing are `Mutex`, `Atomic` and buffers. The
+while its code waits. Still missing are buffers, `use`, `same` and `fs.open`. The
 interpreter saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
 and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains the interpreter and
 the source. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in

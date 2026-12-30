@@ -80,6 +80,26 @@ trait Receiver {
     @io T? receive()
 }
 
+// T is the type of the value. It is replaced, never changed in place, so reading it does not wait.
+trait Mutex {
+    @io T get()
+    @io void set(T value)
+    // Others who want to change it wait until this is done. If `change` fails, the value stays as it was.
+    @io void update((T) => T change)
+    // The same, and gives the second value of the pair.
+    @io R update_with<R>((T) => (T, R) change)
+}
+
+trait Atomic {
+    @io Int get()
+    @io void set(Int value)
+    @io void add(Int amount)
+    // Adds 1 and gives the new number, which no other caller gets.
+    @io Int next()
+    // Sets it only if it still holds `old`, and says whether it did.
+    @io Bool replace(Int old, Int new)
+}
+
 trait Whole {
     Float to_float()
     Decimal to_decimal()

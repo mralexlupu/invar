@@ -4,7 +4,7 @@ use crate::ast::BinaryOp;
 use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
-use crate::run::{Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
+use crate::run::{call_atomic, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
 use sha2::Digest;
@@ -61,6 +61,8 @@ impl<'a> Machine<'a, '_> {
             },
             (_, Value::Task(task)) => self.call_task(&task, name, span),
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
+            (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),
+            (_, Value::Atomic(number)) => call_atomic(&number, name, &first, &second, span),
             (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),
             (_, Value::Sized(_, n)) if name == "to_float" => Ok(Value::Float(n as f64)),
             (_, Value::Int(n)) if name == "to_decimal" => Ok(Value::Decimal(Decimal::whole(n.into()))),

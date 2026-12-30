@@ -2,8 +2,9 @@
 
 use super::*;
 use std::cell::RefCell;
+use std::sync::atomic::AtomicI64;
 use super::turns::Wait;
-use crate::tasks::{Halt, Outcome, Parcel, ReceiverEnd, STUCK, channel};
+use crate::tasks::{Halt, Lock, Outcome, Parcel, ReceiverEnd, STUCK, channel};
 
 /// The most values that can wait in a channel.
 const MAX_CAPACITY: i64 = 1_000_000;
@@ -153,6 +154,45 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
+    pub(super) fn make_shared(&mut self, value: Value<'a>, is_mutex: bool, span: Span) -> Eval<'a> {
+        match (&value, Parcel::pack(&value)) {
+            (Value::Int(n), _) if !is_mutex => Ok(Value::Atomic(Arc::new(AtomicI64::new(*n)))),
+            (_, Some(parcel)) if is_mutex => Ok(Value::Mutex(Lock::new(self.hub.clone(), parcel))),
+            _ => unsupported(span, "sharing this"),
+        }
+    }
+
+    pub fn call_mutex(&mut self, lock: &Arc<Lock<'a>>, name: &str, arg: &Value<'a>, span: Span) -> Eval<'a> {
+        if name == "get" {
+            return Ok(lock.value().unpack());
+        }
+        if lock.is_held_around(&self.token) {
+            return crash(span, "this `Mutex` is already being changed by the code around this, so it would wait for itself");
+        }
+        // Everything that the change does, also in tasks that it starts, is known by this token.
+        let own = Token::new(Some(self.token.clone()));
+        if let Err(halt) = self.wait(Wait::Tasks, |_| lock.take(&own)) {
+            return self.halted(halt, span);
+        }
+        let result = if name == "set" {
+            Ok((arg.clone(), Value::Void))
+        } else {
+            let outer = std::mem::replace(&mut self.token, own);
+            let result = self.call_value(arg, vec![lock.value().unpack()], span);
+            self.token = outer;
+            match result {
+                Ok(Value::Tuple(pair)) if name == "update_with" && pair.len() == 2 => Ok((pair[0].clone(), pair[1].clone())),
+                Ok(new) => Ok((new, Value::Void)),
+                Err(stop) => Err(stop),
+            }
+        };
+        let packed = result.as_ref().ok().map(|(new, _)| Parcel::pack(new));
+        let is_lost = matches!(packed, Some(None));
+        lock.release(packed.flatten());
+        let (_, given) = result?;
+        if is_lost { unsupported(span, "sharing this") } else { Ok(given) }
+    }
+
     pub fn make_channel(&mut self, capacity: i64, span: Span) -> Eval<'a> {
         if !(1..=MAX_CAPACITY).contains(&capacity) {
             return crash(span, format!("the capacity of a channel is from 1 to {MAX_CAPACITY}, and this is {capacity}"));
@@ -184,6 +224,28 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.go_on()?;
         Ok(Value::list(found.into_iter().map(Value::text).collect()))
     }
+}
+
+pub(crate) fn call_atomic<'a>(number: &AtomicI64, name: &str, first: &Value<'a>, second: &Value<'a>, span: Span) -> Eval<'a> {
+    use Ordering::SeqCst;
+    let add = |n: i64| match number.try_update(SeqCst, SeqCst, |old| old.checked_add(n)) {
+        Ok(old) => Ok(old + n),
+        Err(_) => crash(span, "the result is too large for its type"),
+    };
+    Ok(match (name, first, second) {
+        ("get", ..) => Value::Int(number.load(SeqCst)),
+        ("next", ..) => Value::Int(add(1)?),
+        ("set", Value::Int(n), _) => {
+            number.store(*n, SeqCst);
+            Value::Void
+        }
+        ("add", Value::Int(n), _) => {
+            add(*n)?;
+            Value::Void
+        }
+        ("replace", Value::Int(old), Value::Int(new)) => Value::Bool(number.compare_exchange(*old, *new, SeqCst, SeqCst).is_ok()),
+        _ => return unsupported(span, "this"),
+    })
 }
 
 /// Every file in a folder and the folders inside it, in the order of their names.
