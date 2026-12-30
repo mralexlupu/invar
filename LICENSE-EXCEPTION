@@ -1,0 +1,29 @@
+Invar Runtime Exception, version 1.0
+
+This is an additional permission under section 7 of the GNU General Public
+License, version 3 ("GPLv3"). It applies to Invar, in addition to the terms of
+GPLv3 or any later version.
+
+"Runtime Material" means any part of Invar, in source or compiled form, that
+the Invar compiler includes in, or links with, the programs it compiles in its
+normal operation. Examples are the runtime, the standard library, the user
+interface toolkit and code templates used by the compiler.
+
+"Compiled Program" means the output of compiling source code with the Invar
+compiler, or with a modified version of it, including any Runtime Material
+that the output contains or is linked with.
+
+You have permission to convey a Compiled Program under terms of your choice,
+without the Runtime Material in it causing the Compiled Program, or the source
+code it was compiled from, to be covered by GPLv3. You need not provide the
+source code of the Runtime Material when you convey it only as part of a
+Compiled Program.
+
+This permission does not cover the Invar compiler itself or a work based on
+it, even when that work is compiled with Invar. It also does not cover Runtime
+Material conveyed separately from a Compiled Program. Those remain under
+GPLv3.
+
+If you modify the Runtime Material, you may extend this permission to your
+version, but you are not obliged to do so. If you do not wish to do so, delete
+this permission from your version.

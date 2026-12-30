@@ -33,3 +33,14 @@ cargo run -- check ../samples/12_invoicing_app.invar
 ```
 
 On Windows, Smart App Control blocks programs you compile yourself. WSL is one way to run them.
+
+## License
+
+Copyright (C) 2026 Alex Lupu
+
+Invar is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+It comes with no warranty. See [LICENSE](LICENSE) for the full text.
+
+Programs you write in Invar are yours to license as you choose, including as closed source. The
+[runtime exception](LICENSE-EXCEPTION) allows this even though they contain Invar's runtime and standard library.
