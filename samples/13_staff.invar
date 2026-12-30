@@ -1,0 +1,45 @@
+entity Person(String name, String email)
+
+// An employee has a person; it is not a kind of person.
+entity Employee(Person! person, String team, Money salary) {
+    expose person.name, person.email
+
+    action move_to(String new_team) when new_team != team {
+        team = new_team
+    }
+}
+
+store Company {
+    table Person people
+    table Employee employees
+
+    action hire(String name, String email, String team, Money salary) {
+        var! person = people.add(Person(name, email))
+        return employees.add(Employee(person, team, salary))
+    }
+}
+
+func payroll(Company company) {
+    for entry in company.employees.group_by(e => e.team).entries() {
+        print("{entry.key}: {entry.value.map(e => e.salary).sum()}")
+    }
+}
+
+Company! company = try Company.open("company.db")
+payroll(company)
+
+test "an employee shows the person's name" {
+    Company! company = Company.in_memory()
+    Employee! ana = try company.hire("Ana", "ana@example.com", "Design", 3000)
+    assert ana.name == "Ana"
+}
+
+test "team totals" {
+    Company! company = Company.in_memory()
+    try company.hire("Ana", "ana@example.com", "Design", 3000)
+    try company.hire("Dan", "dan@example.com", "Design", 2500)
+    var! teams = company.employees.group_by(e => e.team)
+    assert teams["Design"]?.length == 2
+    var! (high, rest) = company.employees.partition(e => e.salary > 2800)
+    assert high.length == 1 and rest.length == 1
+}

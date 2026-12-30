@@ -1,0 +1,262 @@
+// Main sample: a small invoicing app.
+
+// ---------------------------------------------------------------- Facts
+
+data Line(String description, Int quantity, Money unit_price, Int vat_percent) {
+    Money net => unit_price * quantity
+    Money vat => net.percent(vat_percent)    // rounded to the cent on each line
+    Money total => net + vat
+}
+
+data Issue(Int number, Date on, Date due)
+data Payment(Money amount, Date on)
+
+enum Status { Draft, Open, Overdue, Paid }
+
+// ---------------------------------------------------------------- Things
+
+entity Customer(String name, String email) {
+    many Invoice invoices by customer
+
+    Money owed => invoices.filter(i => i.issue != none).map(i => i.balance).sum()
+
+    rule "a customer has a name": not name.is_blank()
+}
+
+entity Invoice(Customer! customer) {
+    Line[] lines
+    Issue? issue
+    Payment[] payments
+
+    Money net => lines.map(line => line.net).sum()
+    Money vat => lines.map(line => line.vat).sum()
+    Money total => net + vat
+    Money paid => payments.map(payment => payment.amount).sum()
+    Money balance => total - paid
+    Bool can_be_issued => issue == none and total > 0
+
+    rule "an issued invoice has a positive total": issue == none or total > 0
+    rule "only issued invoices have payments": issue != none or payments.is_empty()
+    rule "payments do not exceed the total": paid <= total
+
+    Status status(Date today) {
+        Issue! issued = issue ?? return .Draft
+        if balance == 0 { return .Paid }
+        return if today > issued.due { .Overdue } else { .Open }
+    }
+
+    action add_line(Line line)
+        when issue == none and line.quantity > 0 and not line.description.is_blank() {
+        lines += [line]
+    }
+
+    action remove_line(Int index) when issue == none {
+        lines = lines.remove_at(index)
+    }
+
+    action mark_issued(Int number, Date today) when can_be_issued {
+        issue = Issue(number, on: today, due: today.plus_days(30))
+    }
+
+    action pay(Money amount, Date today) when issue != none and amount > 0 {
+        payments += [Payment(amount, on: today)]
+    }
+}
+
+// ---------------------------------------------------------------- Everything the business keeps
+
+store Books {
+    table Customer customers
+    table Invoice invoices
+    Int next_number = 1
+
+    action add_customer(String name, String email) {
+        return customers.add(Customer(name, email))
+    }
+
+    // Fails while the customer still has invoices, because Invoice.customer is required.
+    action remove_customer(Customer customer) {
+        try customers.remove(customer)
+    }
+
+    action start_invoice(Customer customer) {
+        return invoices.add(Invoice(customer))
+    }
+
+    action discard(Invoice invoice) when invoice.issue == none {
+        try invoices.remove(invoice)
+    }
+
+    // If issuing fails, the number is not used up, so there are no gaps.
+    action issue(Invoice invoice, Date today) when invoice.can_be_issued {
+        try invoice.mark_issued(next_number, today)
+        next_number += 1
+    }
+}
+
+// ---------------------------------------------------------------- Export
+
+String title(Invoice invoice) {
+    Issue?! issued = invoice.issue
+    return if issued != none { "Invoice {issued.number}" } else { "Draft" }
+}
+
+String document(Invoice invoice) {
+    String[]! heading = [title(invoice), "To: {invoice.customer.name}", ""]
+    String[]! rows = invoice.lines.map(line => "{line.quantity} x {line.description}: {line.total}")
+    String[]! totals = ["", "Net: {invoice.net}", "VAT: {invoice.vat}", "Total: {invoice.total}"]
+    return (heading + rows + totals).join("\n")
+}
+
+// ---------------------------------------------------------------- Window
+
+entity Screen(Books! books) {
+    Invoice? selected    // becomes none if that invoice is discarded
+
+    String customer_name
+    String customer_email
+
+    String description
+    Int quantity = 1
+    Money price
+    Int vat_percent = 20
+
+    Money received
+
+    func add_customer() {
+        try books.add_customer(customer_name, customer_email)
+        customer_name = ""
+        customer_email = ""
+    }
+
+    func start_invoice(Customer customer) {
+        selected = try books.start_invoice(customer)
+    }
+
+    func add_line(Invoice invoice) {
+        try invoice.add_line(Line(description, quantity, price, vat_percent))
+        description = ""
+        quantity = 1
+        price = 0
+    }
+
+    func take_payment(Invoice invoice) {
+        try invoice.pay(received, ui.today)
+        received = 0
+    }
+
+    func export(Invoice invoice) {
+        String! path = (try ui.ask_save_path("{title(invoice)}.txt")) ?? return
+        try fs.write_text(path, document(invoice))
+    }
+
+    view {
+        Row(spacing: 16) {
+            sidebar()
+            Invoice?! invoice = selected
+            if invoice != none { editor(invoice) } else { Text("Select or start an invoice") }
+        }
+    }
+
+    view sidebar() {
+        Column(width: 260, spacing: 6) {
+            for customer in books.customers {
+                Row(key: customer.id) {
+                    Text("{customer.name}, owes {customer.owed}")
+                    Spacer()
+                    Button("New invoice", () => try start_invoice(customer))
+                }
+                for invoice in customer.invoices {
+                    ListItem("{title(invoice)}, {invoice.status(ui.today)}", key: invoice.id,
+                        selected: invoice == selected, on_click: () => { selected = invoice })
+                }
+            }
+            TextField(bind: customer_name, hint: "Customer name")
+            TextField(bind: customer_email, hint: "Email")
+            Button("Add customer", add_customer)
+        }
+    }
+
+    view editor(Invoice invoice) {
+        Column(grow: 1, spacing: 8) {
+            Heading("{title(invoice)} for {invoice.customer.name}")
+
+            for (index, line) in invoice.lines.enumerate() {
+                Row {
+                    Text("{line.quantity} x {line.description}")
+                    Spacer()
+                    Text("{line.total}")
+                    Button("Remove", action: invoice.remove_line(index))
+                }
+            }
+
+            if invoice.issue == none {
+                Row(spacing: 6) {
+                    TextField(bind: description, hint: "Description", grow: 1)
+                    NumberField(bind: quantity, width: 50)
+                    MoneyField(bind: price, hint: "Price", width: 90)
+                    NumberField(bind: vat_percent, hint: "VAT %", width: 50)
+                    Button("Add line", () => try add_line(invoice))
+                }
+            } else {
+                Row(spacing: 6) {
+                    MoneyField(bind: received, hint: "Amount received")
+                    Button("Record payment", () => try take_payment(invoice))
+                }
+            }
+
+            Text("Net {invoice.net}   VAT {invoice.vat}   Total {invoice.total}   Due {invoice.balance}")
+
+            Row(spacing: 6) {
+                Button("Issue", action: books.issue(invoice, ui.today))
+                Button("Discard", action: books.discard(invoice))
+                Button("Export", () => try export(invoice))
+            }
+        }
+    }
+}
+
+Books! books = try Books.open("books.db")
+try ui.run("Invoices", Screen(books))
+
+// ---------------------------------------------------------------- Tests
+
+const Date DAY = Date(2027, 1, 15)
+const Line DESIGN = Line("Design", quantity: 2, unit_price: 50, vat_percent: 20)    // 120 with VAT
+
+test "an empty invoice cannot be issued" {
+    Books! books = Books.in_memory()
+    Customer! acme = try books.add_customer("Acme", "billing@acme.example")
+    Invoice! invoice = try books.start_invoice(acme)
+    assert books.issue(invoice, DAY) fails NotAllowed
+    assert books.next_number == 1
+}
+
+test "an overpayment is refused and undone" {
+    Books! books = Books.in_memory()
+    Customer! acme = try books.add_customer("Acme", "billing@acme.example")
+    Invoice! invoice = try books.start_invoice(acme)
+    try invoice.add_line(DESIGN)
+    try books.issue(invoice, DAY)
+    assert invoice.pay(121, DAY) fails RuleBroken
+    assert invoice.payments.is_empty()
+    try invoice.pay(120, DAY)
+    assert invoice.status(DAY) == .Paid
+}
+
+test "an unpaid invoice becomes overdue after 30 days" {
+    Books! books = Books.in_memory()
+    Customer! acme = try books.add_customer("Acme", "billing@acme.example")
+    Invoice! invoice = try books.start_invoice(acme)
+    try invoice.add_line(DESIGN)
+    try books.issue(invoice, DAY)
+    assert invoice.status(DAY.plus_days(30)) == .Open
+    assert invoice.status(DAY.plus_days(31)) == .Overdue
+}
+
+test "a customer with invoices cannot be removed" {
+    Books! books = Books.in_memory()
+    Customer! acme = try books.add_customer("Acme", "billing@acme.example")
+    try books.start_invoice(acme)
+    assert books.remove_customer(acme) fails StillReferenced
+}

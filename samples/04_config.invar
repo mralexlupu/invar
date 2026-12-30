@@ -1,0 +1,17 @@
+data Config(String theme = "light", Int font_size = 14)
+data BadFontSize(Int size)
+
+// Inferred: Config fails IoError | JsonError | BadFontSize
+func load(String path) {
+    String! text = try fs.read_text(path)
+    Config! loaded = try json.decode(text)
+    if loaded.font_size < 6 { fail BadFontSize(loaded.font_size) }
+    return loaded
+}
+
+Config! config = load("config.json") catch e {
+    print("Using defaults: {e}")
+    Config()
+}
+var! larger = config with { font_size: config.font_size + 2 }
+print("{larger.theme}, {larger.font_size}")

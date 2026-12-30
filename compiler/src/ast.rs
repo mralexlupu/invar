@@ -1,0 +1,287 @@
+//! The syntax tree. It records what was written; the type checker decides what it means.
+
+use crate::diag::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Name {
+    pub text: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub public: bool,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    Import(Vec<Name>),
+    Const { ty: Type, name: Name, value: Expr },
+    Distinct { name: Name, base: Type },
+    Data(TypeDecl),
+    Entity(TypeDecl),
+    Enum { name: Name, traits: Vec<Type>, variants: Vec<Variant>, members: Vec<Member> },
+    Store { name: Name, members: Vec<Member> },
+    Trait { name: Name, functions: Vec<Function> },
+    Extend { ty: Type, traits: Vec<Type>, members: Vec<Member> },
+    Extern { abi: String, functions: Vec<Function> },
+    Function(Function),
+    View(View),
+    Test { name: String, inputs: Vec<Param>, body: Block },
+    /// Only the entry file may have these; that is checked later.
+    Stmt(Stmt),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDecl {
+    pub name: Name,
+    pub header: Vec<Param>,
+    pub traits: Vec<Type>,
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variant {
+    pub name: Name,
+    pub fields: Vec<Param>,
+}
+
+/// A parameter, or a field in a header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub ty: Type,
+    /// Written with `!`. Only entity headers allow it.
+    pub constant: bool,
+    pub name: Name,
+    pub default: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub public: bool,
+    pub kind: MemberKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemberKind {
+    Field { ty: Type, constant: bool, name: Name, value: Option<Expr> },
+    Computed { ty: Type, name: Name, value: Expr },
+    Function(Function),
+    Action { name: Name, params: Vec<Param>, when: Option<Expr>, body: Block },
+    Rule { text: String, condition: Expr },
+    /// `many Invoice invoices by customer`
+    Many { ty: Type, name: Name, by: Name },
+    Table { ty: Type, name: Name },
+    /// `expose person.name, person.email`
+    Expose(Vec<Vec<Name>>),
+    View(View),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub pure: bool,
+    /// Attributes such as `@blocking`.
+    pub attributes: Vec<Name>,
+    pub result: ResultType,
+    pub name: Name,
+    pub generics: Vec<Generic>,
+    pub params: Vec<Param>,
+    pub fails: Vec<Type>,
+    pub body: Option<Body>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResultType {
+    /// Written `func`.
+    Inferred,
+    Void,
+    Type(Type),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generic {
+    pub name: Name,
+    pub bounds: Vec<Type>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Block(Block),
+    Expr(Box<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub name: Option<Name>,
+    pub params: Vec<Param>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeKind {
+    Named { path: Vec<Name>, args: Vec<Type> },
+    List(Box<Type>),
+    Optional(Box<Type>),
+    Tuple(Vec<Type>),
+    Function { params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// `ty` is `None` for `var`. `names` has several entries for `var! (a, b) = ...`.
+    Declare { ty: Option<Type>, constant: bool, names: Vec<Name>, value: Option<Expr> },
+    Use { name: Name, value: Expr },
+    Assign { place: Expr, op: AssignOp, value: Expr },
+    For { variable: bool, pattern: Pattern, items: Expr, body: Block },
+    While { condition: Expr, body: Block },
+    Scope { name: Name, body: Block },
+    Defer(Body),
+    Assert { value: Expr, fails: Option<Type> },
+    /// A widget with children. Only views contain these.
+    Widget { widget: Expr, children: Block },
+    Expr(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Int(String),
+    Float(String),
+    Str(Vec<StrPart>),
+    Char(char),
+    Bool(bool),
+    None,
+    SelfValue,
+    Name(String),
+    /// `.Circle`, with the enum left out.
+    Variant(Name),
+    List(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
+    Tuple(Vec<Expr>),
+    Member { object: Box<Expr>, name: Name, optional: bool },
+    Index { object: Box<Expr>, index: Box<Expr> },
+    Call { function: Box<Expr>, types: Vec<Type>, args: Vec<Arg> },
+    With { object: Box<Expr>, fields: Vec<(Name, Expr)> },
+    Unary { op: UnaryOp, value: Box<Expr> },
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
+    Try(Box<Expr>),
+    /// `value ?? fallback`
+    Fallback { value: Box<Expr>, fallback: Box<Expr> },
+    /// `value catch fallback`
+    Catch { value: Box<Expr>, fallback: Box<Expr> },
+    /// `value catch e { ... }`
+    CatchBlock { value: Box<Expr>, error: Name, body: Block },
+    Closure { params: Vec<Name>, body: Box<Body> },
+    If { condition: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
+    Match { value: Box<Expr>, arms: Vec<Arm> },
+    Block(Block),
+    Unsafe(Block),
+    Return(Option<Box<Expr>>),
+    Fail(Box<Expr>),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrPart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arg {
+    pub label: Option<Name>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternKind {
+    Any,
+    Name(String),
+    /// `IoError e`
+    Typed { ty: Type, name: Name },
+    /// `.Circle(r)` or `Shape.Circle(r)`
+    Variant { ty: Option<Type>, name: Name, fields: Vec<Pattern> },
+    /// A number, string, character, `true`, `false` or `none`.
+    Literal(Box<Expr>),
+    Tuple(Vec<Pattern>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Negate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    And,
+    Or,
+}

@@ -1,0 +1,21 @@
+trait Describe {
+    String describe()
+}
+
+data Book(String title, Int pages): Describe {
+    String describe() => "{title}, {pages} pages"
+}
+
+T? largest<T: Ord>(T[] items) {
+    T best = items.first ?? return none
+    for item in items {
+        if item > best { best = item }
+    }
+    return best
+}
+
+Describe[]! things = [Book("Dune", 612)]
+for thing in things { print(thing.describe()) }
+
+Int?! biggest = largest([3, 9, 4])
+if biggest != none { print("{biggest}") }

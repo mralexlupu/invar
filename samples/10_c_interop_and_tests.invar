@@ -1,0 +1,19 @@
+extern "C" {
+    Int32 abs(Int32 value)
+}
+
+// none for the one input C's abs() cannot represent.
+pub Int32? c_abs(Int32 value) {
+    if value == Int32.min { return none }
+    return unsafe { abs(value) }
+}
+
+test "absolute value" {
+    assert c_abs(-5) == 5
+    assert c_abs(Int32.min) == none
+}
+
+test "never negative" for Int32 value {
+    Int32?! result = c_abs(value)
+    assert result == none or result >= 0
+}

@@ -1,0 +1,253 @@
+# Invar: draft specification 0.3
+
+Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
+The name is a working name until a trademark check is done. Nothing here is implemented yet.
+
+**Purpose:** describe your business, and get a safe desktop app.
+**Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
+**First target:** desktop apps on Windows, macOS and Linux, shipped as one native executable.
+**Not a target:** kernels, hard real-time, embedded devices.
+
+**Rules for the design itself**
+1. One obvious way to do each thing.
+2. The whole language fits in a 30-page guide.
+3. A new feature must replace something or remove a common bug.
+
+## 1. Files and names
+- Source is UTF-8. A file is a module. Items are private unless marked `pub`.
+- The entry file may contain statements, which run from top to bottom. Their names are not visible inside
+  functions. Other files contain only declarations.
+- `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.
+- Standard modules (`fs`, `json`, `ui`, `env`, `hash`) and widgets need no import. `import notes.storage`
+  brings in your own module.
+- Types and enum variants start with a capital and contain a lowercase letter, or are a single capital: `Invoice`, `T`.
+  Module constants are all capitals. Every other name starts with a lowercase letter. The compiler enforces this,
+  because it uses the difference to tell a type from a value.
+- A newline ends a statement. It continues if the line ends in an operator, a comma or an open bracket, or if the
+  next line starts with `.` and a lowercase name. Newlines inside `( )` and `[ ]` are ignored.
+
+## 2. Variables and constants
+
+| Written | Meaning |
+|---|---|
+| `String name` | Variable, starts as `""` |
+| `String name = "Dan"` | Variable |
+| `String? name` | Variable, starts as `none` |
+| `String! name = "Dan"` | Constant |
+| `String?! name = find()` | Constant, may be `none` |
+| `var total = 5` | Variable, type inferred |
+| `var! total = 5` | Constant, type inferred |
+
+- Nothing is ever uninitialized. Leaving out the value means the type's default:
+
+| Type | Default |
+|---|---|
+| Numbers, `Money` | `0` |
+| `Bool` | `false` |
+| `String` | `""` |
+| Lists, maps, sets | Empty |
+| Any `T?` | `none` |
+| Entities, `data`, enums, `Date`, distinct types, type parameters | None: a value is required |
+
+- Constants, `var` and `var!` always need a value.
+- `!` belongs to the declaration, not the type. It fixes which value the name holds; an entity held by a constant can
+  still change.
+- Parameters, loop names and `data` fields are always constant and take no `!`.
+- Shadowing is an error, including a local or parameter that hides a field. Unused names are errors.
+- Ignoring a returned value is an error, except for a `Task` or the result of an action. Discard with `_ = f()`.
+
+## 3. Types
+- `Bool`, `String`, `Char`, `Int` (64-bit), `Float` (64-bit), and sized numbers such as `Int32`, `UInt8`.
+- `Money` is an exact decimal amount; `Date` is a calendar date. Both are in the standard library.
+- Number literals take the type the context expects, including `Money`.
+- No other implicit conversions and no truthiness. Conversions that can fail return an optional.
+- Integer overflow panics. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
+- Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
+- A `Char` is written `'a'`.
+- Strings are immutable and interpolate: `"Hello {name}"`. A literal brace is `\{`.
+- `type UserId = distinct Int` creates a separate type. Build it with `UserId(5)` and read it with `.value`.
+
+| Declaration | Meaning | Use for |
+|---|---|---|
+| `data` | Immutable value, compared by content | Facts and errors |
+| `enum` | Value with one of several variants | Alternatives |
+| `entity` | Has identity and changes over time | Things, and the state of a window |
+| `store` | Holds the entities a program keeps | Everything that is saved |
+
+- There is no inheritance. Model roles as relationships: an `Employee` has a `person`.
+
+### data and enum
+- `data Payment(Money amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
+  default: `data Todo(String text, Bool done = false)`.
+- An optional body holds computed properties and functions.
+- `config with { size: 14 }` makes a changed copy.
+- `Money total => net + vat` is a computed property. It states its type and is read without parentheses.
+- Where the type is known, a variant can be written `.Circle(2.0)`.
+- `==` compares `data` and enums by content, and entities by identity.
+- Comparing two types that can never be equal, such as an `Invoice` and a `Customer`, is a compile error.
+
+### Optionals
+- `T?` holds a `T` or `none`. A `T` is accepted wherever a `T?` is expected.
+- After a check against `none`, including one earlier in the same `and` or `or`, a constant or an uncaptured local is
+  treated as a `T`. An entity's variable fields are not, because another task may change them; copy the field to a
+  constant first.
+- `a?.b` continues only if `a` is present. `a ?? b` supplies a fallback, which may be `return`, `fail`,
+  `continue` or `break`.
+- Nested optionals (`T??`) do not exist. A type parameter never stands for an optional, so a map cannot hold
+  optional values.
+
+### Collections
+- `T[]` is a list, `Map<K, V>` a map and `Set<T>` a set. All are immutable values.
+  Literals: `[1, 2]`, `["a": 1]`, and `[]` or `[:]` when empty.
+- Assigning through a variable replaces the value it holds: `counts[word] = 1`, `items += [item]`,
+  `todo.done = true`. Lists and maps share structure internally, so this does not copy the whole collection.
+- `list[i]` panics when out of range; `list.get(i)` returns an optional. `map[key]` returns an optional.
+- `for var item in items` allows assignment to `item`, which replaces that element of `items`.
+- Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
+  and `partition` (matching and not matching).
+- `Buffer<T>` is a mutable, contiguous object for performance-critical code.
+
+## 4. Functions
+- `Float area(Float radius) { ... }`. A function that returns nothing has the return type `void`.
+- `func` in place of the return type asks the compiler to infer the result, the errors and purity.
+  `pub` and recursive functions must state them.
+- Function bodies use `return`. A single expression can be written `Int double(Int x) => x * 2`.
+- `x => expr` and `(a, b) => { ... }` are closures. Their type is written `(Int, Int) => Int`. A function's name
+  without parentheses is a function value.
+- Arguments are positional or labelled. After the first labelled argument, all must be labelled.
+- `if` and `match` can be used as values; each branch's value is its last expression.
+- `for item in items { ... }` and `while condition { ... }` are the loops.
+- `match` must cover every case. Patterns are variants, literals, tuples, names, `Type name` and `_`, with optional
+  `if` guards.
+
+### Operator order
+From tightest to loosest: calls, `.`, `[ ]` and `with`; `try` and unary `-`; `*` `/` `%`; `+` `-`; comparisons, which
+cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means `(try a()) ?? b`.
+
+### Purity
+A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
+entity state. `pub pure Money total(...)` promises purity to callers. Views and computed properties must be pure.
+
+## 5. Errors
+- `Config load(String path) fails IoError | JsonError`. Any `data` or `enum` value can be an error: `fail BadSize(3)`.
+- A call that can fail must be marked with `try` or handled with `catch`.
+  - `try f()` passes the error to the caller. Error types combine; no conversion is needed.
+  - `f() catch fallback` supplies a value, or leaves with `return`, `fail`, `continue` or `break`.
+  - `f() catch e { ... }` handles the error. The block leaves, or its last expression is the value.
+- An error that leaves a UI event handler goes to the window's `on_error`, which shows a dialog by default.
+  One that leaves the entry file is printed, and the process exits with code 1.
+- A panic means a bug. It runs the crash handler and ends the process; it cannot be caught.
+- `defer` runs at the end of the block. `use f = try fs.open(path)` closes `f` at the end of the block.
+
+## 6. Entities
+```
+entity Invoice(Customer! customer) {
+    Line[] lines
+    Payment[] payments
+    Money balance => total - paid
+    rule "payments do not exceed the total": paid <= total
+    action pay(Money amount, Date today) when amount > 0 { payments += [Payment(amount, on: today)] }
+}
+```
+- The header lists what must be supplied to create one. If forgetting a value would be a bug, put it there.
+  Implied defaults do not apply in headers. The body holds everything else.
+- Only an entity's own code can assign its fields. This includes `bind:` in its own views.
+- Every entity has an `id`. Its type is specific to the entity, such as `Id<Invoice>`, so different kinds cannot be mixed.
+- `expose person.name, person.email` makes parts of a related entity readable as if they were its own:
+  `employee.name`. Exposed parts are read-only, and the link must be a required one.
+- An entity with nothing beyond its header needs no body: `entity Person(String name)`.
+- `many Invoice invoices by customer` is a computed list: every invoice whose `customer` is this entity. It needs a
+  table of `Invoice`.
+
+### Actions and rules
+- An `action` changes entities as one step: it either completes or changes nothing. Actions called inside it are part
+  of the same step. Its result type is inferred.
+- `when` states when an action is allowed. It must be pure and may use the parameters. Calling the action at any
+  other time fails with `NotAllowed`.
+- `rule "text": condition` must hold after every outermost action. Otherwise the action fails with `RuleBroken`,
+  which carries the text, and all its changes are undone.
+- Actions cannot do input or output, read the clock, or suspend, because those cannot be undone. Pass such values in.
+- Every action can fail, so calls need `try` or `catch`.
+- If an entity type has rules or a table, it can be created, and its fields assigned, only in actions.
+
+### Stores
+- `table Customer customers` holds every `Customer` in the store. `add` returns the entity; `remove` deletes it.
+  Tables change only in the store's actions. An entity type has at most one table, and a new entity of that type must
+  be added before the action ends.
+- A table can be read like a list.
+- A store can also have fields, rules and actions, like an entity.
+- `try Books.open("books.db")` opens or creates a saved store. `Books.in_memory()` is for tests.
+- Each outermost action is saved in the background, in order. A failed save goes to `on_error`.
+- Removing an entity affects links to it as follows:
+  - a required link from a stored entity blocks removal with `StillReferenced`;
+  - an optional link becomes `none`;
+  - a list of entities drops it.
+- A removed entity that is still held elsewhere can be read, but its actions fail with `NotAllowed`.
+
+## 7. Generics and traits
+- `T? largest<T: Ord>(T[] items)`.
+- A type lists its traits: `data Book(String title): Describe { ... }`. `extend Type: Trait { ... }` adds one to a type
+  you cannot edit; you must own the type or the trait.
+- A trait can be used as a type, as in `Describe[]`; calls are then dispatched at run time.
+- `data` and enums get equality, hashing and debug output when all their parts support them.
+
+## 8. Concurrency
+- Blocking calls suspend a lightweight task, not an OS thread. There is no `async`.
+- Every task belongs to a `scope`. A scope waits for its tasks; leaving early cancels them. If a task fails, the
+  others are cancelled and the error leaves the scope.
+- A **domain** is a group of tasks that run one at a time. Each entity belongs to the domain that created it.
+  - `s.start(f)` runs in the same domain, so it may use the domain's entities.
+  - `s.spawn(f)` runs in parallel in a new domain. Its captures and result must be **sendable**.
+- Sendable: numbers, strings, `data`, enums and collections whose parts are all sendable, closures whose captures are,
+  and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
+- `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
+- `Mutex<T>` requires a sendable `T`.
+
+This rules out data races. It does not rule out deadlocks or logic races: within a domain, entity state can change
+across any call that suspends.
+
+## 9. Desktop UI
+- `view` declares a pure function whose body lists widgets. An entity's unnamed `view { ... }` is what
+  `ui.run(title, entity)` displays. A named one, `view row(Todo todo) { ... }`, is reusable.
+- Only views can contain widget blocks such as `Column { ... }`. `if`, `for`, `match` and constants work inside them.
+- `Row` and `Column` stack widgets, `width` and `height` fix a size, and `grow` takes the leftover space.
+- `bind: place` connects a widget to a variable field, or part of one, in both directions. If a bound list element
+  has been replaced since the view ran, the write is dropped and the view runs again.
+- Input widgets are typed: `TextField` binds a `String`, `NumberField` a number, `MoneyField` a `Money`, `DateField` a
+  `Date` and `Checkbox` a `Bool`. Text that is not valid is marked in the field and not written.
+- `Button("Issue", action: books.issue(invoice, ui.today))` describes an action call without running it. The button is
+  disabled while the action's `when` is false.
+- `ui.today` is the current date as UI state; views re-run when it changes.
+- The UI is one domain. Handlers are tasks in it, so waiting on a file does not freeze the window. Heavy computation
+  does, and belongs in `spawn`. `ui.start(f)` starts a UI task that is cancelled when the window closes.
+- After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched
+  by position unless they have a `key:`.
+- The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.
+- The garbage collector must be concurrent. Provisional goal: pauses under 2 ms with a 500 MB heap.
+
+## 10. Tests
+- `test "name" { ... }` runs once. `test "name" for Int x, Int y { ... }` runs with many generated inputs and reports
+  the smallest failing case it finds. Tests live beside the code they cover.
+- `assert condition` checks a value. `assert call fails ErrorType` checks that a call fails.
+- An error that leaves a test fails it.
+
+## 11. C interop
+`extern "C"` declares foreign functions. Calling one requires `unsafe`, and the guarantees above then depend on the
+wrapper being correct. Foreign calls that may block are marked `@blocking` and run on a separate thread.
+
+## 12. Decided against
+- **Inheritance:** real things have several roles at once; relationships model that better.
+- **Declaring by assignment (`x = 5`):** it could not be told apart from changing `x`.
+- **Pipelines, list comprehensions, separate mutable collections:** existing features already cover them.
+- **Deferred:** units of measure, compile-time evaluation, query syntax.
+
+## 13. Open questions
+1. **How are saved stores upgraded when the model changes?** This must be answered before a store holds real data.
+2. If the program crashes, which recent actions may be lost? Should an action be able to wait until it is saved?
+3. How large can a store grow before it no longer fits in memory, and what happens then?
+4. Checking every rule after every action is slow for large stores. Can the compiler find which rules are affected?
+5. Should the compiler flag entity state that is read before a suspending call and used after it?
+6. Are structure-sharing lists fast enough to be the default, given slower indexing than arrays?
+7. Do large image buffers need a checked "move" between domains?
+8. Are generics compiled as a copy per type (fast code) or shared (fast builds)?
+9. How do packages declare that they use `unsafe`?

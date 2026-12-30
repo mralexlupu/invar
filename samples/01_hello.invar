@@ -1,0 +1,2 @@
+String! name = "world"
+print("Hello, {name}!")

@@ -1,0 +1,8 @@
+[package]
+name = "invar"
+version = "0.1.0"
+edition = "2024"
+description = "Compiler for the Invar programming language"
+publish = false
+
+[dependencies]
