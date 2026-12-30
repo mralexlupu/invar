@@ -101,11 +101,16 @@ The name is a working name until a trademark check is done. So far only the pars
   Literals: `[1, 2]`, `["a": 1]`, and `[]` or `[:]` when empty.
 - Assigning through a variable replaces the value it holds: `counts[word] = 1`, `items += [item]`,
   `todo.done = true`. Lists and maps share structure internally, so this does not copy the whole collection.
+- `total += f()` calls `f` first and then reads `total`, so a change made while `f` was suspended is not lost.
+- Lists are wide trees with unboxed elements, so `+` and `remove_at` are also fast. Small lists, and lists built in one
+  go, are flat arrays. The compiler updates a local list in place when nothing else can see it.
+  Provisional goal, to be benchmarked: looping within 1.5 times the cost of an array, random indexing within 4 times.
 - `list[i]` panics when out of range; `list.get(i)` returns an optional. `map[key]` returns an optional.
 - `for var item in items` allows assignment to `item`, which replaces that element of `items`.
 - Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
   and `partition` (matching and not matching).
-- `Buffer<T>` is a mutable, contiguous object for performance-critical code.
+- `Buffer<T>` is a mutable, contiguous object for performance-critical code. `buffer.freeze()` turns it into a `T[]`
+  without copying and leaves the buffer empty.
 
 ## 4. Functions
 - `Float area(Float radius) { ... }`. A function that returns nothing has the return type `void`.
@@ -177,12 +182,56 @@ entity Invoice(Customer! customer) {
 - A table can be read like a list.
 - A store can also have fields, rules and actions, like an entity.
 - `try Books.open("books.db")` opens or creates a saved store. `Books.in_memory()` is for tests.
-- Each outermost action is saved in the background, in order. A failed save goes to `on_error`.
 - Removing an entity affects links to it as follows:
   - a required link from a stored entity blocks removal with `StillReferenced`;
   - an optional link becomes `none`;
   - a list of entities drops it.
 - A removed entity that is still held elsewhere can be read, but its actions fail with `NotAllowed`.
+
+### Checking rules
+- After an action, only the rules it may have affected are checked. The compiler lists the fields each rule reads, and
+  only an entity's own code can assign them.
+- A rule may read other entities through links only if its own entity type has a table. The store's index of links then
+  finds the entities to recheck.
+- A rule that scans a table runs in full when a field it reads changes. The compiler points out the cost.
+- Test builds also run every rule and report any that this analysis missed.
+
+### Saving
+- Each outermost action is saved in the background, in order. The file is a SQLite database.
+- A normal exit or a panic first writes everything still queued. A power cut or a forced kill can lose the most recent
+  actions, but never part of an action or one from the middle. Provisional goal: at most one second of actions.
+- `try books.saved()` waits until every action so far is on disk. It suspends, so it cannot be used inside an action.
+- A failed save goes to `on_error` and is retried. Later saves wait behind it.
+
+### Size
+- A store is held in memory. Provisional limit: 1 million entities or 500 MB.
+- At the limit, actions that make the store larger fail with `StoreFull`. Reading and removing still work.
+- `Blob` holds a large file that stays on disk. Reading one suspends and can fail.
+
+### Upgrading
+- A store has a version. Releasing a version records the shape of its saved data in a file that is committed with the
+  source. The compiler compares the model with the last recorded shape:
+
+| Change | Result |
+|---|---|
+| New table, new enum variant, or new field with a default | Automatic |
+| Field or variant removed or renamed, type changed, required field added | Compile error until an upgrade step covers it |
+| Rule added or changed | Compile error until there is a step, which may be empty: saved data may break the rule |
+
+```
+store Books version 3 {
+    upgrade 2 { rename Customer.mail to email }
+    upgrade 3 {
+        drop Customer.fax
+        Invoice.due = old => old.issued_on.plus_days(30)
+    }
+}
+```
+- `upgrade 3` turns version 2 into version 3. `old` has the recorded shape of version 2, so old types need not stay in
+  the source.
+- `open` upgrades a copy, checks every rule and then replaces the file. If anything fails, the original is unchanged and
+  the error names the entity and the rule.
+- A program cannot open a file saved by a newer version of the store.
 
 ## 7. Generics and traits
 - `T? largest<T: Ord>(T[] items)`.
@@ -190,6 +239,9 @@ entity Invoice(Customer! customer) {
   you cannot edit; you must own the type or the trait.
 - A trait can be used as a type, as in `Describe[]`; calls are then dispatched at run time.
 - `data` and enums get equality, hashing and debug output when all their parts support them.
+- Generic code is compiled once per memory layout. All references share one copy; `Int`, `Float` and `Money` have their
+  own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
+  Release builds may specialize further.
 
 ## 8. Concurrency
 - Blocking calls suspend a lightweight task, not an OS thread. There is no `async`.
@@ -202,9 +254,12 @@ entity Invoice(Customer! customer) {
   and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
 - `Mutex<T>` requires a sendable `T`.
+- To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.
+- Whether a function can suspend is inferred. For a `pub` function it is part of the module's recorded interface.
 
 This rules out data races. It does not rule out deadlocks or logic races: within a domain, entity state can change
 across any call that suspends.
+The compiler warns when a field is assigned a value computed from what it held before such a call.
 
 ## 9. Desktop UI
 - `view` declares a pure function whose body lists widgets. An entity's unnamed `view { ... }` is what
@@ -235,20 +290,19 @@ across any call that suspends.
 `extern "C"` declares foreign functions. Calling one requires `unsafe`, and the guarantees above then depend on the
 wrapper being correct. Foreign calls that may block are marked `@blocking` and run on a separate thread.
 
+A package that contains `unsafe` or `extern` must declare it in its manifest; otherwise it does not compile. The app
+approves each such package by name, including indirect dependencies. An update that starts using `unsafe` stops the build
+until it is approved. This covers memory safety only: a package without `unsafe` can still delete files.
+A single file outside a package needs no declaration.
+
 ## 12. Decided against
 - **Inheritance:** real things have several roles at once; relationships model that better.
 - **Declaring by assignment (`x = 5`):** it could not be told apart from changing `x`.
 - **Pipelines, list comprehensions, separate mutable collections:** existing features already cover them.
+- **Checked moves between domains:** they would bring in ownership rules. `freeze` covers the common case.
+- **Loading entities on demand:** it would hide disk reads inside pure functions and views.
 - **Deferred:** units of measure, compile-time evaluation, query syntax.
 
 ## 13. Open questions
-1. **How are saved stores upgraded when the model changes?** This must be answered before a store holds real data.
-2. If the program crashes, which recent actions may be lost? Should an action be able to wait until it is saved?
-3. How large can a store grow before it no longer fits in memory, and what happens then?
-4. Checking every rule after every action is slow for large stores. Can the compiler find which rules are affected?
-5. Should the compiler flag entity state that is read before a suspending call and used after it?
-6. Are structure-sharing lists fast enough to be the default, given slower indexing than arrays?
-7. Do large image buffers need a checked "move" between domains?
-8. Are generics compiled as a copy per type (fast code) or shared (fast builds)?
-9. How do packages declare that they use `unsafe`?
-10. Windows Smart App Control blocks unsigned programs. How does Invar help developers sign the apps they ship?
+1. Windows Smart App Control blocks unsigned programs. How does Invar help developers sign the apps they ship?
+2. What does a package manifest look like? The `unsafe` declaration in section 11 depends on it.
