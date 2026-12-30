@@ -17,9 +17,9 @@ entity Book(String title) {
 ```
 
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
-samples. The type checker covers everything except windows, parallel code, imports and a few library types; it says so when a
-file uses them. An interpreter runs programs and their tests, with the same exceptions. It cannot call C yet, and it keeps
-stores in memory only: `open` stops the program, because saving to disk does not exist yet. Tests pass on Linux.
+samples. The type checker covers everything except parallel code, imports and a few library types; it says so when a file
+uses them. An interpreter runs programs, their windows and their tests, with the same exceptions. It cannot call C yet, and
+it keeps stores in memory only: `open` stops the program, because saving to disk does not exist yet. Tests pass on Linux.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar)
@@ -32,11 +32,12 @@ To build and test the compiler, install [Rust](https://rustup.rs), then:
 cd compiler
 cargo test
 cargo run -- run ../samples/03_shapes.invar
+cargo run -- run ../samples/08_todo_app.invar
 cargo run -- test ../samples/12_invoicing_app.invar
 cargo run -- check ../samples/12_invoicing_app.invar
 ```
 
-On Windows, Smart App Control blocks programs you compile yourself. WSL is one way to run them.
+On Windows, Smart App Control blocks programs you compile yourself. WSL is one way to run them, and it can show windows too.
 
 ## License
 

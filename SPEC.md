@@ -145,7 +145,7 @@ A trait's function counts as impure unless the trait marks it `pure`.
   - `try` covers a chain of calls, as in `try a().b()`, but not calls inside arguments or closures.
   - `f() catch fallback` supplies a value, or leaves with `return`, `fail`, `continue` or `break`.
   - `f() catch e { ... }` handles the error. The block leaves, or its last expression is the value.
-- An error that leaves a UI event handler goes to the window's `on_error`, which shows a dialog by default.
+- An error that leaves a UI event handler is shown in a dialog, using its `message` if it has one. Later, `on_error` can replace this.
   One that leaves the entry file is printed, and the process exits with code 1.
 - A panic means a bug. It runs the crash handler and ends the process; it cannot be caught.
 - `defer` runs at the end of the block. `use f = try fs.open(path)` closes `f` at the end of the block.
@@ -274,17 +274,23 @@ across any call that suspends.
 The compiler warns when a field is assigned a value computed from what it held before such a call.
 
 ## 9. Desktop UI
-- `view` declares a pure function whose body lists widgets. An entity's unnamed `view { ... }` is what
+- `view` declares a pure function whose body lists widgets. It has no variables. An entity's unnamed `view { ... }` is what
   `ui.run(title, entity)` displays. A named one, `view row(Todo todo) { ... }`, is reusable.
 - Only views can contain widget blocks such as `Column { ... }`. `if`, `for`, `match` and constants work inside them.
-- `Row` and `Column` stack widgets, `width` and `height` fix a size, and `grow` takes the leftover space.
+- `Row`, `Column` and `Scroll` hold widgets, `width` and `height` fix a size, and `grow` takes the leftover space.
+  A `Column` has its widgets below each other, and `Spacer()` pushes the ones after it to the far side. `Text`, `Heading`,
+  `Button`, `ListItem` and the input widgets below are the others. Every widget accepts `width`, `height`, `grow` and `key`.
 - `bind: place` connects a widget to a variable field, or part of one, in both directions. If a bound list element
   has been replaced since the view ran, the write is dropped and the view runs again.
 - Input widgets are typed: `TextField` binds a `String`, `NumberField` a number, `MoneyField` a `Money`, `DateField` a
   `Date` and `Checkbox` a `Bool`. Text that is not valid is marked in the field and not written.
+  `TextArea` binds a `String` with several lines. An empty number is zero, and a zero in a field with a `hint` shows the hint.
+- `for var` gives names that `bind:` can use. Other code cannot assign them, because it may run after the list has changed.
 - `Button("Issue", action: books.issue(invoice, ui.today))` describes an action call without running it. The button is
   disabled while the action's `when` is false.
-- `ui.today` is the current date as UI state; views re-run when it changes.
+- `ui.today` is the current date as UI state; views re-run when it changes. Only a view may read it and still be pure.
+- `ui.run` returns when the window closes. One window can be open at a time. `ui.ask_save_path(name)` and
+  `ui.ask_open_path()` show the system's dialogs and give `none` if the user cancels. All of these fail with `UiError`.
 - The UI is one domain. Handlers are tasks in it, so waiting on a file does not freeze the window. Heavy computation
   does, and belongs in `spawn`. `ui.start(f)` starts a UI task that is cancelled when the window closes.
 - After a handler finishes or suspends, the view re-runs and the difference is applied. Widgets in a `for` are matched

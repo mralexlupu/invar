@@ -27,7 +27,7 @@ fn rejects(cases: &[(&str, &str)]) {
 
 #[test]
 fn fully_supported_samples_are_correct() {
-    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "10_c_interop_and_tests", "13_staff"] {
+    for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "07_counter_app", "08_todo_app", "11_notes_app", "12_invoicing_app", "10_c_interop_and_tests", "13_staff"] {
         let path = format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"));
         accepts(&[&std::fs::read_to_string(path).unwrap()]);
     }
@@ -42,7 +42,7 @@ fn other_samples_give_no_false_errors_and_say_they_are_partial() {
         assert_eq!(report.errors, [], "in {}", path.display());
         partial += usize::from(!report.skipped.is_empty());
     }
-    assert_eq!(partial, 6);
+    assert_eq!(partial, 2);
 }
 
 #[test]
@@ -333,6 +333,11 @@ fn purity_is_found_through_recursion() {
 }
 
 #[test]
+fn a_tuple_with_too_few_names_is_an_error() {
+    rejects(&[("for (a, b) in [(1, 2, 3)] { print(\"{a}{b}\") }", "this is `(Int, Int, Int)`, not 2 values")]);
+}
+
+#[test]
 fn damaged_code_does_not_crash_the_checker() {
     for entry in std::fs::read_dir(format!("{}/../samples", env!("CARGO_MANIFEST_DIR"))).unwrap() {
         let source = std::fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -505,4 +510,96 @@ fn defaults_in_traits_and_calls_that_always_fail() {
         "data E()\nfunc f() { fail E() }\nInt! x = f() catch e {\n    _ = e\n    5\n}\nprint(\"{x}\")",
     ]);
     rejects(&[("trait T { Int f(Int by = \"x\") }", "expected `Int`, found `String`")]);
+}
+
+#[test]
+fn views() {
+    // Each is the body of a view of this entity.
+    let program = |body: &str| {
+        format!(
+            "data Item(String name, Bool done = false)\nentity Thing {{\n    Int size\n    rule \"r\": size >= 0\n    \
+             action grow(Int by) when by > 0 {{ size += by }}\n    void poke() {{ }}\n}}\nview small(Item item) {{ Text(item.name) }}\n\
+             entity S(Thing! thing) {{\n    Int n\n    String name\n    Money cost\n    Bool on\n    Item[] items\n    Item? chosen\n    \
+             func go() {{ n += 1 }}\n    func add(Int by) {{ n += by }}\n    func risky() {{ try fs.write_text(\"a\", \"b\") }}\n    \
+             Int twice => n * 2\n    view {{\n{body}\n    }}\n    view part(Int a, Int b = 2) {{ Text(\"{{a}}{{b}}\") }}\n}}\n"
+        )
+    };
+    let good = [
+        "Text(\"a\")\nHeading(\"b\", key: \"k\")\nSpacer()",
+        "Row { }\nColumn(spacing: 4, width: 10, height: n, grow: 1) { Text(name) }\nScroll { Text(name) }",
+        "Button(\"a\", go)\nButton(\"b\", () => add(2))\nButton(\"c\", on_click: () => { n = 5 })\nButton(\"d\", () => try risky())\nButton(\"e\", risky)",
+        "Button(\"a\", action: thing.grow(n + 1))\nButton(\"b\", () => { thing.grow(1) catch e { name = \"{e}\" } })",
+        "TextField(bind: name)\nTextArea(bind: name, hint: \"h\")\nNumberField(bind: n)\nMoneyField(bind: cost)\nCheckbox(\"c\", bind: on)",
+        "for var item in items { Checkbox(item.name, bind: item.done) }\nfor (i, item) in items.enumerate() { Text(\"{i}{item.name}\") }",
+        "part(1)\npart(a: 1, b: n)\nfor item in items { small(item) }",
+        "Item! item = chosen ?? return\nText(item.name)",
+        "Item?! item = chosen\nif item != none { small(item) } else { Text(\"none\") }",
+        "for item in items {\n    if item.done { continue }\n    small(item)\n}",
+        "Text(\"{ui.today}\")\nText(\"{items.filter(i => i.done).length}\")",
+    ];
+    for body in good {
+        assert_eq!(errors(&program(body)), Vec::<String>::new(), "in\n{body}");
+    }
+    let bad = [
+        ("Txt(\"a\")", "there is no widget `Txt` | did you mean `Text`"),
+        ("Text(\"a\", colour: 1)", "`Text` has no `colour`"),
+        ("Text(n)", "expected `String`, found `Int`"),
+        ("Text()", "`Text` needs `text`"),
+        ("Text(\"a\", \"b\")", "`Text` does not take this value"),
+        ("Text(\"a\", text: \"b\")", "`text` is given twice"),
+        ("Text(\"a\") { Text(\"b\") }", "`Text` holds no other widgets"),
+        ("part(1) { Text(\"b\") }", "`part` is a view, and those hold no other widgets"),
+        ("part()", "`part` still needs `Int a`"),
+        ("Row(width: \"a\") { }", "expected `Int`, found `String`"),
+        ("Button(\"a\")", "this button does nothing"),
+        ("Button(\"a\", go, action: thing.grow(1))", "both `on_click` and `action`"),
+        ("Button(\"a\", go())", "a function is needed here, and this is `void` | to call"),
+        ("Button(\"a\", add)", "this function needs values | wrap it"),
+        ("Button(\"a\", action: go())", "this is not a call of an action"),
+        ("Button(\"a\", action: thing)", "this is not a call of an action"),
+        ("Button(\"a\", action: thing.grow(\"x\"))", "expected `Int`, found `String`"),
+        ("Button(\"a\", action: thing.poke())", "this is not a call of an action"),
+        ("Button(\"a\", () => risky())", "this can fail with `IoError`"),
+        ("TextField(name)", "a binding needs its label"),
+        ("TextField(bind: n)", "`TextField` changes a `String`, and this is `Int` | use `NumberField`"),
+        ("NumberField(bind: cost)", "`NumberField` changes a number, and this is `Money` | use `MoneyField`"),
+        ("NumberField(bind: twice)", "`twice` can only be read"),
+        ("NumberField(bind: thing.size)", "only `Thing` can change its `size`"),
+        ("for item in items { Checkbox(\"a\", bind: item.done) }", "`item` is constant in this loop | write `for var item`"),
+        ("for var item in items { Button(\"a\", () => { item.done = true }) }", "only a `bind:` can change `item`"),
+        ("Int x = 1\nText(\"{x}\")", "a view has no variables"),
+        ("n = 1", "a view only describes what is shown"),
+        ("go()", "a view only describes what is shown"),
+        ("while on { Text(\"a\") }", "a view only describes what is shown"),
+        ("\"hello\"", "text needs a widget to show it"),
+        ("n + 1", "this is `Int`, not a widget"),
+        ("Text(\"{Date.today()}\")", "a view must be pure, but it reads the clock"),
+        ("Button(\"a\", action: thing.grow(Date.today().year))", "a view must be pure, but it reads the clock"),
+        ("Text(\"a\", key: chosen)", "`Item?` cannot be a key"),
+        ("Item! x = Text(\"a\")\nsmall(x)", "`Text` is a widget, not a value"),
+        ("Button(\"a\", () => { Row { } })", "only views can contain widget blocks"),
+        ("try risky()", "a view only describes what is shown"),
+    ];
+    let mut wrong = String::new();
+    for (body, expected) in bad {
+        let found = errors(&program(body));
+        let (first, rest) = expected.split_once(" | ").unwrap_or((expected, ""));
+        if found.len() != 1 || !found[0].contains(first) || !found[0].contains(rest) {
+            wrong += &format!("\n---\n{body}\nexpected: {expected}\nfound: {found:#?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    accepts(&["entity A {\n    view { }\n}\nvoid show(A a) { ui.run(\"a\", a) catch e { print(e.message) } }"]);
+    rejects(&[
+        ("entity A { }\ntry ui.run(\"a\", A())", "`A` has no view to show"),
+        ("try ui.run(\"a\", 5)", "a window shows an entity, and this is `Int`"),
+        ("entity A {\n    view { }\n}\nui.run(\"a\", A())", "this can fail with `UiError`"),
+        ("entity A {\n    view { }\n    view { }\n}", "already has a view without a name"),
+        ("view { }", "expected"),
+        ("view a() { }\nview a() { }", "`a` is declared twice"),
+        ("entity A {\n    Int a\n    view a() { }\n}", "`a` is declared twice"),
+        ("entity A {\n    Date day => ui.today\n}", "must be pure, but it reads `ui.today`"),
+        ("entity A {\n    Int n\n    rule \"r\": n >= 0\n    view { NumberField(bind: n) }\n}", "so a widget cannot be bound to it"),
+        ("var! x = Text(\"a\")\nprint(\"{x}\")", "`Text` is a widget, not a value"),
+    ]);
 }

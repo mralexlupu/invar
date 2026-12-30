@@ -17,6 +17,7 @@ impl<'a> Machine<'a, '_> {
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
         match (group, this) {
+            ("Ui", _) => self.call_ui(name, first, second, span),
             ("Global" | "Env" | "Fs" | "Json", _) => match (name, first, second) {
                 ("print", Value::Str(text), _) => self.write(&text, span),
                 ("args", ..) => Ok(Value::list(self.args.iter().map(|a| Value::text(a.as_str())).collect())),

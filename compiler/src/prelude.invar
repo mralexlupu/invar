@@ -23,6 +23,14 @@ trait Env {
     @property String[] args()
 }
 
+trait Ui {
+    @property Date today()
+    // Returns when the window closes.
+    @io void run<W>(String title, W shown) fails UiError
+    @io String? ask_save_path(String name) fails UiError
+    @io String? ask_open_path() fails UiError
+}
+
 trait Text {
     @property Int length()
     Bool is_empty()

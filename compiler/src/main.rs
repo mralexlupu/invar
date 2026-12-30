@@ -1,3 +1,5 @@
+mod desktop;
+
 use invar::check::Report;
 use std::process::ExitCode;
 
@@ -76,7 +78,7 @@ fn refuse(file: &str, source: &str, report: &Report) -> u8 {
 }
 
 fn run(file: &str, source: &str, args: &[String]) -> u8 {
-    match invar::run(source, args.to_vec(), &mut std::io::stdout()) {
+    match invar::run(source, args.to_vec(), &mut std::io::stdout(), &mut desktop::Desktop) {
         Ok(None) => 0,
         Ok(Some(problem)) => {
             eprintln!("{}", problem.render(file, source));
@@ -87,7 +89,7 @@ fn run(file: &str, source: &str, args: &[String]) -> u8 {
 }
 
 fn test(file: &str, source: &str) -> u8 {
-    let (results, skipped) = match invar::test(source, &mut std::io::stdout()) {
+    let results = match invar::test(source, &mut std::io::stdout()) {
         Ok(done) => done,
         Err(report) => return refuse(file, source, &report),
     };
@@ -102,8 +104,5 @@ fn test(file: &str, source: &str) -> u8 {
         }
     }
     println!("{file}: {} passed, {failed} failed", results.len() - failed);
-    if !skipped.is_empty() {
-        println!("{file}: not covered, because they cannot run yet: {}", skipped.join(", "));
-    }
     u8::from(failed > 0)
 }

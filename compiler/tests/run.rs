@@ -1,6 +1,7 @@
 //! What programs do when they run.
 
 use invar::diag::Diag;
+use invar::ui::NoWindows;
 
 fn describe(source: &str, d: &Diag) -> String {
     format!("{}: {} | {}", d.position(source).0, d.message, d.help.clone().unwrap_or_default())
@@ -9,7 +10,7 @@ fn describe(source: &str, d: &Diag) -> String {
 fn run_with(source: &str, args: &[&str]) -> (String, Option<String>) {
     let mut out = Vec::new();
     let args = args.iter().map(|a| a.to_string()).collect();
-    match invar::run(source, args, &mut out) {
+    match invar::run(source, args, &mut out, &mut NoWindows) {
         Ok(problem) => (String::from_utf8(out).unwrap(), problem.map(|d| describe(source, &d))),
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
     }
@@ -42,7 +43,7 @@ fn stops(cases: &[(&str, &str)]) {
 /// Runs a file's tests. Each result is `ok`, or what went wrong.
 fn tests(source: &str) -> Vec<String> {
     match invar::test(source, &mut Vec::new()) {
-        Ok((results, _)) => {
+        Ok(results) => {
             results.into_iter().map(|r| r.failure.map_or("ok".into(), |d| describe(source, &d))).collect()
         }
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
@@ -98,10 +99,10 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run(&sample("12_invoicing_app"), vec![], &mut Vec::new()).err().unwrap();
+    let report = invar::run(&sample("09_file_search_app"), vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
-    assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out).is_err());
+    assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
     assert!(out.is_empty());
     stops(&[
         ("store S { }\nS! s = try S.open(\"x.db\")\nprint(\"{s.id}\")", "saving to disk does not exist yet"),

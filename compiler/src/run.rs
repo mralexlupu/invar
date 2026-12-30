@@ -2,6 +2,8 @@
 //!
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
+mod windows;
+
 use crate::ast::*;
 use crate::check::{Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
@@ -10,6 +12,7 @@ use crate::value::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::rc::{Rc, Weak};
+use windows::Window;
 
 /// How much stack a program may use. The thread has more, for the interpreter's own needs.
 const MAX_STACK: usize = 192 * 1024 * 1024;
@@ -86,17 +89,21 @@ struct Mark {
 }
 
 /// Something that can be assigned.
+#[derive(Clone)]
 struct Place<'a> {
     root: Root<'a>,
     steps: Vec<Step<'a>>,
 }
 
+#[derive(Clone)]
 enum Root<'a> {
     Slot(Slot<'a>),
     Field(Rc<Entity<'a>>, usize),
 }
 
+#[derive(Clone)]
 enum Step<'a> {
+    /// A part of a `data` value, tuple or variant.
     Field(usize),
     Index(Value<'a>, Span),
 }
@@ -123,6 +130,9 @@ pub(crate) struct Machine<'a, 'o> {
     reading: Option<(*const Entity<'a>, bool)>,
     log: Vec<Change<'a>>,
     marks: Vec<Mark>,
+    /// Views by the type they belong to and their name, which is empty for an entity's main view.
+    views: HashMap<(Option<usize>, &'a str), &'a View>,
+    window: Window<'a>,
     next_id: u64,
     stack_base: usize,
 }
@@ -137,7 +147,7 @@ fn key(entity: &Rc<Entity>) -> usize {
 }
 
 impl<'a, 'o> Machine<'a, 'o> {
-    pub fn new(file: &'a File, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send)) -> Self {
+    pub fn new(file: &'a File, program: &'a Program<'a>, args: Vec<String>, out: &'o mut (dyn Write + Send), link: crate::ui::Link) -> Self {
         let mut machine = Machine {
             program,
             args,
@@ -156,6 +166,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             reading: None,
             log: Vec::new(),
             marks: Vec::new(),
+            views: program.views.iter().map(|v| ((v.owner, v.name()), v.decl)).collect(),
+            window: Window::new(link),
             next_id: 1,
             stack_base: stack_address(),
         };
@@ -377,7 +389,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             StmtKind::Use { .. } => return unsupported(stmt.span, "`use`"),
             StmtKind::Scope { .. } => return unsupported(stmt.span, "parallel code"),
-            StmtKind::Widget { .. } => return unsupported(stmt.span, "a view"),
+            StmtKind::Widget { .. } => return unsupported(stmt.span, "a widget here"),
         }
         Ok(Value::Void)
     }
@@ -475,6 +487,9 @@ impl<'a, 'o> Machine<'a, 'o> {
         let value = |value: Value<'a>| Place { root: Root::Slot(Slot::new(value.into())), steps: Vec::new() };
         match &expr.kind {
             ExprKind::Name(name) => {
+                if let Some((_, place)) = self.window.bound.iter().rev().find(|(n, _)| n == name) {
+                    return Ok(place.clone());
+                }
                 if let Some(slot) = local(env, name) {
                     return Ok(whole(Root::Slot(slot.clone())));
                 }
@@ -523,7 +538,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         for step in &place.steps {
             value = match (value, step) {
-                (Value::Data(_, fields), Step::Field(i)) => fields[*i].clone(),
+                (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => fields[*i].clone(),
                 (value, Step::Index(at, span)) => match self.index(&value, at, *span)? {
                     Value::None => return crash(*span, "the map has no such key"),
                     value => value,
@@ -685,11 +700,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let value = self.expr(value, env)?;
                 for arm in arms {
                     let size = env.vars.len();
-                    let mut chosen = self.matches(&arm.pattern, &value, env)?;
-                    if chosen && let Some(guard) = &arm.guard {
-                        chosen = self.expr(guard, env)?.is_true();
-                    }
-                    let result = if chosen { Some(self.expr(&arm.body, env)) } else { None };
+                    let result = if self.arm_fits(arm, &value, env)? { Some(self.expr(&arm.body, env)) } else { None };
                     env.vars.truncate(size);
                     if let Some(result) = result {
                         return result;
@@ -791,6 +802,14 @@ impl<'a, 'o> Machine<'a, 'o> {
                 all[*variant].0 == name.text && self.match_all(fields, parts, env)?
             }
         })
+    }
+
+    fn arm_fits(&mut self, arm: &'a Arm, value: &Value<'a>, env: &mut Env<'a>) -> Eval<'a, bool> {
+        Ok(self.matches(&arm.pattern, value, env)?
+            && match &arm.guard {
+                Some(guard) => self.expr(guard, env)?.is_true(),
+                None => true,
+            })
     }
 
     fn match_all(&mut self, patterns: &'a [Pattern], values: &[Value<'a>], env: &mut Env<'a>) -> Eval<'a, bool> {
@@ -1187,6 +1206,19 @@ impl<'a, 'o> Machine<'a, 'o> {
         span: Span,
         env: &mut Env<'a>,
     ) -> Eval<'a> {
+        let values = self.call_args(id, this.as_ref(), promised, args, env)?;
+        self.call_declared(id, this, values, span)
+    }
+
+    /// The values for a call, with defaults filled in.
+    fn call_args(
+        &mut self,
+        id: usize,
+        this: Option<&Value<'a>>,
+        promised: Option<&'a Function>,
+        args: &'a [Arg],
+        env: &mut Env<'a>,
+    ) -> Eval<'a, Vec<Value<'a>>> {
         // Callers through a trait use the trait's parameter names and defaults.
         let params = &promised.unwrap_or(self.program.functions[id].decl).params;
         let mut values = self.args(args, params, env)?;
@@ -1194,10 +1226,10 @@ impl<'a, 'o> Machine<'a, 'o> {
             if value.is_none()
                 && let Some(default) = &param.default
             {
-                *value = Some(self.expr(default, &mut Env { vars: Vec::new(), this: this.clone() })?);
+                *value = Some(self.expr(default, &mut Env { vars: Vec::new(), this: this.cloned() })?);
             }
         }
-        self.call_declared(id, this, values.into_iter().flatten().collect(), span)
+        Ok(values.into_iter().flatten().collect())
     }
 
     pub fn call_value(&mut self, function: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
@@ -1604,7 +1636,7 @@ fn out_of_range<'a, T>(index: i64, length: usize, span: Span) -> Eval<'a, T> {
 fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
     let Some((step, rest)) = steps.split_first() else { return change(value) };
     match (value, step) {
-        (Value::Data(_, fields), Step::Field(i)) => walk(&mut Rc::make_mut(fields)[*i], rest, change),
+        (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => walk(&mut Rc::make_mut(fields)[*i], rest, change),
         (Value::List(items), Step::Index(Value::Int(i), span)) => {
             let length = items.len();
             match usize::try_from(*i).ok().filter(|i| *i < length) {

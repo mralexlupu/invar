@@ -11,6 +11,7 @@ mod patterns;
 mod run;
 mod testing;
 mod types;
+pub mod ui;
 mod value;
 
 pub use testing::TestResult;
@@ -18,23 +19,24 @@ pub use testing::TestResult;
 use check::Report;
 use diag::Diag;
 use std::io::Write;
+use ui::{Frontend, NoWindows};
 
 /// Nested code uses the stack, so work on it happens on a thread with plenty.
 const STACK_SIZE: usize = 256 * 1024 * 1024;
 
-/// What `test` can leave out, because tests cannot reach it by accident: using it stops the test.
-const TESTABLE: &[&str] = &["views", "windows (`ui`)"];
-
-fn with_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+/// Runs `work` on such a thread, and `meanwhile` on this one.
+fn with_stack<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: impl FnOnce()) -> T {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, work);
-        thread.expect("cannot start a thread").join().expect("the compiler crashed; this is a bug in Invar")
+        let thread = thread.expect("cannot start a thread");
+        meanwhile();
+        thread.join().expect("the compiler crashed; this is a bug in Invar")
     })
 }
 
 /// Parses a file. The tree is complete only when there are no errors.
 pub fn parse(source: &str) -> (ast::File, Vec<Diag>) {
-    with_stack(|| parser::parse(source))
+    with_stack(|| parser::parse(source), || {})
 }
 
 /// Parses a file and, if it is written correctly, checks its types.
@@ -43,42 +45,46 @@ pub fn check(source: &str) -> Report {
     if !errors.is_empty() {
         return Report { errors, skipped: Vec::new() };
     }
-    with_stack(|| check::check(&file).0)
+    with_stack(|| check::check(&file).0, || {})
 }
 
 /// Checks a program and runs it. The first of `args` is the program's name.
 /// Fails with a report, having run nothing, if there are errors or parts that cannot run yet.
 /// Otherwise the result says why the program stopped early, if it did.
-pub fn run(source: &str, args: Vec<String>, out: &mut (dyn Write + Send)) -> Result<Option<Diag>, Report> {
-    start(source, args, out, &[], |file, machine| match machine.entry(file) {
+/// Windows open on the calling thread, because some systems allow them only on the first one.
+pub fn run(source: &str, args: Vec<String>, out: &mut (dyn Write + Send), frontend: &mut dyn Frontend) -> Result<Option<Diag>, Report> {
+    start(source, args, out, frontend, |file, machine| match machine.entry(file) {
         Ok(()) => None,
         Err(stop) => testing::problem(machine, stop, "the program"),
     })
-    .map(|(problem, _)| problem)
 }
 
-/// Checks a program and runs its tests. Also returns what was left out.
-pub fn test(source: &str, out: &mut (dyn Write + Send)) -> Result<(Vec<TestResult>, Vec<String>), Report> {
-    start(source, vec!["test".into()], out, TESTABLE, testing::run_tests)
+/// Checks a program and runs its tests.
+pub fn test(source: &str, out: &mut (dyn Write + Send)) -> Result<Vec<TestResult>, Report> {
+    start(source, vec!["test".into()], out, &mut NoWindows, testing::run_tests)
 }
 
 fn start<T: Send>(
     source: &str,
     args: Vec<String>,
     out: &mut (dyn Write + Send),
-    allowed: &[&str],
+    frontend: &mut dyn Frontend,
     work: impl for<'a> FnOnce(&'a ast::File, &mut run::Machine<'a, '_>) -> T + Send,
-) -> Result<(T, Vec<String>), Report> {
+) -> Result<T, Report> {
     let (file, errors) = parse(source);
     if !errors.is_empty() {
         return Err(Report { errors, skipped: Vec::new() });
     }
-    with_stack(|| {
-        let (report, program) = check::check(&file);
-        if !report.errors.is_empty() || !report.skipped.iter().all(|s| allowed.contains(&s.as_str())) {
-            return Err(report);
-        }
-        let mut machine = run::Machine::new(&file, &program, args, out);
-        Ok((work(&file, &mut machine), report.skipped))
-    })
+    let (link, ends) = ui::connect();
+    with_stack(
+        || {
+            let (report, program) = check::check(&file);
+            if !report.errors.is_empty() || !report.skipped.is_empty() {
+                return Err(report);
+            }
+            let mut machine = run::Machine::new(&file, &program, args, out, link);
+            Ok(work(&file, &mut machine))
+        },
+        || ui::serve(ends, frontend),
+    )
 }

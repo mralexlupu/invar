@@ -1,6 +1,10 @@
 //! The type checker. It covers variables, functions, optionals, errors, data, enums and traits.
-//! It also covers entities, actions, rules and stores. Views, parallel code and imports are recorded as
+//! It also covers entities, actions, rules, stores and views. Parallel code and imports are recorded as
 //! skipped, never silently accepted.
+
+mod views;
+
+pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 
 use crate::ast::{Body as Body_, *};
 use crate::diag::{Diag, Span};
@@ -12,9 +16,9 @@ use std::sync::OnceLock;
 /// Real parts of the language or library that the checker does not know yet.
 const LATER_TYPES: &[&str] =
     &["Set", "Buffer", "Bytes", "Task", "Scope", "Sender", "Receiver", "Mutex", "Atomic"];
-const LATER_NAMES: &[&str] = &["ui", "hash", "channel", "same"];
-const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open"];
-pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env")];
+const LATER_NAMES: &[&str] = &["hash", "channel", "same"];
+const LATER_FUNCTIONS: &[&str] = &["fs.read_bytes", "fs.walk", "fs.open", "ui.start"];
+pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
 
 pub struct Report {
     pub errors: Vec<Diag>,
@@ -29,6 +33,7 @@ pub(crate) struct Program<'a> {
     pub functions: Vec<FunctionInfo<'a>>,
     pub function_names: HashMap<String, usize>,
     pub attached: Vec<Attached<'a>>,
+    pub views: Vec<ViewInfo<'a>>,
     /// The type of each literal, shortened variant, written type and library call, by its place in the source.
     pub notes: HashMap<Span, Ty>,
     /// What each name found on a type's own list of functions, by the place of the name.
@@ -52,8 +57,8 @@ pub(crate) fn check(file: &File) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, type_names, functions, function_names, attached, notes, targets, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names, functions, function_names, attached, notes, targets })
+    let Checker { types, type_names, functions, function_names, attached, views, notes, targets, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names, functions, function_names, attached, views, notes, targets })
 }
 
 fn prelude() -> &'static File {
@@ -202,6 +207,8 @@ enum Kind {
     Constant,
     Parameter,
     LoopName,
+    /// From `for var` in a view. Only a `bind:` can change it.
+    Bound,
 }
 
 struct Local {
@@ -253,6 +260,12 @@ struct Body {
     last_action: Option<Span>,
     /// These are the entry file's statements.
     is_entry: bool,
+    /// Directly inside a view, where widgets can be.
+    in_view: bool,
+    /// The view being checked. It may read `ui.today`, because it runs again when the date changes.
+    view_node: Option<usize>,
+    /// Checking what a widget is bound to.
+    binding: bool,
     node: usize,
 }
 
@@ -268,6 +281,7 @@ struct Checker<'a> {
     /// Module names whose declaration was skipped.
     skipped_names: HashSet<String>,
     attached: Vec<Attached<'a>>,
+    views: Vec<ViewInfo<'a>>,
     effects: Vec<Effects>,
     must_be_pure: Vec<(usize, Span, String)>,
     /// Actions, which may change entities but do nothing outside the program.
@@ -299,6 +313,7 @@ impl<'a> Checker<'a> {
             function_names: HashMap::new(),
             skipped_names: HashSet::new(),
             attached: Vec::new(),
+            views: Vec::new(),
             effects: Vec::new(),
             must_be_pure: Vec::new(),
             must_be_undoable: Vec::new(),
@@ -307,7 +322,7 @@ impl<'a> Checker<'a> {
             targets: HashMap::new(),
             body: Body::default(),
         };
-        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced"] {
+        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "UiError"] {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
             checker.types.push(TypeInfo { name: name.into(), kind: TypeKindInfo::Data(vec![message]) });
             checker.type_names.insert(name.into(), Some(checker.types.len() - 1));
@@ -392,6 +407,7 @@ impl<'a> Checker<'a> {
         }
         self.check_traits();
         self.check_computed();
+        self.check_views();
         for item in &file.items {
             self.check_item(item);
         }
@@ -517,10 +533,10 @@ impl<'a> Checker<'a> {
                     }
                     continue;
                 }
-                MemberKind::View(_) => {
-                    self.skip("views");
-                    continue;
-                }
+                MemberKind::View(view) => match &view.name {
+                    Some(name) => name,
+                    None => continue,
+                },
                 MemberKind::Rule { .. } => continue,
             };
             if !taken.insert(name.text.clone()) {
@@ -747,7 +763,8 @@ impl<'a> Checker<'a> {
 
     fn declare_values(&mut self, item: &'a Item) {
         let taken = |this: &mut Self, name: &Name| {
-            let known = this.constants.contains_key(&name.text) || this.function_names.contains_key(&name.text);
+            let known = this.constants.contains_key(&name.text) || this.function_names.contains_key(&name.text)
+                || this.views.iter().any(|v| v.owner.is_none() && v.name() == name.text);
             if known {
                 this.error(name.span, format!("`{}` is declared twice", name.text));
             }
@@ -775,8 +792,18 @@ impl<'a> Checker<'a> {
                 self.skipped_names.extend(path.last().map(|n| n.text.clone()));
             }
             ItemKind::View(view) => {
-                self.skip("views");
-                self.skipped_names.extend(view.name.iter().map(|n| n.text.clone()));
+                if let Some(name) = &view.name {
+                    taken(self, name);
+                }
+                self.declare_view(view, None, item.span);
+            }
+            ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members } => {
+                let owner = self.type_id(name);
+                for member in members {
+                    if let (MemberKind::View(view), Some(_)) = (&member.kind, owner) {
+                        self.declare_view(view, owner, member.span);
+                    }
+                }
             }
             _ => {}
         }
@@ -1612,8 +1639,8 @@ impl<'a> Checker<'a> {
                     self.error(wanted.span, message);
                 }
             }
-            StmtKind::Widget { .. } => {
-                self.skip("views");
+            StmtKind::Widget { widget, .. } => {
+                self.error_help(widget.span, "widgets cannot be here", "put them directly in a view, not in a function inside it");
             }
             StmtKind::Expr(expr) => self.expr_stmt(expr),
         }
@@ -1688,14 +1715,19 @@ impl<'a> Checker<'a> {
                 Ty::Unknown
             }
         };
+        let in_view = self.body.in_view;
         if variable && ty != Ty::Unknown {
-            self.place(items);
+            if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
         self.body.loops.push(false);
         self.maybe(|c| {
             c.scoped(|c| {
-                let kind = if variable { Kind::Variable } else { Kind::LoopName };
+                let kind = match variable {
+                    true if in_view => Kind::Bound,
+                    true => Kind::Variable,
+                    false => Kind::LoopName,
+                };
                 let size = c.body.locals.len();
                 let pat = c.pattern(pattern, &element, kind);
                 if variable {
@@ -1705,7 +1737,7 @@ impl<'a> Checker<'a> {
                 if let Some(missing) = uncovered(c, &[vec![pat]], &[Pat::Any], &[element]) {
                     c.error(pattern.span, format!("this does not cover `{}`", missing[0]));
                 }
-                c.block(body);
+                if in_view { c.view_block(body) } else { c.block(body) }
             });
         });
         self.body.loops.pop();
@@ -1779,6 +1811,9 @@ impl<'a> Checker<'a> {
             self.error_help(span, format!("only `{type_name}` can change its `{name}`"), help);
         } else if field.constant {
             self.error_help(span, format!("`{name}` is a constant"), "remove the `!` where it is declared");
+        } else if needs_action && self.body.binding {
+            let message = format!("`{name}` can only change in an action, so a widget cannot be bound to it");
+            self.error_help(span, message, "bind a field of the window's entity, and pass it to an action");
         } else if needs_action && !self.body.in_action {
             let message = format!("`{name}` can only change in an action");
             self.error_help(span, message, format!("`{type_name}` {}", self.why_action(id)));
@@ -1826,6 +1861,11 @@ impl<'a> Checker<'a> {
                 let (kind, ty, ty_name) = (local.kind, local.ty.clone(), self.show(&local.ty));
                 match kind {
                     Kind::Variable => return Some(ty),
+                    Kind::Bound if self.body.binding => return Some(ty),
+                    Kind::Bound => {
+                        let help = "change the list itself, in a function of the entity";
+                        self.error_help(place.span, format!("only a `bind:` can change `{name}`"), help);
+                    }
                     Kind::Constant => {
                         let help = "remove the `!` where it is declared";
                         self.error_help(place.span, format!("`{name}` is a constant"), help);
@@ -2026,9 +2066,10 @@ impl<'a> Checker<'a> {
                         vec![Ty::Unknown; parts.len()]
                     }
                 };
-                let known = *ty != Ty::Unknown;
+                // With the wrong number of names, covering every case means nothing.
+                let fits = matches!(ty, Ty::Tuple(types) if types.len() == parts.len());
                 let parts = parts.iter().zip(&types).map(|(p, t)| self.pattern(p, t, kind)).collect();
-                if known && matches!(ty, Ty::Tuple(_)) { Pat::Shape(Shape::Tuple, parts) } else { Pat::Any }
+                if fits { Pat::Shape(Shape::Tuple, parts) } else { Pat::Any }
             }
             PatternKind::Literal(value) => {
                 self.check(value, ty);
@@ -2552,6 +2593,14 @@ impl<'a> Checker<'a> {
         if LATER_NAMES.contains(&name) {
             return self.skip(&if name == "ui" { "windows (`ui`)".into() } else { format!("`{name}`") });
         }
+        if find_widget(name).is_some() && !self.type_names.contains_key(name) {
+            self.error_help(span, format!("`{name}` is a widget, not a value"), "widgets stand on their own in a view");
+            return Ty::Unknown;
+        }
+        if self.is_view(name) {
+            self.error_help(span, format!("`{name}` is a view, not a value"), "views are used in other views");
+            return Ty::Unknown;
+        }
         if let Some(function) = library("Global", name) {
             return self.found_value(Found::Library(function, Known::new()), name, span);
         }
@@ -2813,6 +2862,8 @@ impl<'a> Checker<'a> {
         let outer_loops = std::mem::take(&mut self.body.loops);
         let outer_left = self.body.left;
         let outer_action = std::mem::replace(&mut self.body.in_action, false);
+        let outer_view = std::mem::replace(&mut self.body.in_view, false);
+        let outer_binding = std::mem::replace(&mut self.body.binding, false);
         let outer_present = self.body.present.clone();
         // A variable may have changed by the time the closure runs.
         let variables: HashSet<String> =
@@ -2831,6 +2882,8 @@ impl<'a> Checker<'a> {
         self.body.loops = outer_loops;
         self.body.left = outer_left;
         self.body.in_action = outer_action;
+        self.body.in_view = outer_view;
+        self.body.binding = outer_binding;
         self.body.present = outer_present;
         let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
         Ty::Func { params, result: Box::new(result), fails }
@@ -3184,6 +3237,10 @@ impl<'a> Checker<'a> {
                 return Some(Ty::Unknown);
             };
             if has_attribute(function, "property") {
+                // Only `ui.today` changes while a program runs.
+                if *group == "Ui" && self.body.view_node != Some(self.body.node) {
+                    self.impure(span, format!("reads `{first}.{}`", name.text));
+                }
                 let ty = self.bare_signature(function, true).result;
                 return Some(match call {
                     None => ty,
@@ -3202,6 +3259,9 @@ impl<'a> Checker<'a> {
             }
             let signature = self.bare_signature(function, true);
             let ty = self.call(signature, Known::new(), types, args, span, expected);
+            if *group == "Ui" && name.text == "run" {
+                self.check_window(args);
+            }
             self.notes.insert(name.span, ty.clone());
             return Some(ty);
         }
@@ -3359,6 +3419,26 @@ impl<'a> Checker<'a> {
         }
         let ty = self.expr(function, None);
         (self.call_value(&ty, args, span, function.span), false)
+    }
+
+    /// Checks what `ui.run` shows.
+    fn check_window(&mut self, args: &[Arg]) {
+        let Some(shown) = args.iter().enumerate().find(|(i, a)| a.label.as_ref().map_or(*i == 1, |l| l.text == "shown")) else {
+            return;
+        };
+        let value = &shown.1.value;
+        match self.silent(value) {
+            Ty::Unknown => {}
+            Ty::Named(id) if self.has_main_view(id) => {}
+            ty if self.entity_of(&ty).is_some() => {
+                let message = format!("`{}` has no view to show", self.show(&ty));
+                self.error_help(value.span, message, "add `view { ... }` to it");
+            }
+            ty => {
+                let message = format!("a window shows an entity, and this is `{}`", self.show(&ty));
+                self.error_help(value.span, message, "pass an entity that has a `view { ... }`");
+            }
+        }
     }
 
     /// `customers.add(...)` and `customers.remove(...)`

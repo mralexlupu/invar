@@ -1,0 +1,518 @@
+//! What windows show, and what happens when someone uses them.
+
+use invar::diag::Diag;
+use invar::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
+
+/// Someone who uses the window by following a script.
+struct User<'s> {
+    session: &'s mut Session,
+    /// What to answer to each question that a dialog asks.
+    answers: Vec<Result<Option<String>, String>>,
+}
+
+/// Writes widgets briefly: `Button "Add"-` is disabled, `+` is selected or ticked, and `!` is not valid.
+fn write(node: &Node) -> String {
+    let mut out = format!("{:?}", node.kind);
+    if !node.text.is_empty() || node.kind.is_field() {
+        out += &format!(" {:?}", node.text);
+    }
+    for (sign, shown) in [("-", !node.enabled), ("+", node.on), ("!", node.invalid)] {
+        if shown {
+            out += sign;
+        }
+    }
+    if !node.children.is_empty() {
+        out += &format!(" ({})", node.children.iter().map(write).collect::<Vec<_>>().join(", "));
+    }
+    out
+}
+
+fn all(node: &Node) -> Vec<&Node> {
+    std::iter::once(node).chain(node.children.iter().flat_map(all)).collect()
+}
+
+impl User<'_> {
+    fn sees(&self, expected: &str) {
+        assert_eq!(write(&self.session.screen.root), expected);
+    }
+    fn send(&mut self, event: Event) -> bool {
+        let answers = &mut self.answers;
+        self.session.send(event, &mut |_: Ask| answers.remove(0))
+    }
+    /// The widget with this text or hint.
+    fn find(&self, name: &str) -> &Node {
+        let nodes = all(&self.session.screen.root);
+        let found = nodes.iter().find(|n| n.text == name || n.hint == name);
+        found.unwrap_or_else(|| panic!("no `{name}` in {}", write(&self.session.screen.root)))
+    }
+    fn click(&mut self, name: &str) -> bool {
+        self.send(Event::Click(self.find(name).id))
+    }
+    fn tick(&mut self, name: &str) {
+        let node = self.find(name);
+        self.send(Event::Tick(node.id, !node.on));
+    }
+    fn type_in(&mut self, name: &str, text: &str) {
+        self.send(Event::Write(self.find(name).id, text.into()));
+    }
+    fn error(&self) -> &str {
+        self.session.screen.error.as_deref().unwrap_or("")
+    }
+}
+
+struct Script<F>(F, Vec<String>);
+
+impl<F: FnMut(&mut User)> Frontend for Script<F> {
+    fn window(&mut self, title: &str, session: &mut Session) -> Result<(), String> {
+        self.1.push(title.into());
+        (self.0)(&mut User { session, answers: Vec::new() });
+        Ok(())
+    }
+    fn ask(&mut self, _: Ask) -> Result<Option<String>, String> {
+        Ok(Some("outside.txt".into()))
+    }
+}
+
+/// Runs a program with a user. Returns what it printed and why it stopped early.
+fn run(source: &str, frontend: &mut dyn Frontend) -> (String, Option<String>) {
+    let mut out = Vec::new();
+    let describe = |d: Diag| format!("{}: {}", d.position(source).0, d.message);
+    match invar::run(source, vec!["test".into()], &mut out, frontend) {
+        Ok(problem) => (String::from_utf8(out).unwrap(), problem.map(describe)),
+        Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
+    }
+}
+
+/// Runs a program that must open one window and end well.
+fn with(source: &str, script: impl FnMut(&mut User)) -> String {
+    let mut script = Script(script, Vec::new());
+    let (out, problem) = run(source, &mut script);
+    assert_eq!((problem, script.1.len()), (None, 1));
+    out
+}
+
+fn sample(name: &str) -> String {
+    std::fs::read_to_string(format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+// ---------------------------------------------------------------- Samples
+
+#[test]
+fn counter() {
+    with(&sample("07_counter_app"), |user| {
+        user.sees(r#"Column (Text "Count: 0", Button "Add one")"#);
+        for _ in 0..10 {
+            user.click("Add one");
+        }
+        user.sees(r#"Column (Text "Count: 10", Button "Add one", Text "That's plenty.")"#);
+    });
+}
+
+#[test]
+fn todo_list() {
+    let path = std::env::temp_dir().join(format!("invar_{}_todos.json", std::process::id()));
+    let path = path.to_str().unwrap().replace('\\', "/");
+    with(&sample("08_todo_app").replace("todos.json", &path), |user| {
+        let draft = user.session.screen.root.children[0].id;
+        for name in ["Milk", " ", "Bread"] {
+            user.send(Event::Write(draft, name.into()));
+            user.click("Add");
+        }
+        user.tick("Bread");
+        user.sees(r#"Column (TextField "", Button "Add", Checkbox "Milk", Checkbox "Bread"+, Button "Save")"#);
+        user.click("Save");
+        assert_eq!(user.error(), "");
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(saved.contains("Milk") && saved.contains("true"), "{saved}");
+}
+
+#[test]
+fn notes() {
+    with(&sample("11_notes_app"), |user| {
+        user.sees(
+            r#"Row (Column (Button "New note"), Column (Text "Select or create a note", Button "Save"))"#,
+        );
+        user.click("New note");
+        let first = user.session.screen.root.children[1].children[0].id;
+        user.send(Event::Write(first, "Shopping".into()));
+        user.click("New note");
+        user.sees(
+            r#"Row (Column (Button "New note", ListItem "Shopping", ListItem "Untitled"+), Column (TextField "Untitled", TextArea "", Button "Save *"))"#,
+        );
+        // Another note is another field, so the cursor does not stay behind in it.
+        assert_ne!(user.session.screen.root.children[1].children[0].id, first);
+        user.click("Shopping");
+        assert_eq!(user.session.screen.root.children[1].children[0].id, first);
+    });
+}
+
+/// The invoicing app, without the disk.
+fn invoicing() -> String {
+    let source = sample("12_invoicing_app");
+    let changed = source.replace("try Books.open(\"books.db\")", "Books.in_memory()");
+    assert_ne!(source, changed);
+    changed
+}
+
+#[test]
+fn invoicing_app() {
+    with(&invoicing(), |user| {
+        user.click("Add customer");
+        assert_eq!(user.error(), "a customer has a name");
+        user.type_in("Customer name", "Acme");
+        assert_eq!(user.error(), "");
+        user.type_in("Email", "a@acme.example");
+        user.click("Add customer");
+        user.click("New invoice");
+        user.find("Draft for Acme");
+        assert!(!user.find("Issue").enabled && user.find("Discard").enabled);
+
+        user.type_in("Description", "Design");
+        user.type_in("Price", "50.5");
+        user.click("Add line");
+        user.find("1 x Design");
+        user.find("Net 50.50   VAT 10.10   Total 60.60   Due 60.60");
+        // The fields are empty again, so they show their hints.
+        assert!(user.find("Description").text.is_empty() && user.find("Price").text.is_empty());
+
+        user.click("Issue");
+        user.find("Invoice 1 for Acme");
+        assert!(!user.find("Issue").enabled && !user.find("Discard").enabled && !user.find("Remove").enabled);
+        user.find("Invoice 1, Open");
+        user.type_in("Amount received", "100");
+        user.click("Record payment");
+        assert_eq!(user.error(), "payments do not exceed the total");
+        user.type_in("Amount received", "60.60");
+        user.click("Record payment");
+        user.find("Invoice 1, Paid");
+        user.find("Acme, owes 0.00");
+    });
+}
+
+#[test]
+fn exporting_an_invoice_asks_where() {
+    let path = std::env::temp_dir().join(format!("invar_{}_invoice.txt", std::process::id()));
+    let path = path.to_str().unwrap().to_string();
+    with(&invoicing(), |user| {
+        user.type_in("Customer name", "Acme");
+        user.click("Add customer");
+        user.click("New invoice");
+        user.answers = vec![Ok(None), Err("no dialogs today".into()), Ok(Some(path.clone()))];
+        user.click("Export");
+        assert_eq!(user.error(), "");
+        user.click("Export");
+        assert_eq!(user.error(), "no dialogs today");
+        user.click("Export");
+        assert_eq!((user.error(), user.answers.len()), ("", 0));
+    });
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(text.starts_with("Draft\nTo: Acme"), "{text}");
+}
+
+#[test]
+fn discarding_an_invoice_clears_the_selection() {
+    with(&invoicing(), |user| {
+        user.type_in("Customer name", "Acme");
+        user.click("Add customer");
+        user.click("New invoice");
+        user.click("Discard");
+        user.find("Select or start an invoice");
+    });
+}
+
+// ---------------------------------------------------------------- Fields
+
+#[test]
+fn number_fields_keep_what_is_typed_and_write_only_valid_values() {
+    let source = r#"
+entity Form {
+    Int count = 5
+    UInt8 small
+    Float size = 1.5
+    Money price
+    Date day = Date(2027, 1, 15)
+    func reset() { count = 0 }
+    view {
+        NumberField(bind: count)
+        NumberField(bind: small, hint: "Small")
+        NumberField(bind: size)
+        MoneyField(bind: price)
+        DateField(bind: day)
+        Text("{count} {small} {size} {price} {day}")
+        Button("Reset", reset)
+    }
+}
+try ui.run("Form", Form())
+"#;
+    with(source, |user| {
+        let ids: Vec<u64> = user.session.screen.root.children.iter().map(|n| n.id).collect();
+        let check = |user: &mut User, field: usize, text: &str, valid: bool, values: &str| {
+            user.send(Event::Write(ids[field], text.into()));
+            let nodes = &user.session.screen.root.children;
+            assert_eq!((nodes[field].text.as_str(), !nodes[field].invalid, nodes[5].text.as_str()), (text, valid, values));
+        };
+        user.sees(
+            r#"Column (NumberField "5", NumberField "", NumberField "1.5", MoneyField "0.00", DateField "2027-01-15", Text "5 0 1.5 0.00 2027-01-15", Button "Reset")"#,
+        );
+        check(user, 0, "7x", false, "5 0 1.5 0.00 2027-01-15");
+        check(user, 0, " 007", true, "7 0 1.5 0.00 2027-01-15");
+        check(user, 0, "99999999999999999999", false, "7 0 1.5 0.00 2027-01-15");
+        check(user, 0, "", true, "0 0 1.5 0.00 2027-01-15");
+        check(user, 1, "256", false, "0 0 1.5 0.00 2027-01-15");
+        check(user, 1, "255", true, "0 255 1.5 0.00 2027-01-15");
+        check(user, 2, "inf", false, "0 255 1.5 0.00 2027-01-15");
+        check(user, 2, "2.", true, "0 255 2.0 0.00 2027-01-15");
+        check(user, 3, "12.", true, "0 255 2.0 12.00 2027-01-15");
+        check(user, 3, "12.505", false, "0 255 2.0 12.00 2027-01-15");
+        check(user, 4, "2027-02-30", false, "0 255 2.0 12.00 2027-01-15");
+        check(user, 4, "2028-02-29", true, "0 255 2.0 12.00 2028-02-29");
+        // When the program changes the value, that is what the field shows.
+        check(user, 0, "12", true, "12 255 2.0 12.00 2028-02-29");
+        user.click("Reset");
+        assert_eq!(user.session.screen.root.children[0].text, "0");
+    });
+}
+
+#[test]
+fn bindings_reach_into_lists_tuples_and_maps() {
+    let source = r#"
+data Item(String name, Bool done = false)
+data Group(String title, Item[] items)
+entity Lists {
+    Group[] groups = [Group("A", [Item("a1"), Item("a2")]), Group("B", [Item("b1")])]
+    (String, Bool)[] pairs = [("p", false)]
+    Map<String, Bool> flags = ["x": false]
+    view {
+        for var group in groups {
+            TextField(bind: group.title)
+            for var item in group.items { Checkbox(item.name, bind: item.done) }
+        }
+        for var (name, on) in pairs { Checkbox(name, bind: on) }
+        Checkbox("x", bind: flags["x"])
+        Checkbox("direct", bind: groups[0].items[1].done)
+        Text("{groups} {pairs} {flags}")
+    }
+}
+try ui.run("Lists", Lists())
+"#;
+    with(source, |user| {
+        for name in ["b1", "p", "x", "direct"] {
+            user.tick(name);
+        }
+        user.type_in("B", "Bee");
+        let expected = r#"[Group(title: "A", items: [Item(name: "a1", done: false), Item(name: "a2", done: true)]), Group(title: "Bee", items: [Item(name: "b1", done: true)])] [("p", true)] ["x": true]"#;
+        user.find(expected);
+        assert!(user.find("a2").on && user.find("direct").on);
+    });
+}
+
+// ---------------------------------------------------------------- Views
+
+#[test]
+fn widgets_keep_their_identity() {
+    let source = r#"
+data Item(Int id, String name)
+entity Lists {
+    Item[] items = [Item(1, "a"), Item(2, "b")]
+    Bool extra
+    func turn() { items = items.reverse() }
+    view {
+        if extra { Text("extra") }
+        for item in items { Button(item.name, turn, key: item.id) }
+        for item in items { row(item) }
+        Checkbox("more", bind: extra)
+    }
+    view row(Item item) { ListItem("row {item.name}", on_click: turn) }
+}
+try ui.run("Lists", Lists())
+"#;
+    with(source, |user| {
+        let id = |user: &User, name: &str| user.find(name).id;
+        let (a, b, row_a, row_b) = (id(user, "a"), id(user, "b"), id(user, "row a"), id(user, "row b"));
+        let mut ids: Vec<u64> = all(&user.session.screen.root).iter().map(|n| n.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 6);
+        user.tick("more");
+        assert_eq!((id(user, "a"), id(user, "row b")), (a, row_b));
+        user.click("a");
+        // Keys follow their element, and other widgets keep their position.
+        assert_eq!((id(user, "a"), id(user, "b"), id(user, "row a"), id(user, "row b")), (a, b, row_b, row_a));
+    });
+}
+
+#[test]
+fn views_use_conditions_matches_and_other_views() {
+    let source = r#"
+enum Mode { Off, Level(Int n) }
+data Tree(String name, Tree[] parts = [])
+entity Screen(Mode mode) {
+    Tree! tree = Tree("root", [Tree("left", [Tree("leaf")]), Tree("right")])
+    view {
+        match mode {
+            .Off => Text("off")
+            .Level(n) if n > 9 => { Text("high") }
+            .Level(n) => level(n, unit: "%")
+        }
+        branch(tree)
+        Row(spacing: 0) {
+            Heading("h")
+            Spacer()
+        }
+    }
+    view level(Int n, String unit = "") {
+        if n == 0 {
+            Text("none")
+            return
+        }
+        Text("{n}{unit}")
+    }
+}
+view branch(Tree tree) {
+    Column {
+        Text(tree.name)
+        for part in tree.parts { branch(part) }
+    }
+}
+try ui.run("MODE", Screen(Mode.Off))
+"#;
+    let tree = r#"Column (Text "root", Column (Text "left", Column (Text "leaf")), Column (Text "right")), Row (Heading "h", Spacer)"#;
+    for (mode, shown) in [("Off", "off"), ("Level(10)", "high"), ("Level(5)", "5%"), ("Level(0)", "none")] {
+        let source = source.replace("Mode.Off)", &format!("Mode.{mode})"));
+        with(&source, |user| user.sees(&format!(r#"Column (Text "{shown}", {tree})"#)));
+    }
+}
+
+#[test]
+fn actions_are_offered_only_when_allowed() {
+    let source = r#"
+entity Door(String name) {
+    Bool is_open
+    action open(Int times = 1) when not is_open and times > 0 { is_open = true }
+}
+store House {
+    table Door doors
+    action build(String name) { return doors.add(Door(name)) }
+    action remove(Door door) { try doors.remove(door) }
+}
+entity Screen(House! house, Door! kept) {
+    Door? chosen
+    view {
+        for door in house.doors { Button("open {door.name}", action: door.open(times: 1)) }
+        Button("never", action: kept.open(0))
+        Button("chosen", action: chosen?.open())
+        Button("kept", action: kept.open())
+        Button("remove", action: house.remove(kept))
+    }
+}
+House! house = House.in_memory()
+Door! door = try house.build("front")
+try ui.run("Doors", Screen(house, door))
+"#;
+    with(source, |user| {
+        user.sees(r#"Column (Button "open front", Button "never"-, Button "chosen"-, Button "kept", Button "remove")"#);
+        user.click("open front");
+        user.sees(r#"Column (Button "open front"-, Button "never"-, Button "chosen"-, Button "kept"-, Button "remove")"#);
+        user.click("open front");
+        assert_eq!(user.error(), "");
+        user.click("remove");
+        user.sees(r#"Column (Button "never"-, Button "chosen"-, Button "kept"-, Button "remove")"#);
+    });
+}
+
+// ---------------------------------------------------------------- Windows
+
+#[test]
+fn errors_and_crashes_in_handlers() {
+    let source = r#"
+data Odd(Int n)
+entity Screen {
+    Int n
+    func odd() {
+        n += 1
+        fail Odd(n)
+    }
+    func broken() { n = n / 0 }
+    view {
+        Button("odd", odd)
+        Button("inline", () => try odd())
+        Button("broken", broken)
+    }
+}
+try ui.run("Errors", Screen())
+print("not reached")
+"#;
+    let mut script = Script(
+        |user: &mut User| {
+            user.click("odd");
+            assert_eq!(user.error(), "Odd(n: 1)");
+            user.click("inline");
+            assert_eq!(user.error(), "Odd(n: 2)");
+            user.send(Event::Refresh);
+            assert_eq!(user.error(), "");
+            // A widget that no longer exists does nothing.
+            assert!(user.send(Event::Click(12345)));
+            assert!(!user.click("broken"));
+            assert!(!user.click("odd"));
+        },
+        Vec::new(),
+    );
+    let (out, problem) = run(source, &mut script);
+    assert_eq!((out.as_str(), problem.as_deref()), ("", Some("9: this divides by zero")));
+}
+
+#[test]
+fn windows_open_one_after_another_and_never_inside_each_other() {
+    let source = r#"
+entity Screen(String name) {
+    String result
+    func again() {
+        ui.run("Inner", Screen("inner")) catch e { result = e.message }
+    }
+    view {
+        Text("{name}{result}")
+        Button("again", again)
+    }
+}
+Screen! screen = Screen("one")
+try ui.run("First", screen)
+print("between {screen.result}")
+try ui.run("Second", Screen("two"))
+print("{(try ui.ask_open_path()) ?? "cancelled"}")
+"#;
+    let mut script = Script(
+        |user: &mut User| {
+            user.click("again");
+        },
+        Vec::new(),
+    );
+    let (out, problem) = run(source, &mut script);
+    assert_eq!((out.as_str(), problem), ("between a window is already open\noutside.txt\n", None));
+    assert_eq!(script.1, ["First", "Second"]);
+    let (_, problem) = run(source, &mut NoWindows);
+    assert_eq!(problem.as_deref(), Some("13: the program failed with UiError(message: \"windows cannot open here\")"));
+}
+
+#[test]
+fn today_is_part_of_the_window() {
+    let source = "entity S {\n    view { Text(\"{ui.today}\") }\n}\ntry ui.run(\"{Date.today()}\", S())";
+    let mut script = Script(|user: &mut User| assert!(user.send(Event::Refresh)), Vec::new());
+    let mut shown = String::new();
+    let mut copy = Script(|user: &mut User| shown = user.session.screen.root.children[0].text.clone(), Vec::new());
+    assert_eq!(run(source, &mut script).1, None);
+    assert_eq!(run(source, &mut copy).1, None);
+    let title = copy.1.remove(0);
+    assert_eq!(shown, title);
+}
+
+#[test]
+fn views_without_end_are_a_crash() {
+    for body in ["Column { deep() }", "deep()"] {
+        let source = format!("entity S {{\n    view {{ deep() }}\n    view deep() {{ {body} }}\n}}\ntry ui.run(\"x\", S())");
+        let (_, problem) = run(&source, &mut Script(|_: &mut User| panic!("no window should open"), Vec::new()));
+        assert!(problem.as_ref().is_some_and(|p| p.contains("too deeply")), "{problem:?}");
+    }
+}
