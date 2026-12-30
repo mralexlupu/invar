@@ -1364,11 +1364,12 @@ impl<'a> Checker<'a> {
     /// A C function has only what C has.
     fn check_foreign(&mut self, decl: &Function, signature: &Signature) {
         let span = decl.name.span;
-        for attribute in decl.attributes.iter().filter(|a| a.text != "blocking") {
+        for attribute in decl.attributes.iter().filter(|a| !["blocking", "utf16"].contains(&a.text.as_str())) {
             self.error(attribute.span, format!("there is no attribute `@{}` for foreign code", attribute.text));
         }
         if decl.result == ResultType::Inferred {
             self.error_help(span, "foreign code states its result", "replace `func` with the type, or `void`");
+            return;
         }
         if !decl.generics.is_empty() {
             self.error(span, "foreign code cannot have type parameters");
@@ -1384,11 +1385,45 @@ impl<'a> Checker<'a> {
         {
             self.error(symbol.span, "this is not the name of a C function");
         }
-        let params = decl.params.iter().zip(&signature.params).map(|(p, info)| (p.ty.span, &info.ty));
-        let result = if let ResultType::Type(t) = &decl.result { Some((t.span, &signature.result)) } else { None };
-        for (span, ty) in params.chain(result) {
+        let mut parts: Vec<(Span, Ty)> = decl.params.iter().zip(&signature.params).map(|(p, info)| (p.ty.span, info.ty.clone())).collect();
+        let results = crate::foreign::result_types(decl, &signature.result);
+        let mut spans: Vec<Span> = decl.outs.iter().map(|o| o.ty.span).collect();
+        if let ResultType::Type(t) = &decl.result {
+            spans.insert(0, t.span);
+        }
+        parts.extend(spans.into_iter().zip(results.into_iter().cloned()));
+        for (span, ty) in &parts {
             if let Err(help) = crate::foreign::c_type(&self.types, ty) {
-                self.error_help(span, format!("C has no `{}`", self.show(ty)), help);
+                self.error_help(*span, format!("C has no `{}`", self.show(ty)), help);
+            }
+        }
+        if let Some(wide) = decl.attributes.iter().find(|a| a.text == "utf16")
+            && !parts.iter().any(|(_, ty)| crate::foreign::is_text(&self.types, ty))
+        {
+            self.error_help(wide.span, format!("`{}` has no text", decl.name.text), "remove `@utf16`");
+        }
+        let results = crate::foreign::result_types(decl, &signature.result);
+        let results: Vec<Ty> = results[results.len() - decl.outs.len()..].iter().map(|t| (*t).clone()).collect();
+        for (i, (out, ty)) in decl.outs.iter().zip(&results).enumerate() {
+            let twin = decl.params.iter().map(|p| &p.name).chain(decl.outs[..i].iter().map(|o| &o.name)).any(|n| n.text == out.name.text);
+            if twin {
+                self.error(out.name.span, format!("there are two parameters named `{}`", out.name.text));
+            }
+            let text = crate::foreign::is_text(&self.types, ty);
+            match &out.size {
+                None if text => {
+                    let help = format!("name the parameter with its size, as in `out String {}[size]`; use `out Pointer?` if C gives an address of text", out.name.text);
+                    self.error_help(out.name.span, "C needs to know how much text fits", help);
+                }
+                Some(size) if !text => self.error_help(size.span, "only a `String` has a size", "remove the brackets"),
+                Some(_) if ty.is_optional() => self.error_help(out.ty.span, "text that C fills in is never missing", "remove the `?`"),
+                Some(size) => {
+                    let found = decl.params.iter().zip(&signature.params).find(|(p, _)| p.name.text == size.text);
+                    if !matches!(found, Some((_, ParamInfo { ty: Ty::Sized(_) | Ty::Unknown, .. }))) {
+                        self.error_help(size.span, format!("`{}` is not a parameter with a whole number", size.text), "add one, as in `Int32 size`");
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -1415,6 +1450,8 @@ impl<'a> Checker<'a> {
             ResultType::Void => Some(Ty::Void),
             ResultType::Type(t) => Some(self.resolve(t)),
         };
+        let outs: Vec<Ty> = decl.outs.iter().map(|o| self.resolve(&o.ty)).collect();
+        let stated = if outs.is_empty() { stated } else { stated.map(|t| crate::foreign::whole_result(t, outs)) };
         let fails = self.resolve_fails(&decl.fails);
         let name = decl.name.text.clone();
         let mut signature = Signature {

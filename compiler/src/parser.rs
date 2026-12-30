@@ -600,6 +600,7 @@ impl Parser {
                 fails: Vec::new(),
                 body: Some(Body::Block(self.block()?)),
                 symbol: None,
+                outs: Vec::new(),
             };
             return Ok(MemberKind::Action { function, when });
         }
@@ -782,7 +783,7 @@ impl Parser {
                 Ok(Generic { name, bounds })
             })?;
         }
-        let params = self.params(ParamsOf::Function)?;
+        let (params, outs) = if rule == BodyRule::Foreign { self.foreign_params()? } else { (self.params(ParamsOf::Function)?, Vec::new()) };
         let fails_at = self.span();
         let fails = self.fails()?;
         if !fails.is_empty() && result == ResultType::Inferred {
@@ -796,7 +797,7 @@ impl Parser {
                 return Err(Diag::new(self.span(), "only the signature belongs here").help("remove the body"));
             }
             let symbol = if rule == BodyRule::Foreign && self.eat("=") { Some(self.text("the name in C")?) } else { None };
-            return Ok(Function { pure, attributes, result, name, generics, params, fails, body: None, symbol });
+            return Ok(Function { pure, attributes, result, name, generics, params, fails, body: None, symbol, outs });
         }
         let body = if self.eat("=>") {
             Body::Expr(Box::new(self.expr()?))
@@ -805,7 +806,7 @@ impl Parser {
         } else {
             return Err(self.expected("`{` or `=>`"));
         };
-        Ok(Function { pure, attributes, result, name, generics, params, fails, body: Some(body), symbol: None })
+        Ok(Function { pure, attributes, result, name, generics, params, fails, body: Some(body), symbol: None, outs })
     }
 
     fn fails(&mut self) -> Parsed<Vec<Type>> {
@@ -822,6 +823,29 @@ impl Parser {
     fn params(&mut self, of: ParamsOf) -> Parsed<Vec<Param>> {
         self.expect("(")?;
         self.list(")", |p| p.param(of))
+    }
+
+    /// Parameters of a C function, some of which it fills in.
+    fn foreign_params(&mut self) -> Parsed<(Vec<Param>, Vec<Out>)> {
+        self.expect("(")?;
+        let (mut params, mut outs) = (Vec::new(), Vec::new());
+        self.list(")", |p| {
+            if !p.eat_word("out") {
+                params.push(p.param(ParamsOf::Function)?);
+                return Ok(());
+            }
+            let (ty, name) = (p.ty()?, p.name("a parameter")?);
+            let size = if p.eat("[") {
+                let size = p.name("the parameter with the size")?;
+                p.expect("]")?;
+                Some(size)
+            } else {
+                None
+            };
+            outs.push(Out { ty, name, size, after: params.len() });
+            Ok(())
+        })?;
+        Ok((params, outs))
     }
 
     fn param(&mut self, of: ParamsOf) -> Parsed<Param> {

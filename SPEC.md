@@ -381,17 +381,34 @@ pub Int32? count_items(String json) {
 |---|---|
 | `Int8` to `Int64`, `UInt8` to `UInt64` | The integer of that size. `int` is `Int32`, so `Int` is refused |
 | `Float`, `Bool` | `double`, `bool` |
-| `String` | `const char*`, in UTF-8. An argument is valid only during the call. A result is copied, and never freed |
+| `String` | `const char*` in UTF-8, or 16-bit units with `@utf16`. An argument is valid only during the call. A result is copied, and never freed |
 | `Pointer` | Any address, such as a handle. Invar can only compare it and give it back |
 | `String?`, `Pointer?` | The same, where NULL is `none`. A NULL without the `?` is a panic |
 | A `distinct` type of one of these | The same. It keeps different handles apart |
 
+- C often fills in values through addresses that it gets. A parameter marked `out` is left out of the call and becomes part
+  of the result, after what the function returns:
+
+```
+extern "C" from "user32" {
+    @utf16 Int32 window_text(Window window, out String text[size], Int32 size) = "GetWindowTextW"
+    UInt32 thread_of(Window window, out UInt32 process) = "GetWindowThreadProcessId"
+}
+
+var! (length, title) = unsafe { window_text(window, 200) }
+```
+- If the function returns nothing and has one `out`, the result is that value alone. What C does not fill in is 0, or
+  `none` for a `Pointer?`. All of it is available even if the function reports an error, so check that first.
+- `out String text[size]` gives C room for text. `size` is another parameter, which says how many bytes fit, or how many
+  16-bit units with `@utf16`. The text ends at the first zero. If C cut it off within a character, that part is left out.
+- `@utf16` means that all text of the function is UTF-16, as in the Windows functions that end in `W`. Those that end in
+  `A` read other letters than A to Z wrongly. Without it, text is UTF-8.
+- On Windows, `GetLastError` can be declared like any function, and gives the error of the call before it.
 - Foreign functions cannot be passed around as values. Undoing an action does not undo what foreign code did.
 - If foreign code crashes, the program ends at once, which loses as much as a power cut.
 - Foreign calls that may block are marked `@blocking` and will run on a separate thread. For now they hold up the program.
-- Many Windows functions take text in UTF-16, which is not possible yet. Those that end in `A` read other letters than
-  A to Z wrongly.
-- Not possible yet: C's `float` and `long`, structs, arrays, pointers to fill in, callbacks, and functions with `...`.
+- Not possible yet: C's `float` and `long`, structs, arrays, values that C both reads and changes, reading text at a
+  `Pointer`, callbacks, and functions with `...`.
 
 A package that contains `unsafe` or `extern` must declare it in its manifest; otherwise it does not compile. The app
 approves each such package by name, including indirect dependencies. An update that starts using `unsafe` stops the build

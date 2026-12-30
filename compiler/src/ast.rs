@@ -124,6 +124,19 @@ pub struct Function {
     pub body: Option<Body>,
     /// The name that C knows it by, if that is another one.
     pub symbol: Option<Text>,
+    /// What C code fills in, which becomes part of the result.
+    pub outs: Vec<Out>,
+}
+
+/// `out Database? db`, or `out String text[size]`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Out {
+    pub ty: Type,
+    pub name: Name,
+    /// The parameter that says how much text fits.
+    pub size: Option<Name>,
+    /// How many ordinary parameters come before it.
+    pub after: usize,
 }
 
 /// A piece of plain text and its place.

@@ -1316,7 +1316,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         let name = &info.decl.name.text;
         let wanted = || crate::foreign::Wanted {
             library: from.library,
-            symbol: info.decl.symbol.as_ref().map_or(name, |s| &s.text),
+            decl: info.decl,
             params: signature.params.iter().map(|p| &p.ty).collect(),
             result: &signature.result,
         };
