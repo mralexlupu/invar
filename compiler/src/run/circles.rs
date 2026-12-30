@@ -9,10 +9,16 @@
 //! splits this into groups that do not refer to each other, and checks each group again in one go before freeing it.
 //! Only that check has to be right. What it misses is found by a later search, because garbage never changes.
 //!
+//! A large group would take too long at once, so it is besieged instead: checked in steps, while its objects are watched.
+//! If the program uses the contents of one, the group is left for a later search. Otherwise all references between them
+//! stay as they were counted. An object without any others is then out of reach, unless the program gets it out of
+//! something that it still holds. That can only be an unchangeable value, as nothing else was used. Those never form a
+//! circle, so each object is looked at after all unchangeable values that hold it, and once out of reach it stays so.
+//!
 //! A reference that this code does not know about only keeps an object alive.
 
 use super::*;
-use std::cell::RefCell;
+use crate::watch::{self, Watched};
 
 /// How a search is spread out. Work is counted in values looked at.
 #[derive(Clone, Copy)]
@@ -24,8 +30,20 @@ struct Pace {
     /// How much work each new object adds while a search is going on. A search needs about 60 for each object there is,
     /// so it ends before there are many more.
     rate: usize,
+    /// How much work the check of a group may be in one go.
+    whole: usize,
+    /// Takes everything for garbage until the last check, which alone has to be right.
+    #[cfg(test)]
+    blind: bool,
 }
-const PACE: Pace = Pace { few: 1024, step: 1024, rate: 256 };
+const PACE: Pace = Pace {
+    few: 1024,
+    step: 1024,
+    rate: 256,
+    whole: 256,
+    #[cfg(test)]
+    blind: false,
+};
 
 /// How much of a long list is looked at in one go.
 const PIECE: usize = 256;
@@ -87,7 +105,7 @@ enum Node<'a> {
 enum Faint<'a> {
     Entity(Weak<Entity<'a>>),
     Func(Weak<Func<'a>>),
-    Slot(Weak<RefCell<Value<'a>>>),
+    Slot(Weak<Watched<Value<'a>>>),
     Parts(Weak<Parts<'a>>),
     Map(Weak<Table<'a>>),
     Buffer(Weak<Buffer<'a>>),
@@ -189,8 +207,8 @@ impl<'a> Node<'a> {
         };
         match self {
             Node::Entity(entity) => {
-                entity.fields.try_borrow().ok()?.iter().for_each(&mut look);
-                entity.tables.try_borrow().ok()?.iter().for_each(|t| look(&Value::List(t.clone())));
+                entity.fields.peek()?.iter().for_each(&mut look);
+                entity.tables.peek()?.iter().for_each(|t| look(&Value::List(t.clone())));
             }
             Node::Func(func) => match &**func {
                 Func::Closure { env, .. } => {
@@ -201,17 +219,47 @@ impl<'a> Node<'a> {
                 Func::Declared(_, this) => this.iter().for_each(look),
                 Func::Library(_, _, this, _) => look(this),
             },
-            Node::Slot(slot) => look(&*slot.try_borrow().ok()?),
+            Node::Slot(slot) => look(&*slot.peek()?),
             Node::Parts(parts) => parts[piece(parts.len())].iter().for_each(look),
             // Keys come twice, because a map or set keeps them in two places.
             Node::Map(map) => map.entries[piece(map.entries.len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
-            Node::Buffer(buffer) => look(&Value::List(buffer.items.try_borrow().ok()?.clone())),
+            Node::Buffer(buffer) => look(&Value::List(buffer.items.peek()?.clone())),
             // The result or error of a task on this thread.
-            Node::Task(started) => started.kept.try_borrow().ok()?.iter().for_each(|kept| look(kept.as_ref().unwrap_or_else(|e| e))),
+            Node::Task(started) => started.kept.peek()?.iter().for_each(|kept| look(kept.as_ref().unwrap_or_else(|e| e))),
         }
         Some((seen, next))
+    }
+
+    /// Whether what it holds never changes.
+    fn is_fixed(&self) -> bool {
+        match self {
+            Node::Entity(_) | Node::Slot(_) | Node::Buffer(_) | Node::Task(_) => false,
+            Node::Func(_) | Node::Parts(_) | Node::Map(_) | Node::Entry(_) | Node::Distinct(_) => true,
+        }
+    }
+    /// Notices from now on when the program uses it, if it can change. Fails if the program is using it already.
+    fn watch(&self) -> bool {
+        match self {
+            Node::Entity(entity) => entity.fields.watch() && entity.tables.watch(),
+            Node::Slot(slot) => slot.watch(),
+            Node::Buffer(buffer) => buffer.items.watch(),
+            Node::Task(started) => started.kept.watch(),
+            _ => true,
+        }
+    }
+    fn unwatch(&self) {
+        match self {
+            Node::Entity(entity) => {
+                entity.fields.unwatch();
+                entity.tables.unwatch();
+            }
+            Node::Slot(slot) => slot.unwatch(),
+            Node::Buffer(buffer) => buffer.items.unwatch(),
+            Node::Task(started) => started.kept.unwatch(),
+            _ => {}
+        }
     }
 }
 
@@ -220,6 +268,8 @@ struct Spot<'a> {
     node: Faint<'a>,
     /// How many references to it come from others.
     inside: u32,
+    /// How many of them come from unchangeable values that a siege has not looked at yet.
+    above: u32,
     used: bool,
     /// In the group that is being checked.
     checked: bool,
@@ -275,7 +325,7 @@ impl<'a> Spots<'a> {
             if self.len.is_multiple_of(SPOTS) {
                 self.pieces.push(Vec::with_capacity(SPOTS));
             }
-            let spot = Spot { node: node.faint(), inside: 0, used: false, checked: false, parent: i, ring: i };
+            let spot = Spot { node: node.faint(), inside: 0, above: 0, used: false, checked: false, parent: i, ring: i };
             self.pieces[self.len / SPOTS].push(spot);
             self.len += 1;
         }
@@ -299,6 +349,43 @@ impl<'a> Spots<'a> {
             (self[a].ring, self[b].ring) = (next_b, next_a);
         }
     }
+}
+
+/// A stack that never has to move all it holds.
+struct Pile<T>(Vec<Vec<T>>);
+
+impl<T> Pile<T> {
+    fn push(&mut self, item: T) {
+        match self.0.last_mut() {
+            Some(last) if last.len() < SPOTS => last.push(item),
+            _ => {
+                let mut piece = Vec::with_capacity(SPOTS);
+                piece.push(item);
+                self.0.push(piece);
+            }
+        }
+    }
+    fn pop(&mut self) -> Option<T> {
+        let last = self.0.last_mut()?;
+        let item = last.pop();
+        if last.is_empty() {
+            self.0.pop();
+        }
+        item
+    }
+    fn last_mut(&mut self) -> Option<&mut T> {
+        self.0.last_mut()?.last_mut()
+    }
+}
+
+/// A large group that is checked in steps.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Siege {
+    /// A spot in the group.
+    first: usize,
+    /// How many objects there are in it, and how many of them are out of reach.
+    size: usize,
+    clear: usize,
 }
 
 /// The objects that a search starts from.
@@ -339,6 +426,16 @@ enum Phase {
     Group { at: usize, from: usize },
     /// Checks each group and empties it.
     Check { at: usize },
+    /// Watches the objects of a large group and counts the references between them.
+    Watch { at: usize, from: usize },
+    /// Finds those that no unchangeable value in the group holds.
+    Seed { at: usize },
+    /// Checks that nothing else refers to them, starting with those.
+    Verify { from: usize },
+    /// Empties the group, which is garbage.
+    Empty { at: usize },
+    /// Leaves the group alone, because it is in use.
+    Release { at: usize },
     /// Drops what was in the groups, and then what the search knew.
     Drop,
     /// Forgets the objects that were freed.
@@ -367,8 +464,9 @@ pub(super) struct Circles<'a> {
     /// Used objects whose references are still to be followed.
     waiting: Vec<u32>,
     /// What garbage held, and the objects themselves.
-    held: Vec<Parts<'a>>,
-    empty: Vec<Node<'a>>,
+    held: Pile<Parts<'a>>,
+    empty: Pile<Node<'a>>,
+    siege: Siege,
 }
 
 impl<'a> Circles<'a> {
@@ -377,6 +475,8 @@ impl<'a> Circles<'a> {
     }
 
     fn with(pace: Pace) -> Self {
+        // An earlier program on this thread may have ended during a siege.
+        watch::reset();
         Circles {
             pace,
             closures: Herd::new(),
@@ -391,8 +491,9 @@ impl<'a> Circles<'a> {
             kept: 0,
             spots: Spots::default(),
             waiting: Vec::new(),
-            held: Vec::new(),
-            empty: Vec::new(),
+            held: Pile(Vec::new()),
+            empty: Pile(Vec::new()),
+            siege: Siege::default(),
         }
     }
 
@@ -405,6 +506,9 @@ impl<'a> Circles<'a> {
 
     /// Does the smallest piece of work. Returns how much it was.
     fn advance(&mut self, entities: &mut Herd<Entity<'a>>) -> usize {
+        if matches!(self.phase, Phase::Watch { .. } | Phase::Seed { .. } | Phase::Verify { .. }) && watch::is_touched() {
+            self.phase = Phase::Release { at: self.siege.first };
+        }
         match self.phase {
             Phase::Rest => 0,
             Phase::Tidy { kind, piece } => {
@@ -468,7 +572,10 @@ impl<'a> Circles<'a> {
                 if !spot.used {
                     let count = spot.node.count();
                     // One that is gone needs no search either.
-                    if count == 0 || count > spot.inside as usize {
+                    let is_used = count > spot.inside as usize;
+                    #[cfg(test)]
+                    let is_used = is_used && !self.pace.blind;
+                    if count == 0 || is_used {
                         spot.used = true;
                         self.waiting.push(at as u32);
                     }
@@ -522,6 +629,30 @@ impl<'a> Circles<'a> {
                 self.phase = Phase::Check { at: at + 1 };
                 if self.spots[at].used { 1 } else { self.check_group(at) }
             }
+            Phase::Watch { at, from } => self.watch(at, from),
+            Phase::Seed { at } => {
+                if self.spots[at].above == 0 {
+                    self.waiting.push(at as u32);
+                }
+                self.phase = self.after(at).map_or(Phase::Verify { from: 0 }, |at| Phase::Seed { at });
+                1
+            }
+            Phase::Verify { from } => self.verify(from),
+            Phase::Empty { at } => {
+                // They cannot be dropped yet, because others that still have contents would go with them.
+                if let Some(node) = self.spots[at].node.upgrade() {
+                    self.empty_out(&node);
+                    node.unwatch();
+                }
+                self.leave(at, Phase::Empty { at: self.spots[at].ring as usize })
+            }
+            Phase::Release { at } => {
+                self.waiting.clear();
+                if let Some(node) = self.spots[at].node.upgrade() {
+                    node.unwatch();
+                }
+                self.leave(at, Phase::Release { at: self.spots[at].ring as usize })
+            }
             Phase::Drop => self.drop_some(),
             Phase::Finish { kind, piece } => {
                 let (next, work) = self.tidy(entities, kind, piece);
@@ -565,8 +696,144 @@ impl<'a> Circles<'a> {
         entities.len + self.closures.len + self.buffers.len
     }
 
+    /// The next spot of the group under siege, if this is not the last.
+    fn after(&self, at: usize) -> Option<usize> {
+        Some(self.spots[at].ring as usize).filter(|&next| next != self.siege.first)
+    }
+
+    /// The search is done with this spot of the group under siege.
+    fn leave(&mut self, at: usize, next: Phase) -> usize {
+        self.spots[at].used = true;
+        self.phase = if self.after(at).is_some() {
+            next
+        } else {
+            watch::condemn(false);
+            Phase::Check { at: self.siege.first + 1 }
+        };
+        1
+    }
+
+    fn give_up(&mut self) -> usize {
+        self.phase = Phase::Release { at: self.siege.first };
+        1
+    }
+
+    fn watch(&mut self, at: usize, from: usize) -> usize {
+        let spots = &mut self.spots;
+        let Some(node) = spots[at].node.upgrade() else { return self.give_up() };
+        // Before its references are read, so that they stay as they are counted.
+        if from == 0 && !node.watch() {
+            return self.give_up();
+        }
+        let (top, is_fixed) = (spots.top(self.siege.first), node.is_fixed());
+        let seen = node.each(from, PIECE, &mut |found| {
+            if let Some(to) = spots.find_unused(&found)
+                && spots.top(to) == top
+            {
+                spots[to].inside = spots[to].inside.saturating_add(1);
+                spots[to].above = spots[to].above.saturating_add(is_fixed.into());
+            }
+        });
+        let Some((work, next)) = seen else { return self.give_up() };
+        self.phase = if let Some(from) = next {
+            Phase::Watch { at, from }
+        } else {
+            self.siege.size += 1;
+            self.after(at).map_or(Phase::Seed { at: self.siege.first }, |at| Phase::Watch { at, from: 0 })
+        };
+        work
+    }
+
+    fn verify(&mut self, from: usize) -> usize {
+        let spots = &mut self.spots;
+        let Some(at) = self.waiting.pop() else {
+            if self.siege.clear != self.siege.size {
+                return self.give_up();
+            }
+            // From here on, nothing can reach any of it, except lists of all entities, which skip what is condemned.
+            watch::condemn(true);
+            self.phase = Phase::Empty { at: self.siege.first };
+            return 1;
+        };
+        let spot = &spots[at as usize];
+        let count = spot.node.count();
+        if from == 0 && (count == 0 || count != spot.inside as usize) {
+            return self.give_up();
+        }
+        let Some(node) = spot.node.upgrade() else { return self.give_up() };
+        let (mut work, mut next) = (1, None);
+        if node.is_fixed() {
+            let top = spots.top(self.siege.first);
+            let mut found = Vec::new();
+            let seen = node.each(from, PIECE, &mut |node| {
+                if let Some(to) = spots.find_unused(&node)
+                    && spots.top(to) == top
+                {
+                    spots[to].above = spots[to].above.saturating_sub(1);
+                    if spots[to].above == 0 {
+                        found.push(to as u32);
+                    }
+                }
+            });
+            (work, next) = seen.expect("it never changes");
+            self.waiting.append(&mut found);
+        }
+        match next {
+            // It has to stay last.
+            Some(_) => self.waiting.push(at),
+            None => self.siege.clear += 1,
+        }
+        self.phase = Phase::Verify { from: next.unwrap_or(0) };
+        work
+    }
+
+    /// Whether the group of this spot has more objects than can be checked in one go.
+    fn is_large(&self, first: usize) -> bool {
+        let mut at = first;
+        for _ in 0..self.pace.whole {
+            at = self.spots[at].ring as usize;
+            if at == first {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn besiege(&mut self, first: usize) -> usize {
+        watch::reset();
+        self.siege = Siege { first, size: 0, clear: 0 };
+        self.phase = Phase::Watch { at: first, from: 0 };
+        1
+    }
+
+    /// Takes what garbage holds out of it, if it can change. That breaks every circle. Nothing is dropped here.
+    /// Returns whether it was not just a value, which goes together with what holds it.
+    fn empty_out(&mut self, node: &Node<'a>) -> bool {
+        match node {
+            Node::Entity(entity) => {
+                // The lists of all entities and stores may still lead here for a moment.
+                entity.removed.set(true);
+                self.kept = self.kept.saturating_sub(1);
+                self.held.push(entity.fields.take());
+                self.held.push(entity.tables.take().into_iter().map(Value::List).collect::<Vec<_>>().into());
+            }
+            Node::Slot(slot) => self.held.push(vec![slot.replace(Value::Void)].into()),
+            Node::Buffer(buffer) => {
+                self.kept = self.kept.saturating_sub(1);
+                self.held.push(vec![Value::List(buffer.items.take())].into());
+            }
+            Node::Func(_) => self.kept = self.kept.saturating_sub(1),
+            _ => return false,
+        }
+        true
+    }
+
     /// Frees what is garbage in the group of this spot. The program cannot change anything meanwhile, so this is exact.
     fn check_group(&mut self, first: usize) -> usize {
+        if self.is_large(first) {
+            return self.besiege(first);
+        }
+        let whole = self.pace.whole;
         let spots = &mut self.spots;
         let mut group = Vec::new();
         let mut at = first;
@@ -586,14 +853,26 @@ impl<'a> Circles<'a> {
         let mut work = group.len();
         let mut is_whole = true;
         for (_, node) in &group {
-            let seen = node.each(0, usize::MAX, &mut |found| {
+            let seen = node.each(0, whole, &mut |found| {
                 if let Some(to) = spots.find(&found).filter(|&i| spots[i].checked) {
                     spots[to].inside = spots[to].inside.saturating_add(1);
                 }
             });
             match seen {
-                Some((seen, _)) => work += seen,
+                Some((seen, None)) => work += seen,
+                // A few objects can hold very much.
+                Some((_, Some(_))) => work = usize::MAX,
                 None => is_whole = false,
+            }
+            if work > whole.saturating_mul(4) {
+                let mut at = first;
+                loop {
+                    (spots[at].used, spots[at].checked, spots[at].inside) = (false, false, 0);
+                    at = spots[at].ring as usize;
+                    if at == first {
+                        return self.besiege(first);
+                    }
+                }
             }
         }
         // The group itself holds one reference to each.
@@ -609,29 +888,11 @@ impl<'a> Circles<'a> {
                 }
             });
         }
-        // What is still marked is garbage. Emptying what can change breaks every circle. Nothing is dropped here.
+        // What is still marked is garbage.
         for (at, node) in group {
-            if !std::mem::take(&mut spots[at].checked) {
-                continue;
+            if std::mem::take(&mut self.spots[at].checked) && self.empty_out(&node) {
+                self.empty.push(node);
             }
-            match &node {
-                Node::Entity(entity) => {
-                    // The lists of all entities and stores may still lead here for a moment.
-                    entity.removed.set(true);
-                    self.kept = self.kept.saturating_sub(1);
-                    self.held.push(entity.fields.take());
-                    self.held.push(entity.tables.take().into_iter().map(Value::List).collect::<Vec<_>>().into());
-                }
-                Node::Slot(slot) => self.held.push(vec![slot.replace(Value::Void)].into()),
-                Node::Buffer(buffer) => {
-                    self.kept = self.kept.saturating_sub(1);
-                    self.held.push(vec![Value::List(buffer.items.take())].into());
-                }
-                Node::Func(_) => self.kept = self.kept.saturating_sub(1),
-                // These go together with what holds them.
-                _ => continue,
-            }
-            self.empty.push(node);
         }
         work
     }
@@ -643,12 +904,15 @@ impl<'a> Circles<'a> {
                 return 1;
             };
             // Large values are taken apart, so that each step drops only a little.
-            match value {
-                Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => self.held.extend(Rc::into_inner(inner)),
-                Value::Entity(entity) => self.held.extend(Rc::into_inner(entity).map(|e| e.fields.take())),
-                Value::Buffer(buffer) => self.held.extend(Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into())),
+            let inner = match value {
+                Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => Rc::into_inner(inner),
+                Value::Entity(entity) => Rc::into_inner(entity).map(|e| e.fields.into_inner()),
+                Value::Buffer(buffer) => Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into()),
                 Value::Map(map) | Value::Set(map) => return map.entries.len(),
-                _ => {}
+                _ => None,
+            };
+            if let Some(inner) = inner {
+                self.held.push(inner);
             }
             return 1;
         }
@@ -692,7 +956,7 @@ impl<'a> Machine<'a, '_> {
     }
 
     pub(super) fn buffer(&mut self, items: Rc<Parts<'a>>) -> Value<'a> {
-        let buffer = Rc::new(Buffer { items: RefCell::new(items) });
+        let buffer = Rc::new(Buffer { items: items.into() });
         self.circles.buffers.push(&buffer);
         self.pay_for_new();
         Value::Buffer(buffer)
@@ -736,7 +1000,11 @@ mod tests {
     use crate::ui::NoWindows;
 
     /// Searches all the time, and the program goes on after every bit of work.
-    const TINY: Pace = Pace { few: 2, step: 1, rate: 1 };
+    const TINY: Pace = Pace { few: 2, step: 1, rate: 1, whole: 256, blind: false };
+    /// The same, but it besieges every group.
+    const SLOW: Pace = Pace { whole: 0, ..TINY };
+    /// Relies on that alone.
+    const BLIND: Pace = Pace { blind: true, ..SLOW };
 
     impl<'a> Machine<'a, '_> {
         /// How many entities and closures exist.
@@ -792,7 +1060,7 @@ mod tests {
              if i % 1000 == 0 {{ people += t.all }}\n}}\n\
              print(kept.lead?.team.name ?? \"lost\")\nfor p in people {{ print(\"{{p.team.name}} {{p.team.all.length}}\") }}"
         );
-        for pace in [PACE, TINY] {
+        for pace in [PACE, TINY, SLOW, BLIND] {
             let (out, ..) = left_at(pace, &source);
             assert_eq!(out, "kept\nt1000 1\nt2000 1\nt3000 1\nt4000 1\nt5000 1\n");
         }
@@ -837,6 +1105,26 @@ mod tests {
     /// crashes the interpreter.
     #[test]
     fn changes_during_a_search_free_nothing_in_use() {
+        change_during_a_search(256, false);
+    }
+    #[test]
+    fn changes_during_a_siege_free_nothing_in_use() {
+        change_during_a_search(0, false);
+    }
+    #[test]
+    fn changes_free_nothing_in_use_when_some_groups_are_besieged() {
+        change_during_a_search(3, false);
+    }
+    #[test]
+    fn changes_free_nothing_in_use_when_all_is_taken_for_garbage() {
+        change_during_a_search(256, true);
+    }
+    #[test]
+    fn changes_during_a_siege_of_all_objects_free_nothing_in_use() {
+        change_during_a_search(0, true);
+    }
+
+    fn change_during_a_search(whole: usize, blind: bool) {
         let source = "entity N(Int n) {\n    N? a\n    N[] all\n    Map<Int, N> named\n    (() => Int)? f\n\
             action link(N x) { a = x }\n    action add(N x) {\n        all += [x]\n        named[x.n % 3] = x\n    }\n\
             action clear() {\n        a = none\n        all = []\n        named = [:]\n        f = none\n    }\n\
@@ -851,10 +1139,10 @@ mod tests {
                 if what == 3 { x.add(y) catch _e { } }\n    if what == 4 { x.clear() catch _e { } }\n\
                 if what == 5 { x.keep(() => y.n) }\n    if what > 5 { move(x, y) }\n    if x.all.length > 20 { x.clear() catch _e { } }\n\
                 total += walk(x, 10)\n}\nroots = []\nprint(\"{total > 0}\")";
-        let mut paces = vec![PACE];
+        let mut paces = vec![Pace { whole, blind, ..PACE }];
         for step in [1, 7, 50, 1000] {
             for rate in [1, 9, 60] {
-                paces.push(Pace { few: 2, step, rate });
+                paces.push(Pace { few: 2, step, rate, whole, blind });
             }
         }
         for pace in paces {
@@ -867,6 +1155,18 @@ mod tests {
     /// count makes up for one such move, but not for two at the right moments. Then only the last check saves the object.
     #[test]
     fn objects_can_move_at_any_time() {
+        move_at_any_time(256, false);
+    }
+    #[test]
+    fn objects_can_move_at_any_time_during_a_siege() {
+        move_at_any_time(0, false);
+    }
+    #[test]
+    fn objects_can_move_at_any_time_during_a_siege_of_all() {
+        move_at_any_time(0, true);
+    }
+
+    fn move_at_any_time(whole: usize, blind: bool) {
         for first in 0..60 {
             for second in 0..30 {
                 // The fifth entity starts the search, and each new one lets it do the smallest piece of work.
@@ -879,8 +1179,70 @@ mod tests {
                      N? one = b.next\nif one != none {{ move(one, last) }}\none = none\nwait(200)\n\
                      print(\"{{b.next?.n ?? 0}} {{last.next?.n ?? 0}}\")"
                 );
-                assert_eq!(left_at(Pace { few: 5, step: 1, rate: 1 }, &source).0, "3 4\n", "{first} {second}");
+                assert_eq!(left_at(Pace { few: 5, step: 1, rate: 1, whole, blind }, &source).0, "3 4\n", "{first} {second}");
             }
+        }
+    }
+
+    /// As above, but the only way to a circle is an unchangeable value in it, and then an object from that value. Nothing
+    /// in the circle is used when it moves.
+    #[test]
+    fn objects_can_leave_unchangeable_values_at_any_time() {
+        // The search is over well before the last of these.
+        for first in 0..250 {
+            for second in [0, 1, 2, 3, 5, 8, 13] {
+                let source = format!(
+                    "data Held(N[] all)\nentity N(Int n) {{\n    N? next\n    Held? held\n    action link(N x) {{ next = x }}\n    action keep(Held x) {{ held = x }}\n}}\n\
+                     Held make() {{\n    N! a = N(3)\n    N! b = N(4)\n    a.link(b) catch _e {{ }}\n    Held! held = Held([a])\n    b.keep(held) catch _e {{ }}\n    return held\n}}\n\
+                     void wait(Int times) {{\n    var i = 0\n    while i < times {{\n        i += 1\n        _ = N(6)\n    }}\n}}\n\
+                     Held? held = make()\nN[] all\nwait({first})\nall = held?.all ?? []\nheld = none\nwait({second})\nN! one = all[0]\nall = []\nwait(200)\n\
+                     print(\"{{one.n}} {{one.next?.n ?? 0}} {{one.next?.held?.all.length ?? 0}}\")"
+                );
+                assert_eq!(left_at(Pace { few: 3, ..BLIND }, &source).0, "3 4 1\n", "{first} {second}");
+            }
+        }
+    }
+
+    /// A `many` list goes through all stores, so it must skip one that is garbage and half empty.
+    #[test]
+    fn stores_that_are_garbage_give_no_objects() {
+        for first in 0..700 {
+            let source = format!(
+                "entity Owner(String name) {{\n    many Pet pets by owner\n}}\nentity Pet(Owner! owner, Int n) {{\n    Pet? next\n    action follow(Pet x) {{ next = x }}\n}}\n\
+                 store Shop {{\n    table Pet pets\n    Shop? me\n    action fill(Owner owner) {{\n        me = self\n        Pet! a = pets.add(Pet(owner, 5))\n        Pet! b = pets.add(Pet(owner, 5))\n        Pet! c = pets.add(Pet(owner, 5))\n\
+                 try a.follow(b)\n        try b.follow(c)\n        try c.follow(a)\n    }}\n}}\n\
+                 void lose(Owner owner) {{ Shop.in_memory().fill(owner) catch _e {{ }} }}\nvoid wait(Int times) {{\n    var i = 0\n    while i < times {{\n        i += 1\n        _ = Owner(\"x\")\n    }}\n}}\n\
+                 Owner! owner = Owner(\"Ann\")\nlose(owner)\nwait({first})\nPet[]! pets = owner.pets\nwait(300)\nvar wrong = 0\nfor p in pets {{ if p.n != 5 or p.next == none {{ wrong += 1 }} }}\nprint(\"{{wrong}}\")"
+            );
+            assert_eq!(left_at(Pace { few: 3, ..SLOW }, &source).0, "0\n", "{first}");
+        }
+    }
+
+    /// The program holds only one object of a ring at a time, and goes from one to the next while the ring is checked.
+    #[test]
+    fn a_walk_around_a_ring_is_noticed() {
+        for seed in 1..40 {
+            let source = format!(
+                "entity N(Int n) {{\n    N? next\n    action link(N x) {{ next = x }}\n}}\n\
+                 N make() {{\n    N! a = N(1)\n    N! b = N(2)\n    N! c = N(3)\n    N! d = N(4)\n    a.link(b) catch _e {{ }}\n    b.link(c) catch _e {{ }}\n    c.link(d) catch _e {{ }}\n    d.link(a) catch _e {{ }}\n    return d\n}}\n\
+                 N at = make()\nvar seed = {seed}\nvar lost = 0\nvar i = 0\nwhile i < 3000 {{\n    i += 1\n    seed = (seed * 1103515245 + 12345) % 2147483648\n    _ = N(9)\n\
+                 if seed / 65536 % 3 != 0 {{\n        Int! n = at.n % 4 + 1\n        at = at.next ?? N(0)\n        if at.n != n {{ lost += 1 }}\n    }}\n}}\nprint(\"{{lost}}\")"
+            );
+            assert_eq!(left_at(BLIND, &source).0, "0\n", "{seed}");
+        }
+    }
+
+    /// Lists of all entities must not lead back into garbage that is being taken apart. Removing an entity goes through
+    /// all of them.
+    #[test]
+    fn removing_an_entity_leaves_garbage_alone() {
+        let source = "store Shop {\n    table Item items\n    action put(Int n) { return items.add(Item(n)) }\n    action take(Item x) { try items.remove(x) }\n}\nentity Item(Int n) {\n}\n\
+            entity Link(Link? next, Item[] all) {\n    Link? back\n    action close(Link x) { back = x }\n}\n\
+            void ring(Item[] all) {\n    Link! first = Link(none, all)\n    Link last = first\n    var i = 0\n    while i < 300 {\n        i += 1\n        last = Link(last, all)\n    }\n    first.close(last) catch _e { }\n}\n\
+            Shop! shop = Shop.in_memory()\nvoid add(Shop shop, Int i) {\n    Item! x = shop.put(i) catch return\n    ring([x])\n    shop.take(x) catch _e { }\n}\nvar i = 0\nwhile i < 40 {\n    i += 1\n    add(shop, i)\n}\nprint(\"{shop.items.length}\")";
+        for pace in [Pace { few: 50, rate: 40, ..SLOW }, Pace { few: 50, step: 300, rate: 100, whole: 9, blind: false }] {
+            let (out, _, after) = left_at(pace, source);
+            assert_eq!((out.as_str(), after), ("0\n", 0));
         }
     }
 

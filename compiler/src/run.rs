@@ -987,7 +987,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(Part::Table(table)) => Value::List(entity.tables.borrow()[table].clone()),
             Some(Part::Many(target, field)) => {
                 let mut found = Vec::new();
-                for store in self.stores.iter().filter_map(Weak::upgrade).filter(|s| !s.removed.get()) {
+                for store in self.stores.iter().filter_map(Weak::upgrade).filter(|s| !s.is_gone()) {
                     let TypeKindInfo::Entity(info) = &self.program.types[store.ty].kind else { continue };
                     let Some(table) = info.tables.iter().position(|(_, held)| *held == target) else { continue };
                     let this = Value::Entity(entity.clone());
@@ -1673,7 +1673,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             return Ok(Ok(()));
         }
         for entity in self.wide.iter().filter_map(Weak::upgrade) {
-            see(&entity);
+            if !entity.is_gone() {
+                see(&entity);
+            }
         }
         let mut wide = Vec::new();
         for entity in waiting {
@@ -1771,12 +1773,13 @@ impl<'a, 'o> Machine<'a, 'o> {
         let target = Value::Entity(item.clone());
         let mut changes = Vec::new();
         for holder in self.entities.iter().filter_map(Weak::upgrade) {
-            if Rc::ptr_eq(&holder, item) || holder.removed.get() {
+            if Rc::ptr_eq(&holder, item) || holder.is_gone() {
                 continue;
             }
             let TypeKindInfo::Entity(info) = &self.program.types[holder.ty].kind else { continue };
             for (i, field) in info.fields.iter().enumerate() {
-                let fields = holder.fields.borrow();
+                // Most entities have nothing to do with it, so this does not count as using them. A change does.
+                let Some(fields) = holder.fields.peek() else { continue };
                 let value = &fields[i];
                 if !any_entity(value, &mut |e| Rc::ptr_eq(e, item)) {
                     continue;

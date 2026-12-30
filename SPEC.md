@@ -400,7 +400,7 @@ The compiler warns when a field is assigned a value computed from what it held b
 - The toolkit draws its own widgets. Keyboard use, input methods and screen readers are required for 1.0.
 - Freeing memory must not hold up a window: the circle collector works in small steps, most of them while the program
   waits for its user, and frees a very large structure in parts. Provisional goal: pauses under 2 ms with a 500 MB heap.
-  So far, objects that all refer to each other are checked in one go, which takes longer if there are tens of thousands.
+  A very large map or set is still dropped in one go.
 
 ## 10. Tests
 - `test "name" { ... }` runs once. `test "name" for Int x, Int y { ... }` runs with many generated inputs and reports
@@ -532,8 +532,287 @@ A single file outside a package needs no declaration.
   write `weak` would leak memory. The circle collector needs nothing from the programmer.
 - **A full garbage collector:** it would have to run alongside the program to avoid pauses, and usually uses more memory.
 - **Loading entities on demand:** it would hide disk reads inside pure functions and views.
-- **Deferred:** units of measure, compile-time evaluation, query syntax.
+- **Query syntax:** list methods such as `filter` and `sort_by` already do this.
+- **Macros:** code that writes code is hard to read, and hard for editors and error messages to explain.
+- **`yield`:** a function that pauses halfway raises questions about open files, `defer` and entities that change in the
+  meantime. `Iterate` (section 14) covers the need.
+- **Type aliases:** a second name for `Int` looks like protection and gives none. Use `distinct` or `data`.
+- **New operator symbols:** they are hard to read and to search for.
+- **Short lambdas such as `.title` or `it`:** `b => b.title` is short enough, and a leading dot already means a variant.
+- **Capture lists:** closures see the variables themselves, and those sent to parallel tasks are checked already.
+- **Functions inside functions:** a closure does the same, and a private function beside it can be tested.
+- **Overloading:** default arguments, generics and traits cover it, and one name means one function.
+- **Subscribing to events:** it hides what a change sets off, and forgotten listeners keep objects in memory. `after` names
+  it in one place.
+- **`select` over channels:** send every kind of message through one channel, as an enum, and use `match`.
+- **Names for tuple parts:** a `data` of one line does the same.
+- **Replacing functions in tests:** the test would no longer check the real program.
+- **Loop labels:** put the loops in a function and `return`.
+- **Arenas, ownership and borrowing:** memory stays automatic. `Buffer` covers code that must be fast.
 
-## 14. Open questions
-1. Windows Smart App Control blocks unsigned programs. How does Invar help developers sign the apps they ship?
-2. What does a package manifest look like? The `unsafe` declaration in section 11 depends on it.
+## 14. Decided, not built yet
+Nothing in this section works yet. Each part moves to its own section above once it is built.
+
+### Generic types
+```
+data Page<T>(T[] items, Int total)
+
+enum Tree<T: Ord> {
+    Leaf
+    Node(Tree<T> left, T value, Tree<T> right)
+}
+
+entity Selection<T>(T[] items) {
+    Int index
+    T? current => items.get(index)
+    action next() when index + 1 < items.length { index += 1 }
+}
+```
+- `data`, enums, entities and traits can have type parameters. Stores cannot.
+- The types are inferred from the arguments or from what the context expects: `Page<Book> page = Page(books, total: 90)`.
+- A `Page<Book>` is not accepted as a `Page<Describe>`, just as a `Book[]` is not accepted as a `Describe[]`.
+- A generic `data` or enum is sendable, comparable or usable as a key when its parts are.
+- A table names the types: `table Selection<Book> picks`. `Selection<Book>` and `Selection<Member>` count as different
+  entity types, each with its own table, its own `Id` and its own table in the file.
+- Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
+- A change to a generic entity changes every table of it, and an upgrade step covers each one by its full name:
+  `Selection<Book>.index = ...`.
+
+### Traits
+- A trait's function can have a body, which types get unless they write their own. If two traits of a type give the same
+  function a body, the type must write its own.
+
+```
+trait Named {
+    String name()
+    String greeting() => "Hello {name()}"
+}
+```
+- `: Ord` gives `data` or an enum an order. Fields compare in the order written, and variants too. All parts must have an
+  order. A type can instead write `Order compare(Task other)`, which gives `.Less`, `.Equal` or `.Greater`.
+- `==` always compares the whole content, so two values can be `.Equal` in order and still differ. Sorting leaves such
+  values in the order they had.
+- `Add`, `Subtract` and `Multiply` make `+`, `-` and `*` work on `data`, enums and distinct types. Their functions are
+  `add`, `subtract` and `multiply`, which must be pure. There are no other operators to define.
+- `+` and `-` take the same type on both sides. `: Multiply<Float>` with `Vec multiply(Float by)` allows `vec * 3`, but not
+  `3 * vec`. Plain `: Multiply` takes the same type.
+
+```
+data Vec(Float x, Float y): Add {
+    Vec add(Vec other) => Vec(x + other.x, y + other.y)
+}
+```
+- `Iterate<T>` has one function, `T? next()`, which gives `none` at the end. A type that has it can be used in `for`.
+- A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
+  `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
+
+### Ranges
+- `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
+- A range works in `for` and as a pattern: `50..=100 => "pass"`. One whose start is past its end is empty.
+- In `for`, `(0..<100).step(10)` skips and `(1..=10).reverse()` counts down. A step below 1 panics.
+- `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
+  bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
+
+### Lambdas
+- A closure may state the types of its parameters, all or none: `var! double = (Int x) => x * 2`. This is needed only where
+  the context does not give them.
+
+### Patterns
+- `Point(x, _)` opens a `data` value. It lists every field, in order.
+- `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
+- `match` must still cover every case, which for lists includes every length.
+
+### Optionals
+```
+if var! member = book.borrower { print(member.name) }
+while var! line = try file.read_line() { print(line) }
+```
+- `if var! name = value` runs the block if the value is not `none`. The constant exists only inside the block, so this also
+  works for an entity's variable field. `while` reads the value again each time.
+
+### Text
+- `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""` is
+  taken off every line; a line with less is an error. The text ends before the last line break. `{name}` works as usual.
+- `to_text` works on all numbers and dates: `x.to_text(decimals: 2)`, `n.to_text(width: 8)`,
+  `due.to_text("d MMMM yyyy")`. There are no format codes inside `{ }`.
+- `to_text` writes English names and a decimal point on every computer. `due.to_text("d MMMM yyyy", locale: Locale.user())`
+  follows the user's language.
+- `r"C:\new\{temp}"` is raw text: no escapes and no interpolation. `r"""` does the same for several lines.
+
+### Parallel work on lists
+```
+FileHash[] hashes = try paths.parallel_map(path => try hash_file(path))
+
+parallel for path in paths { try compress(path) }
+```
+- `parallel_map` gives the results in the order of the list. `parallel for` is for work without results.
+- Both run one item per processor core at a time. `paths.parallel_map(f, at_once: 4)` and
+  `parallel(at_once: 4) for path in paths` choose another number.
+- The function and the body follow the rules of `s.spawn`: what they capture must be sendable and never reassigned. So the body
+  cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
+- The first error cancels the other items and leaves the call or loop. What finished items did is not undone.
+- `continue` works in the body. `break` and `return` do not, because other items are already running.
+
+### Time limits
+- `within(Duration.seconds(5), () => try load(url))` gives the result of the function, or cancels it and fails with `TimedOut`.
+  The function runs in the same domain, so it may use entities.
+- It stops like a cancelled task: at its next loop, call or wait, after its `defer` blocks, and never within an action.
+  C code that is running finishes first.
+
+### Regular expressions
+```
+const Regex PHONE = Regex(r"\d{3}-\d{4}")
+```
+- `matches` tests the whole text. `find`, `find_all` and `replace` look anywhere in it.
+- A pattern of only constants is checked while compiling. Otherwise `Regex(text)` can fail with `RegexError`.
+- Searching takes time in proportion to the length of the text, whatever the pattern. So there are no back-references.
+
+### Dates and times
+| Type | Meaning | Example |
+|---|---|---|
+| `Time` | Time of day | `Time(9, 30)` |
+| `DateTime` | Date and time on a clock, in no particular zone | `DateTime(Date(2027, 1, 15), opens)` |
+| `Instant` | A moment, the same everywhere | `Instant.now()` |
+| `Duration` | A length of time | `Duration.minutes(5)` |
+
+- `Instant - Instant` gives a `Duration`, which can be added to an `Instant` or another `Duration`.
+- `saved.at(Zone.local())` gives the `DateTime` of a moment, and `meeting.instant(zone)` the moment of a `DateTime`. The zone is
+  always written. `Zone.named("Asia/Tokyo")` can fail.
+- When clocks change, a time that occurs twice means the first one, and a time that is skipped moves on by the gap.
+- `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
+- `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
+
+### Lists
+- `flat_map`, `zip`, `min_by`, `max_by`, `count` and `fold` join the list methods.
+
+### Constants
+- The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
+  A panic there is a compile error, and so is a computation that takes too many steps.
+- Any pure function can be used; there is no separate kind of constant function. A `pub` function must be marked `pure`.
+- Constants that hold an entity, `Buffer`, `Mutex` or `Atomic` are still made while the program runs.
+- `assert RATES.contains(DEFAULT_RATE)` outside any function is checked while compiling. It may use only constants.
+- `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text. Both work only in a `const`. The path
+  is written out, starts at the folder of the entry file and cannot leave it. `invar build` puts the file in the executable.
+
+### Rules on data
+```
+data Percent(Int value) {
+    rule "between 0 and 100": value >= 0 and value <= 100
+}
+
+Percent vat = Percent(19)
+Percent chosen = try Percent(input)
+```
+- A rule in `data` may read only the value's own fields and must be pure, so every value that exists keeps its rules.
+- If all arguments are constants, the compiler checks the rules. Otherwise, creating a value can fail with `RuleBroken`
+  and needs `try` or `catch`. The same goes for `with`.
+- Reading JSON that breaks a rule fails with `JsonError`, and `open` checks these rules like those of entities. Adding or
+  changing one needs an upgrade step. Generated test inputs always keep them.
+- `data` in an `extern` block cannot have rules, because C can fill in anything.
+
+### Private members
+- `private` before a member of a type's body lets only the same file use it. Members without it stay open. Fields in the
+  header are always open, because creating the value needs them.
+- A private field is saved like any other. A type in another file cannot `expose` it.
+
+### After an action
+```
+store Books {
+    table Loan loans
+    action lend(Book book, Member member) { ... }
+
+    after lend(book, member) {
+        try mail.send(member.email, "Enjoy {book.title}")
+    }
+}
+```
+- `after` runs once the outermost action has succeeded, and never for one that was undone. It takes the action's parameters,
+  and may do input and output and call other actions.
+- It runs as a task of its own in the same domain. The caller does not wait for it, but the program does before it ends.
+- The action stays done if `after` fails. The error is shown like one from `ui.start`, or printed if no window is open.
+- It is not repeated after a crash, so it suits a notification but not something that must happen exactly once.
+
+- In a test, `after` does not run, unless the store is made with `Books.in_memory(after: true)`. Then each call of an action
+  waits until its `after` is done, so the test can check the result.
+- Other outside services are passed in as a trait, so that a test can supply its own. Nothing replaces functions in secret.
+
+### Lazy properties
+- `lazy Summary summary => summarize(sales)` in an entity or store is a computed property that remembers its value. It runs
+  when first read, and again only after something it read has changed.
+- It always gives the same value as it would without `lazy`; only the speed differs. It must be pure and is never saved.
+
+### Forgotten resources
+- The compiler warns if a local gets a new value with a `close` function, and it is never closed, returned, stored or passed
+  on. The warning suggests `use`.
+
+### Units
+```
+unit EUR
+unit hour
+
+Decimal<EUR/hour> rate = 40
+Decimal<hour> worked = 7.5
+Decimal<EUR> pay = rate * worked
+```
+- `unit` declares a unit, in its usual spelling: `EUR`, `kg`, `kWh`. This is the one exception to the naming rules, and
+  such names are used only inside `< >`. `Decimal` and `Float` can carry one, and it exists only while compiling.
+- `+`, `-` and comparisons need the same unit on both sides. `*` and division combine units, and a plain number leaves the
+  unit as it is. If all units cancel out, the result is a plain number.
+- A number literal takes the unit that the context expects. Any other plain number needs `Decimal<EUR>(x)`, and `.value`
+  takes the unit off.
+- There is no conversion between units: `kg` and `g` are unrelated, and a program multiplies by a rate such as
+  `Decimal<g/kg>`.
+- A type parameter can stand for a unit: `Decimal<U> average<U: Unit>(Decimal<U>[] items)`.
+- A unit is known when compiling. An amount in a currency that the user picks is `data` with a currency field.
+- A store saves the plain number. Changing the unit of a field changes its type, so it needs an upgrade step.
+
+### Web requests
+- `try http.get(url)` gives a reply with `status`, `text` and `bytes`; `http.post(url, body)` sends data. Both suspend. They
+  fail with `HttpError` if no reply comes. A reply such as 404 is not an error, so check `status`.
+- Connections to `https` addresses are always verified. There is no server.
+
+### Random numbers
+- `Random()` is unpredictable, and `Random(seed: 42)` gives the same numbers each time. `random.pick(1..=6)` picks from a range
+  or a list, and `random.shuffle(cards)` gives a list in a new order.
+- Picking changes the object, so pure functions and actions cannot do it. Pass the picked value to the action. A `Random`
+  belongs to one domain; each parallel task makes its own.
+- It is not meant for passwords or keys.
+
+### Packages
+```
+name = "invoicing"
+version = "1.2.0"
+
+[packages]
+charts = { git = "https://example.com/charts", version = "2.1.0" }
+sqlite = { git = "https://example.com/sqlite", version = "3.0.0" }
+
+[approve]
+sqlite = ["unsafe", "files"]
+
+[windows]
+sign = "signtool sign /fd SHA256 /a {file}"
+```
+- `invar.toml` describes a project. A program without packages does not need one.
+- A package is a Git repository, and its version is a tag. `invar.lock` records the exact contents, and a build stops if they
+  differ. There is no central registry for now.
+- A package lists what it uses, as in `uses = ["network"]`: `files`, `network`, `programs` or `unsafe`. The compiler checks the
+  list. With `unsafe` it cannot, so that approval covers everything.
+- The app approves each package by name, also indirect ones. An update that uses more stops the build until it is approved.
+- `invar build` runs the `sign` command on the finished file. Only the app's own `invar.toml` can set one.
+
+### Documentation
+- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub` items.
+- Code between ` ``` ` lines runs with `invar test`, so an example that stops working is noticed.
+
+### Finding bugs
+- `log.info`, `log.warning` and `log.error` write to a file in the user's data folder, which is kept to a limited size. A
+  panic is logged too. Logging is output, so pure functions and actions cannot do it.
+- `debug(x)` prints the place, the expression and its value, and gives the value back. It works in pure code and actions.
+  `invar build` refuses a program that contains it.
+- A panic lists the calls that led to it.
+
+## 15. Open questions
+1. How does a lazy property notice a change in another entity that it read, without slowing down every assignment?
+2. What happens when two packages need different versions of a third?
+3. Does the list of time zones come from the system or with the program? It changes several times a year.

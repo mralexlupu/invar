@@ -5,7 +5,8 @@ use crate::check::{Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
-use std::cell::{Cell, RefCell};
+use crate::watch::Watched;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 
-pub(crate) type Slot<'a> = Rc<RefCell<Value<'a>>>;
+pub(crate) type Slot<'a> = Rc<Watched<Value<'a>>>;
 
 #[derive(Clone)]
 pub(crate) enum Value<'a> {
@@ -55,13 +56,13 @@ pub(crate) enum Value<'a> {
 
 /// A list that changes in place. It shares its elements with a frozen list until one of them changes.
 pub(crate) struct Buffer<'a> {
-    pub items: RefCell<Rc<Parts<'a>>>,
+    pub items: Watched<Rc<Parts<'a>>>,
 }
 
 /// A task, and its result or error if that stayed on this thread.
 pub(crate) struct Started<'a> {
     pub task: Arc<Task<'a>>,
-    pub kept: RefCell<Option<Result<Value<'a>, Value<'a>>>>,
+    pub kept: Watched<Option<Result<Value<'a>, Value<'a>>>>,
 }
 
 /// The values inside another value.
@@ -118,14 +119,21 @@ pub(crate) fn parts(values: Vec<Value<'_>>) -> Rc<Parts<'_>> {
 pub(crate) struct Entity<'a> {
     pub ty: usize,
     pub id: u64,
-    pub fields: RefCell<Parts<'a>>,
+    pub fields: Watched<Parts<'a>>,
     /// For a store: the contents of each table.
-    pub tables: RefCell<Vec<Rc<Parts<'a>>>>,
+    pub tables: Watched<Vec<Rc<Parts<'a>>>>,
     /// Kept in a table, or a store itself.
     pub stored: Cell<bool>,
     pub removed: Cell<bool>,
     /// The address of the store whose table holds it, or 0.
     pub owner: Cell<usize>,
+}
+
+impl Entity<'_> {
+    /// Removed, or garbage that some list of all entities still knows for a moment.
+    pub fn is_gone(&self) -> bool {
+        self.removed.get() || self.fields.is_condemned()
+    }
 }
 
 pub(crate) enum Func<'a> {

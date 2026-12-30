@@ -19,6 +19,7 @@ mod testing;
 mod types;
 pub mod ui;
 mod value;
+mod watch;
 
 pub use testing::TestResult;
 

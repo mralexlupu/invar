@@ -8,7 +8,7 @@ use super::*;
 use crate::foreign::{Attendance, Call, News, Relay};
 use crate::tasks::{Halt, Outcome, Task};
 use corosensei::{Coroutine, CoroutineResult, Yielder, stack::DefaultStack};
-use std::cell::RefCell;
+use crate::watch::Watched;
 use std::time::{Duration, Instant};
 
 /// How long a task may go on when it never has to wait, such as while a channel is always full.
@@ -214,7 +214,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             foreign_at: span,
             pause: std::ptr::null(),
         };
-        let started = Rc::new(Started { task: task.clone(), kept: RefCell::default() });
+        let started = Rc::new(Started { task: task.clone(), kept: Watched::default() });
         let (own, own_scope) = (started.clone(), scope.clone());
         let body = move |pause: &Pause, machine: *mut ()| {
             // SAFETY: `round` passes its own machine, which stays where it is while it has tasks. Whoever gave this task

@@ -1,7 +1,7 @@
 //! Runs scopes and tasks.
 
 use super::*;
-use std::cell::RefCell;
+use crate::watch::Watched;
 use std::sync::atomic::AtomicI64;
 use super::turns::Wait;
 use crate::tasks::{Halt, Lock, Outcome, Parcel, ReceiverEnd, STUCK, channel};
@@ -100,7 +100,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         // SAFETY: `scope` above waits for every task before it returns, whatever happens. The program, its source and
         // the output live longer than this machine.
         match unsafe { scope.start(run) } {
-            Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: RefCell::default() }))),
+            Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: Watched::default() }))),
             None => crash(span, "this scope has ended, so it cannot start tasks"),
         }
     }
