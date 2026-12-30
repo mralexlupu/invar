@@ -678,6 +678,8 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - `Instant - Instant` gives a `Duration`, which can be added to an `Instant` or another `Duration`.
 - `saved.at(Zone.local())` gives the `DateTime` of a moment, and `meeting.instant(zone)` the moment of a `DateTime`. The zone is
   always written. `Zone.named("Asia/Tokyo")` can fail.
+- The list of zones comes from the system, which updates keep current. If it has none, the copy in the program is used. So
+  two computers can disagree for a while about a rule that has just changed.
 - When clocks change, a time that occurs twice means the first one, and a time that is skipped moves on by the gap.
 - `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
 - `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
@@ -740,6 +742,8 @@ store Books {
 - `lazy Summary summary => summarize(sales)` in an entity or store is a computed property that remembers its value. It runs
   when first read, and again only after something it read has changed.
 - It always gives the same value as it would without `lazy`; only the speed differs. It must be pure and is never saved.
+- Each domain, entity and store has a number that goes up with every change, also when an action is undone. Reading a lazy
+  property first compares the number of the domain. Only if that differs does it check the entities and stores it read.
 
 ### Forgotten resources
 - The compiler warns if a local gets a new value with a `close` function, and it is never closed, returned, stored or passed
@@ -796,6 +800,8 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - `invar.toml` describes a project. A program without packages does not need one.
 - A package is a Git repository, and its version is a tag. `invar.lock` records the exact contents, and a build stops if they
   differ. There is no central registry for now.
+- A version in `[packages]` is the lowest one that is accepted. If several packages need the same one, the build takes the
+  highest of those versions. If their first numbers differ, as in 1.4.0 and 2.3.0, it stops and names the packages.
 - A package lists what it uses, as in `uses = ["network"]`: `files`, `network`, `programs` or `unsafe`. The compiler checks the
   list. With `unsafe` it cannot, so that approval covers everything.
 - The app approves each package by name, also indirect ones. An update that uses more stops the build until it is approved.
@@ -813,6 +819,4 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ## 15. Open questions
-1. How does a lazy property notice a change in another entity that it read, without slowing down every assignment?
-2. What happens when two packages need different versions of a third?
-3. Does the list of time zones come from the system or with the program? It changes several times a year.
+None at the moment.
