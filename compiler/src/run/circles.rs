@@ -636,8 +636,8 @@ impl<'a> Machine<'a, '_> {
         self.pay_for_new();
     }
 
-    pub(super) fn closure(&mut self, params: &'a [Name], body: &'a Body, env: Env<'a>) -> Value<'a> {
-        let func = Rc::new(Func::Closure { params, body, env });
+    pub(super) fn closure(&mut self, params: &'a [Name], body: &'a Body, used: Option<&'a Captures>, env: Env<'a>) -> Value<'a> {
+        let func = Rc::new(Func::Closure { params, body, used, env });
         self.circles.closures.push(&func);
         self.pay_for_new();
         Value::Func(func)

@@ -8,16 +8,9 @@ use crate::tasks::{Halt, Outcome, Parcel, ReceiverEnd, STUCK, channel};
 /// The most values that can wait in a channel.
 const MAX_CAPACITY: i64 = 1_000_000;
 
-/// What a task runs.
-enum Work<'a> {
-    /// The body of a closure, with the names it uses.
-    Code(&'a Body, Vec<(&'a str, Parcel)>, Option<Parcel>),
-    Function(usize),
-}
-
 /// Waits for the tasks of a scope even if the interpreter itself crashes, because they use what it holds.
-struct Guard(Arc<Scope>);
-impl Drop for Guard {
+struct Guard<'a>(Arc<Scope<'a>>);
+impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.0.cancel();
         self.0.wait_for_threads();
@@ -73,28 +66,10 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    pub(super) fn spawn(&mut self, scope: &Arc<Scope>, arg: &'a Expr, span: Span, env: &Env<'a>) -> Eval<'a> {
-        let lost = || crash(arg.span, "this uses a value that belongs to one task; this is a bug in Invar");
-        let work = match (&arg.kind, self.program.globals.get(&arg.span)) {
-            (ExprKind::Closure { body, .. }, _) => {
-                let used = self.program.captures.get(&arg.span);
-                let mut vars = Vec::new();
-                for name in used.iter().flat_map(|u| &u.names) {
-                    let Some(value) = local(env, name) else { return lost() };
-                    let Some(parcel) = Parcel::pack(&value.borrow()) else { return lost() };
-                    vars.push((name.as_str(), parcel));
-                }
-                let this = match &env.this {
-                    Some(this) if used.is_some_and(|u| u.this) => match Parcel::pack(this) {
-                        Some(parcel) => Some(parcel),
-                        None => return lost(),
-                    },
-                    _ => None,
-                };
-                Work::Code(body, vars, this)
-            }
-            (_, Some(Global::Function(id))) => Work::Function(*id),
-            _ => return lost(),
+    pub(super) fn spawn(&mut self, scope: &Arc<Scope<'a>>, arg: &'a Expr, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let function = self.expr(arg, env)?;
+        let Some(work) = Parcel::pack(&function) else {
+            return crash(arg.span, "this uses a value that belongs to one task; this is a bug in Invar");
         };
         let (sources, program, args, out, hub, quiet) = (self.sources, self.program, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
         let ids = self.next_id.clone();
@@ -107,16 +82,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             machine.is_task = true;
             machine.max_stack = MAX_TASK_STACK;
             machine.quiet = quiet;
-            let result = match work {
-                Work::Code(body, vars, this) => {
-                    let mut env = Env { vars: Vec::new(), this: this.map(|t| t.unpack()) };
-                    for (name, parcel) in vars {
-                        bind(&mut env, name, parcel.unpack());
-                    }
-                    machine.body(body, &mut env)
-                }
-                Work::Function(id) => machine.call_declared(id, None, Vec::new(), span),
-            };
+            let result = machine.call_value(&work.unpack(), Vec::new(), span);
             let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Invar")));
             let outcome = match result {
                 Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
@@ -158,7 +124,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    fn receive(&mut self, end: &ReceiverEnd, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    fn receive(&mut self, end: &ReceiverEnd<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
         match self.wait(Wait::Tasks, |_| end.receive()) {
             Ok(parcel) => Ok(parcel.map(|p| p.unpack())),
             Err(halt) => self.halted(halt, span),

@@ -43,7 +43,7 @@ pub(super) struct Turns<'a> {
     waits_outside: bool,
     alarm: Option<Instant>,
     /// Errors that end a scope: which one, the error, and where its task was started.
-    errors: Vec<(*const Scope, Value<'a>, Span)>,
+    errors: Vec<(*const Scope<'a>, Value<'a>, Span)>,
 }
 
 impl Default for Turns<'_> {
@@ -62,7 +62,7 @@ impl Default for Turns<'_> {
 
 impl<'a> Turns<'a> {
     /// The error of a task on this thread that ended a scope.
-    pub fn take_error(&mut self, scope: &Arc<Scope>) -> Option<(Value<'a>, Span)> {
+    pub fn take_error(&mut self, scope: &Arc<Scope<'a>>) -> Option<(Value<'a>, Span)> {
         let found = self.errors.iter().position(|(s, ..)| *s == Arc::as_ptr(scope))?;
         let (_, error, span) = self.errors.remove(found);
         Some((error, span))
@@ -130,7 +130,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     /// Waits for every task of a scope. Gives what went wrong, if anything did.
-    pub(super) fn finish_scope(&mut self, scope: &Arc<Scope>) -> Option<Arc<Outcome>> {
+    pub(super) fn finish_scope(&mut self, scope: &Arc<Scope<'a>>) -> Option<Arc<Outcome<'a>>> {
         loop {
             match self.wait(Wait::End, |_| scope.end()) {
                 Ok(trouble) => return trouble,
@@ -169,7 +169,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     /// `s.start(function)`: a task that takes turns with this code. It gets its first turn when this code waits.
-    pub(super) fn start(&mut self, scope: &Arc<Scope>, function: Value<'a>, span: Span) -> Eval<'a> {
+    pub(super) fn start(&mut self, scope: &Arc<Scope<'a>>, function: Value<'a>, span: Span) -> Eval<'a> {
         let stack = match DefaultStack::new(crate::TASK_STACK) {
             Ok(stack) => stack,
             Err(error) => return crash(span, format!("cannot start a task: {error}")),
@@ -207,7 +207,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(Value::Task(started))
     }
 
-    fn end_task(&mut self, task: &Task, started: &Started<'a>, scope: &Arc<Scope>, result: Eval<'a>, span: Span) {
+    fn end_task(&mut self, task: &Task<'a>, started: &Started<'a>, scope: &Arc<Scope<'a>>, result: Eval<'a>, span: Span) {
         self.turns.done += 1;
         match result {
             Ok(value) => {

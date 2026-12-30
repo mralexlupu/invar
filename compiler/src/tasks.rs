@@ -6,7 +6,9 @@
 
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
-use crate::value::{Table, Value, parts};
+use crate::ast::{Body, Name};
+use crate::check::Captures;
+use crate::value::{Env, Func, Slot, Table, Value, parts};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +17,7 @@ use std::time::Instant;
 
 /// A value on its way to another task.
 #[derive(Clone)]
-pub(crate) enum Parcel {
+pub(crate) enum Parcel<'a> {
     Void,
     None,
     Bool(bool),
@@ -27,23 +29,53 @@ pub(crate) enum Parcel {
     Str(Arc<str>),
     Bytes(Arc<[u8]>),
     Char(char),
-    List(Vec<Parcel>),
-    Map(Vec<(Parcel, Parcel)>),
-    Set(Vec<Parcel>),
-    Tuple(Vec<Parcel>),
-    Entry(Box<(Parcel, Parcel)>),
-    Data(usize, Vec<Parcel>),
-    Enum(usize, usize, Vec<Parcel>),
-    Distinct(usize, Box<Parcel>),
+    List(Vec<Parcel<'a>>),
+    Map(Vec<(Parcel<'a>, Parcel<'a>)>),
+    Set(Vec<Parcel<'a>>),
+    Tuple(Vec<Parcel<'a>>),
+    Entry(Box<(Parcel<'a>, Parcel<'a>)>),
+    Data(usize, Vec<Parcel<'a>>),
+    Enum(usize, usize, Vec<Parcel<'a>>),
+    Distinct(usize, Box<Parcel<'a>>),
     Id(usize, u64),
-    Sender(Arc<SenderEnd>),
-    Receiver(Arc<ReceiverEnd>),
+    Sender(Arc<SenderEnd<'a>>),
+    Receiver(Arc<ReceiverEnd<'a>>),
+    Closure(Box<PackedClosure<'a>>),
+    /// A declared function.
+    Function(usize),
 }
 
-impl Parcel {
+/// The code of a closure, which tasks share, and copies of what it uses.
+#[derive(Clone)]
+pub(crate) struct PackedClosure<'a> {
+    params: &'a [Name],
+    body: &'a Body,
+    used: &'a Captures,
+    vars: Vec<(&'a str, Parcel<'a>)>,
+    this: Option<Parcel<'a>>,
+}
+
+impl<'a> PackedClosure<'a> {
+    pub fn pack(params: &'a [Name], body: &'a Body, used: &'a Captures, env: &Env<'a>) -> Option<Self> {
+        let pack = |name: &'a String| {
+            let (_, slot) = env.vars.iter().rev().find(|(n, _)| n == name)?;
+            Some((name.as_str(), Parcel::pack(&slot.borrow())?))
+        };
+        let this = if used.this { Some(Parcel::pack(env.this.as_ref()?)?) } else { None };
+        Some(PackedClosure { params, body, used, vars: used.names.iter().map(pack).collect::<Option<_>>()?, this })
+    }
+
+    pub fn unpack(&self) -> Value<'a> {
+        let vars = self.vars.iter().map(|(name, parcel)| (*name, Slot::new(parcel.unpack().into()))).collect();
+        let env = Env { vars, this: self.this.as_ref().map(Parcel::unpack) };
+        Value::Func(Rc::new(Func::Closure { params: self.params, body: self.body, used: Some(self.used), env }))
+    }
+}
+
+impl<'a> Parcel<'a> {
     /// `None` for what belongs to one task. The checker has ruled that out.
-    pub fn pack(value: &Value) -> Option<Parcel> {
-        let all = |items: &[Value]| items.iter().map(Parcel::pack).collect::<Option<Vec<_>>>();
+    pub fn pack(value: &Value<'a>) -> Option<Parcel<'a>> {
+        let all = |items: &[Value<'a>]| items.iter().map(Parcel::pack).collect::<Option<Vec<_>>>();
         Some(match value {
             Value::Void => Parcel::Void,
             Value::None => Parcel::None,
@@ -67,12 +99,17 @@ impl Parcel {
             Value::Id(ty, id) => Parcel::Id(*ty, *id),
             Value::Sender(end) => Parcel::Sender(end.clone()),
             Value::Receiver(end) => Parcel::Receiver(end.clone()),
-            Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) => return None,
+            Value::Func(func) => match &**func {
+                Func::Closure { params, body, used: Some(used), env } => Parcel::Closure(Box::new(PackedClosure::pack(params, body, used, env)?)),
+                Func::Declared(id, None) => Parcel::Function(*id),
+                _ => return None,
+            },
+            Value::Entity(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) => return None,
         })
     }
 
-    pub fn unpack<'a>(&self) -> Value<'a> {
-        let all = |items: &[Parcel]| parts(items.iter().map(Parcel::unpack).collect());
+    pub fn unpack(&self) -> Value<'a> {
+        let all = |items: &[Parcel<'a>]| parts(items.iter().map(Parcel::unpack).collect());
         match self {
             Parcel::Void => Value::Void,
             Parcel::None => Value::None,
@@ -102,6 +139,8 @@ impl Parcel {
             Parcel::Id(ty, id) => Value::Id(*ty, *id),
             Parcel::Sender(end) => Value::Sender(end.clone()),
             Parcel::Receiver(end) => Value::Receiver(end.clone()),
+            Parcel::Closure(closure) => closure.unpack(),
+            Parcel::Function(id) => Value::Func(Rc::new(Func::Declared(*id, None))),
         }
     }
 }
@@ -269,10 +308,10 @@ impl Hub {
 }
 
 /// How a task ended.
-pub(crate) enum Outcome {
-    Done(Parcel),
+pub(crate) enum Outcome<'a> {
+    Done(Parcel<'a>),
     /// With an error, and where it was started.
-    Failed(Parcel, Span),
+    Failed(Parcel<'a>, Span),
     /// A task on the same thread keeps its result or error there. The second value says whether it is an error.
     Kept(bool),
     Cancelled,
@@ -281,39 +320,39 @@ pub(crate) enum Outcome {
 }
 
 /// A task that was started.
-pub(crate) struct Task {
-    scope: Arc<Scope>,
+pub(crate) struct Task<'a> {
+    scope: Arc<Scope<'a>>,
     /// It takes turns with the code that started it, on the same thread.
     is_local: bool,
     pub token: Arc<Token>,
-    outcome: Mutex<Option<Arc<Outcome>>>,
+    outcome: Mutex<Option<Arc<Outcome<'a>>>>,
 }
 
 /// A `scope` that is running.
-pub(crate) struct Scope {
+pub(crate) struct Scope<'a> {
     hub: Arc<Hub>,
     /// An error in one task ends them all.
     is_strict: bool,
     pub token: Arc<Token>,
-    inner: Mutex<Inner>,
+    inner: Mutex<Inner<'a>>,
 }
 
 #[derive(Default)]
-struct Inner {
+struct Inner<'a> {
     /// Tasks that are not done, on other threads and on the scope's own.
     open: usize,
     local: usize,
     ended: bool,
     /// The first thing that went wrong.
-    trouble: Option<Arc<Outcome>>,
+    trouble: Option<Arc<Outcome<'a>>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Scope {
-    pub fn new(hub: Arc<Hub>, outer: Arc<Token>, is_strict: bool) -> Arc<Scope> {
+impl<'a> Scope<'a> {
+    pub fn new(hub: Arc<Hub>, outer: Arc<Token>, is_strict: bool) -> Arc<Scope<'a>> {
         Arc::new(Scope { hub, is_strict, token: Token::new(Some(outer)), inner: Mutex::default() })
     }
 
@@ -321,7 +360,10 @@ impl Scope {
     ///
     /// # Safety
     /// Whatever `work` refers to must live until `end` has given something, or `wait_for_threads` has returned.
-    pub unsafe fn start<'w>(self: &Arc<Scope>, work: impl FnOnce(&Arc<Token>) -> Outcome + Send + 'w) -> Option<Arc<Task>> {
+    pub unsafe fn start<'w>(self: &Arc<Scope<'a>>, work: impl FnOnce(&Arc<Token>) -> Outcome<'a> + Send + 'w) -> Option<Arc<Task<'a>>>
+    where
+        'a: 'w,
+    {
         let task = Arc::new(Task { scope: self.clone(), is_local: false, token: Token::new(Some(self.token.clone())), outcome: Mutex::new(None) });
         let own = task.clone();
         let job: Box<dyn FnOnce() + Send + 'w> = Box::new(move || {
@@ -352,7 +394,7 @@ impl Scope {
     }
 
     /// Adds a task that runs on the scope's own thread, or gives `None` if the scope has ended.
-    pub fn start_local(self: &Arc<Scope>) -> Option<Arc<Task>> {
+    pub fn start_local(self: &Arc<Scope<'a>>) -> Option<Arc<Task<'a>>> {
         let _state = self.hub.lock();
         let mut inner = locked(&self.inner);
         if inner.ended {
@@ -363,7 +405,7 @@ impl Scope {
     }
 
     /// Ends the scope if every task is done, and gives what went wrong, if anything did.
-    pub fn end(&self) -> Option<Option<Arc<Outcome>>> {
+    pub fn end(&self) -> Option<Option<Arc<Outcome<'a>>>> {
         let mut inner = locked(&self.inner);
         (inner.open + inner.local == 0).then(|| {
             inner.ended = true;
@@ -397,9 +439,9 @@ impl Scope {
 
 pub(crate) const STUCK: &str = "every task is waiting for another one, so none of them can go on";
 
-impl Task {
+impl<'a> Task<'a> {
     /// Returns whether this is why the scope ends.
-    pub fn finish(&self, outcome: Outcome) -> bool {
+    pub fn finish(&self, outcome: Outcome<'a>) -> bool {
         let outcome = Arc::new(outcome);
         // What is replaced is dropped after the lock is gone.
         let mut _old = None;
@@ -433,39 +475,39 @@ impl Task {
     }
 
     /// How it ended, if it has.
-    pub fn outcome(&self) -> Option<Arc<Outcome>> {
+    pub fn outcome(&self) -> Option<Arc<Outcome<'a>>> {
         locked(&self.outcome).clone()
     }
 }
 
 /// Carries values between tasks, in order.
-pub(crate) struct Channel {
+pub(crate) struct Channel<'a> {
     hub: Arc<Hub>,
     capacity: usize,
-    inner: Mutex<Line>,
+    inner: Mutex<Line<'a>>,
 }
 
-struct Line {
-    waiting: VecDeque<Parcel>,
+struct Line<'a> {
+    waiting: VecDeque<Parcel<'a>>,
     closed: bool,
     has_senders: bool,
     has_receivers: bool,
 }
 
 /// All copies of a sender are one of these. The channel ends once they are gone.
-pub(crate) struct SenderEnd(Arc<Channel>);
-pub(crate) struct ReceiverEnd(Arc<Channel>);
+pub(crate) struct SenderEnd<'a>(Arc<Channel<'a>>);
+pub(crate) struct ReceiverEnd<'a>(Arc<Channel<'a>>);
 
-pub(crate) fn channel(hub: Arc<Hub>, capacity: usize) -> (Arc<SenderEnd>, Arc<ReceiverEnd>) {
+pub(crate) fn channel<'a>(hub: Arc<Hub>, capacity: usize) -> (Arc<SenderEnd<'a>>, Arc<ReceiverEnd<'a>>) {
     let line = Line { waiting: VecDeque::new(), closed: false, has_senders: true, has_receivers: true };
     let channel = Arc::new(Channel { hub, capacity, inner: Mutex::new(line) });
     (Arc::new(SenderEnd(channel.clone())), Arc::new(ReceiverEnd(channel)))
 }
 
-impl SenderEnd {
+impl<'a> SenderEnd<'a> {
     /// Sends the value if there is room. Gives `false` if the channel is closed. The value stays with the caller if nobody
     /// can receive it any more. Only for use in `Hub::look`, like `receive`.
-    pub fn send(&self, parcel: &mut Option<Parcel>) -> Option<bool> {
+    pub fn send(&self, parcel: &mut Option<Parcel<'a>>) -> Option<bool> {
         let mut line = locked(&self.0.inner);
         if line.closed {
             return Some(false);
@@ -483,22 +525,22 @@ impl SenderEnd {
     }
 }
 
-impl ReceiverEnd {
+impl<'a> ReceiverEnd<'a> {
     /// Takes the next value, if there is one. Gives `Some(None)` if there will be no more.
-    pub fn receive(&self) -> Option<Option<Parcel>> {
+    pub fn receive(&self) -> Option<Option<Parcel<'a>>> {
         let mut line = locked(&self.0.inner);
         let next = line.waiting.pop_front();
         if next.is_none() && !line.closed && line.has_senders { None } else { Some(next) }
     }
 }
 
-impl Drop for SenderEnd {
+impl Drop for SenderEnd<'_> {
     fn drop(&mut self) {
         self.0.hub.update(|| locked(&self.0.inner).has_senders = false);
     }
 }
 
-impl Drop for ReceiverEnd {
+impl Drop for ReceiverEnd<'_> {
     fn drop(&mut self) {
         // What is left is dropped after the lock is gone, because it may hold other ends.
         let _left = self.0.hub.update(|| {

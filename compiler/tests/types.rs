@@ -289,6 +289,8 @@ fn match_covers_every_case() {
 fn collections_and_type_parameters() {
     accepts(&[
         "Map<Int, String[]> f(String[] a) => a.group_by(s => s.length)",
+        // The `U` of `map` is not the one of `f`.
+        "U[] f<T, U>(T[] a, (T) => U g) {\n U[]! all = a.map(x => g(x))\n return all.map(u => u)\n}\nprint(\"{f([1], n => n + 1)}\")",
         "Int f(Int[] a) => a.filter(x => x > 1).map(x => x * 2).sum()",
         "func f(Int[] a) {\n var! (big, small) = a.partition(x => x > 1)\n return big.length - small.length\n}",
         "T f<T>(T x) => x\nprint(\"{f(1) + 1}\")",

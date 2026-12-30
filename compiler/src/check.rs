@@ -147,6 +147,8 @@ pub(crate) enum Bound {
     Eq,
     Hash,
     Ord,
+    /// Can go to a parallel task.
+    Sendable,
     Trait(usize),
 }
 
@@ -297,6 +299,8 @@ struct Local {
     sent: Option<Span>,
     /// Whether it changes after its declaration.
     assigned: bool,
+    /// If it starts as a function that the checker knows: whether that can go to a parallel task.
+    carried: Option<parallel::Carried>,
 }
 
 /// Collects what `return` and `try` do in the function or closure being checked.
@@ -382,6 +386,10 @@ struct Checker<'a> {
     /// Stores that the program opens from a file.
     opened: HashSet<usize>,
     captures: HashMap<Span, Captures>,
+    /// What is known about each closure that has been checked.
+    carried: HashMap<Span, parallel::Carried>,
+    /// Why a function that should be `sendable` is not.
+    stuck: HashMap<Span, String>,
     has_window: bool,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
@@ -422,6 +430,8 @@ impl<'a> Checker<'a> {
             upgrades: HashMap::new(),
             opened: HashSet::new(),
             captures: HashMap::new(),
+            carried: HashMap::new(),
+            stuck: HashMap::new(),
             has_window: false,
             saved_names: HashMap::new(),
             body: Body::default(),
@@ -692,7 +702,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord", "Sendable"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1127,7 +1137,8 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Optional(inner) => self.resolve(inner).optional(),
             TypeKind::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| self.resolve(t)).collect()),
-            TypeKind::Function { params, result, fails } => Ty::Func {
+            TypeKind::Function { sendable, params, result, fails } => Ty::Func {
+                sendable: *sendable,
                 params: params.iter().map(|t| self.resolve(t)).collect(),
                 result: Box::new(match &**result {
                     ResultType::Type(t) => self.resolve(t),
@@ -1267,6 +1278,7 @@ impl<'a> Checker<'a> {
                 "Eq" => return Some(Bound::Eq),
                 "Hash" => return Some(Bound::Hash),
                 "Ord" => return Some(Bound::Ord),
+                "Sendable" => return Some(Bound::Sendable),
                 _ => {}
             }
         }
@@ -1293,13 +1305,14 @@ impl<'a> Checker<'a> {
         }
         if let Ty::Param(name) = ty {
             let bounds = self.body.generics.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice());
-            return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| *b != Bound::Eq && !matches!(b, Bound::Trait(_)))));
+            return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| matches!(b, Bound::Hash | Bound::Ord))));
         }
         match bound {
             Bound::Trait(id) => {
                 *ty == Ty::Named(*id)
                     || self.attached.iter().any(|a| a.ty == *ty && a.traits.iter().any(|(t, _)| t == id))
             }
+            Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char | Ty::Date),
             Bound::Eq | Bound::Hash => {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
@@ -1369,8 +1382,8 @@ impl<'a> Checker<'a> {
             (Ty::Optional(from), Ty::Optional(to)) => self.fits(from, to),
             (_, Ty::Optional(to)) => self.fits(from, to),
             (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.fits(a, b)),
-            (Ty::Func { params: a, result: ra, fails: fa }, Ty::Func { params: b, result: rb, fails: fb }) => {
-                a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
+            (Ty::Func { sendable: sa, params: a, result: ra, fails: fa }, Ty::Func { sendable: sb, params: b, result: rb, fails: fb }) => {
+                (*sa || !sb) && a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
             }
             (Ty::Task(a, fa), Ty::Task(b, fb)) => (**b == Ty::Void || self.fits(a, b)) && fa.iter().all(|f| fb.contains(f)),
             (_, Ty::Named(id)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
@@ -1943,7 +1956,7 @@ impl<'a> Checker<'a> {
         }
         self.body.present.remove(&name.text);
         let used = name.text.starts_with('_') || self.errors.len() > count;
-        self.body.locals.push(Local { name: name.text.clone(), ty, kind, span: name.span, used, sent: None, assigned: false });
+        self.body.locals.push(Local { name: name.text.clone(), ty, kind, span: name.span, used, sent: None, assigned: false, carried: None });
     }
 
     fn close_scope(&mut self, size: usize) {
@@ -2101,7 +2114,7 @@ impl<'a> Checker<'a> {
                 }
                 None => {}
             }
-            return self.declare(&names[0], ty, kind);
+            return self.declare_carried(&names[0], ty, kind, value.as_ref());
         }
         let Some(value) = value else { return };
         let mut ty = self.expr(value, None);
@@ -2116,7 +2129,7 @@ impl<'a> Checker<'a> {
             ty = Ty::Unknown;
         }
         if names.len() == 1 {
-            return self.declare(&names[0], ty, kind);
+            return self.declare_carried(&names[0], ty, kind, Some(value));
         }
         let parts = match &ty {
             Ty::Tuple(parts) if parts.len() == names.len() => parts.clone(),
@@ -2626,6 +2639,13 @@ impl<'a> Checker<'a> {
         } else {
             Diag::new(span, format!("expected `{}`, found `{}`", self.show(expected), self.show(found)))
         };
+        if let (Ty::Func { sendable: false, .. }, Ty::Func { sendable: true, .. }) = (found, expected.present())
+            && let Some(why) = self.stuck.get(&span)
+        {
+            let message = format!("this function cannot go to a parallel task, because {why}");
+            self.errors.push(Diag::new(span, message).help(format!("`{}` is expected here", self.show(expected))));
+            return;
+        }
         self.errors.push(match (found, expected) {
             (Ty::Optional(inner), _) if self.fits(inner, expected) => {
                 diag.help("it may be `none`; add `?? ...` or check it first")
@@ -2754,6 +2774,7 @@ impl<'a> Checker<'a> {
     /// Works out the type of an expression. `expected` guides literals; it is not enforced here.
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.expr_inner(expr, expected);
+        let ty = self.as_sendable(expr, ty, expected);
         if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
@@ -3145,7 +3166,7 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let params = signature.params.into_iter().map(|p| p.ty).collect();
-        Ty::Func { params, result: Box::new(signature.result), fails: signature.fails }
+        Ty::Func { sendable: false, params, result: Box::new(signature.result), fails: signature.fails }
     }
 
     fn calls(&mut self, id: usize, span: Span) {
@@ -3352,6 +3373,7 @@ impl<'a> Checker<'a> {
         let variables: HashSet<String> =
             self.body.locals.iter().filter(|l| l.kind == Kind::Variable).map(|l| l.name.clone()).collect();
         self.body.present.retain(|n| !variables.contains(n));
+        self.open_border(false);
         let (result, fails) = self.separate(|c| {
             c.scoped(|c| {
                 for (i, name) in params.iter().enumerate() {
@@ -3361,6 +3383,7 @@ impl<'a> Checker<'a> {
                 c.function_body(body, span)
             })
         });
+        self.close_closure(span);
         self.body.exits = outer_exits;
         self.body.loops = outer_loops;
         self.body.left = outer_left;
@@ -3369,7 +3392,7 @@ impl<'a> Checker<'a> {
         self.body.binding = outer_binding;
         self.body.present = outer_present;
         let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
-        Ty::Func { params, result: Box::new(result), fails }
+        Ty::Func { sendable: false, params, result: Box::new(result), fails }
     }
 
     fn binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr, expected: Option<&Ty>) -> Ty {
@@ -4025,7 +4048,7 @@ impl<'a> Checker<'a> {
 
     /// Calls something that is a value of a function type.
     fn call_value(&mut self, ty: &Ty, args: &[Arg], span: Span, at: Span) -> Ty {
-        let Ty::Func { params, result, fails } = ty else {
+        let Ty::Func { params, result, fails, .. } = ty else {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
             if *ty != Ty::Unknown {
@@ -4231,6 +4254,7 @@ impl<'a> Checker<'a> {
                     let what = match bound {
                         Bound::Ord => "has no order",
                         Bound::Hash => "cannot be a key",
+                        Bound::Sendable => "cannot go to a parallel task",
                         Bound::Eq => "cannot be compared",
                         Bound::Trait(id) => &format!("is not `{}`", self.types[*id].name),
                     };
@@ -4249,6 +4273,7 @@ impl<'a> Checker<'a> {
             Bound::Eq => "Eq".into(),
             Bound::Hash => "Hash".into(),
             Bound::Ord => "Ord".into(),
+            Bound::Sendable => "Sendable".into(),
             Bound::Trait(id) => self.types[*id].name.clone(),
         }
     }
@@ -4271,10 +4296,13 @@ impl<'a> Checker<'a> {
         }
         // Closures still need their parameter types; other values are read on their own.
         // `?` marks the open ones, so they are not confused with the caller's own type parameters.
-        let marks = open.iter().map(|name| (name.to_string(), Ty::Param(format!("?{name}")))).collect();
-        let marked = filled.fill(&marks);
+        // They are filled in together with the known ones, which may mention a parameter of the caller with the same name.
+        let mut marks = known.clone();
+        marks.extend(open.iter().map(|name| (name.to_string(), Ty::Param(format!("?{name}")))));
+        let marked = wanted.fill(&marks);
         let guide = matches!(value.kind, ExprKind::Closure { .. }).then_some(&marked);
         let ty = self.separate(|c| c.expr(value, guide));
+        let ty = self.as_sendable(value, ty, Some(wanted));
         for name in open {
             unify(wanted, &ty, known, name);
         }
@@ -4287,8 +4315,8 @@ impl<'a> Checker<'a> {
 
     fn fits_argument(&self, ty: &Ty, wanted: &Ty, passes_errors: bool) -> bool {
         match (ty, wanted) {
-            (Ty::Func { params, result, .. }, Ty::Func { .. }) if passes_errors => {
-                let quiet = Ty::Func { params: params.clone(), result: result.clone(), fails: Vec::new() };
+            (Ty::Func { sendable, params, result, .. }, Ty::Func { .. }) if passes_errors => {
+                let quiet = Ty::Func { sendable: *sendable, params: params.clone(), result: result.clone(), fails: Vec::new() };
                 self.fits(&quiet, wanted)
             }
             _ => self.fits(ty, wanted),
@@ -4382,9 +4410,10 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Entry(k, v) => format!("Entry<{}, {}>", write_type(k, name), write_type(v, name)),
         Ty::Optional(t) => format!("{}?", write_type(t, name)),
         Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
-        Ty::Func { params, result, fails } => {
+        Ty::Func { sendable, params, result, fails } => {
+            let mark = if *sendable { "sendable " } else { "" };
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
-            format!("({}) => {}{fails}", list(params, ", "), write_type(result, name))
+            format!("{mark}({}) => {}{fails}", list(params, ", "), write_type(result, name))
         }
         Ty::Named(id) => name(*id),
         Ty::Param(param) => param.clone(),

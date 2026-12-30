@@ -31,7 +31,8 @@ pub enum Ty {
     Entry(Box<Ty>, Box<Ty>),
     Optional(Box<Ty>),
     Tuple(Vec<Ty>),
-    Func { params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
+    /// `sendable` if it can go to a parallel task.
+    Func { sendable: bool, params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
     /// A declared type: an index into the checker's list.
     Named(usize),
     /// A type parameter such as `T`.
@@ -100,10 +101,20 @@ impl Ty {
             Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
-            Ty::Func { params, result, fails } => {
+            Ty::Func { params, result, fails, .. } => {
                 params.iter().any(|t| t.any(test)) || result.any(test) || fails.iter().any(|t| t.any(test))
             }
             _ => false,
+        }
+    }
+    /// Like `any`, but does not look at what a function takes and gives.
+    pub fn any_held(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
+        match self {
+            Ty::Func { .. } => test(self),
+            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => test(self) || a.any_held(test),
+            Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
+            Ty::Tuple(all) | Ty::Errors(all) => test(self) || all.iter().any(|t| t.any_held(test)),
+            _ => self.any(test),
         }
     }
     pub fn is_unknown(&self) -> bool {
@@ -125,8 +136,8 @@ impl Ty {
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
             Ty::Tuple(ts) => Ty::Tuple(all(ts)),
             Ty::Errors(ts) => Ty::Errors(all(ts)),
-            Ty::Func { params, result, fails } => {
-                Ty::Func { params: all(params), result: go(result), fails: all(fails) }
+            Ty::Func { sendable, params, result, fails } => {
+                Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: all(fails) }
             }
             _ => self.clone(),
         }

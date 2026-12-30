@@ -132,7 +132,7 @@ fn c_type_inner(types: &[TypeInfo], ty: &Ty, role: Role, open: &mut Vec<usize>) 
         Ty::Unknown => Kind::Void,
         Ty::Int => return Err("C's `int` is `Int32`; write `Int64` if the C type has 64 bits".into()),
         Ty::Named(id) => structure(types, *id, open)?,
-        Ty::Func { params, result, fails } => {
+        Ty::Func { params, result, fails, .. } => {
             if !fails.is_empty() {
                 return Err("C cannot handle errors; catch them in the function".into());
             }

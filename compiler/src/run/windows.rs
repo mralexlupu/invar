@@ -38,7 +38,7 @@ pub(super) struct Window<'a> {
     link: Link,
     is_open: bool,
     /// The handlers that run, and what `ui.start` started, while the window is open.
-    scopes: Option<(Arc<Scope>, Arc<Scope>)>,
+    scopes: Option<(Arc<Scope<'a>>, Arc<Scope<'a>>)>,
     /// What came from the other side and nobody has taken yet.
     events: VecDeque<Event>,
     failed: Option<String>,
@@ -293,7 +293,7 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// Gives a handler a moment, or as long as it takes if it asks the user something.
-    fn wait_for_handler(&mut self, task: &Task) {
+    fn wait_for_handler(&mut self, task: &Task<'a>) {
         let until = Instant::now() + PATIENCE;
         // If this is cancelled, the window finds out next.
         let _ = self.wait(Wait::User, |m| {
@@ -322,7 +322,7 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// Whether the tasks of this scope belong to the window, which shows their errors.
-    pub(super) fn is_window_scope(&self, scope: &Arc<Scope>) -> bool {
+    pub(super) fn is_window_scope(&self, scope: &Arc<Scope<'a>>) -> bool {
         self.window.scopes.as_ref().is_some_and(|(handlers, tasks)| Arc::ptr_eq(handlers, scope) || Arc::ptr_eq(tasks, scope))
     }
 
@@ -345,7 +345,7 @@ impl<'a> Machine<'a, '_> {
     // ------------------------------------------------------------ Events
 
     /// Gives the task that runs the handler, if there is one.
-    fn handle(&mut self, event: Event) -> Eval<'a, Option<Arc<Task>>> {
+    fn handle(&mut self, event: Event) -> Eval<'a, Option<Arc<Task<'a>>>> {
         let (Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _)) = event else { return Ok(None) };
         // The widget may be gone, if an earlier event in the same moment removed it.
         let Some(wire) = self.window.wires.get(&id).cloned() else { return Ok(None) };

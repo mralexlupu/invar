@@ -153,7 +153,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
   `pub` and recursive functions must state them.
 - Function bodies use `return`. A single expression can be written `Int double(Int x) => x * 2`.
 - `x => expr` and `(a, b) => { ... }` are closures. Their type is written `(Int, Int) => Int`. A function's name
-  without parentheses is a function value.
+  without parentheses is a function value. `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
 - Arguments are positional or labelled. After the first labelled argument, all must be labelled.
 - `if` and `match` can be used as values; each branch's value is its last expression.
 - `for item in items { ... }` and `while condition { ... }` are the loops.
@@ -317,6 +317,11 @@ store Books version 3 {
   - `s.spawn(f)` runs in parallel in a new domain. Its captures and result must be **sendable**.
 - Sendable: numbers, strings, `data`, enums and collections whose parts are all sendable, closures whose captures are,
   and channel ends, `Mutex` and `Atomic`. Entities, stores and buffers are not.
+- A function type does not show what a closure captured, so parameters, fields, results and channels that carry functions
+  to other tasks mark the type: `sendable (T) => U work`. The compiler checks the captures where the closure is given.
+  A local that starts as a closure or a function's name needs no mark. A `sendable` function fits where an unmarked one
+  is expected.
+- A type parameter whose values go to other tasks is marked `T: Sendable`.
 - `s.spawn` may capture a local only if it is never reassigned. It does not need `!`.
 - `task.join()` waits for a task and gives its result. It fails with the task's own errors, so it needs `try` or `catch`.
   In a scope, a failed task also cancels the code that waits for it, so to go on after an error, handle it inside the

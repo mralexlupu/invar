@@ -925,12 +925,15 @@ impl Parser {
 
     fn type_inner(&mut self) -> Parsed<Type> {
         let start = self.span();
+        let sendable = self.ahead_is(1, "(") && self.eat_word("sendable");
         let kind = if self.eat("(") {
             let mut parts = self.list(")", Self::ty)?;
             if self.eat("=>") {
                 let result =
                     if self.eat_word("void") { ResultType::Void } else { ResultType::Type(self.ty()?) };
-                TypeKind::Function { params: parts, result: Box::new(result), fails: self.fails()? }
+                TypeKind::Function { sendable, params: parts, result: Box::new(result), fails: self.fails()? }
+            } else if sendable {
+                return Err(self.expected("`=>`, because only functions are marked `sendable`"));
             } else if parts.len() == 1 {
                 parts.remove(0).kind
             } else if parts.is_empty() {

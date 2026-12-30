@@ -2,14 +2,29 @@
 
 use super::*;
 
-/// A closure that runs as a parallel task.
+/// A closure that is being checked.
 pub(super) struct Border {
+    /// Whether it runs as a parallel task.
+    is_task: bool,
     /// Names before this place in the list belong to the code around it.
     size: usize,
     /// The names from there that it uses, and where it first does.
     names: Vec<(String, Span)>,
     this: Option<Span>,
+    /// A variable from there that it changes.
+    changes: Option<String>,
 }
+
+/// Whether a function can go to a parallel task.
+#[derive(Clone)]
+pub(super) struct Carried {
+    /// Why not, if so.
+    problem: Option<String>,
+    /// The names that go with it. They must never change.
+    locals: Vec<usize>,
+}
+
+const ANY_FUNCTION: &str = "a function may use anything unless its type is marked `sendable`";
 
 const COPY: &str = "copy what the task needs, such as fields or an `id`, into constants first";
 
@@ -40,14 +55,14 @@ impl Checker<'_> {
     }
 
     /// Why a value of this type cannot go to another task, if it cannot.
-    fn unsendable(&self, ty: &Ty, open: &mut Vec<usize>) -> Option<String> {
+    pub(super) fn unsendable(&self, ty: &Ty, open: &mut Vec<usize>) -> Option<String> {
         let mut named = Vec::new();
         let mut problem = None;
-        ty.any(&mut |t| {
+        ty.any_held(&mut |t| {
             match t {
                 Ty::Named(id) => named.push(*id),
-                Ty::Func { .. } => problem = Some("a function may use anything".to_string()),
-                Ty::Param(name) => problem = Some(format!("`{name}` can be any type")),
+                Ty::Func { sendable, .. } if !sendable => problem = Some(ANY_FUNCTION.to_string()),
+                Ty::Param(name) if !self.satisfies(t, &Bound::Sendable) => problem = Some(format!("`{name}` can be any type unless it is marked `{name}: Sendable`")),
                 Ty::Pointer => problem = Some("only C knows what a `Pointer` leads to".into()),
                 Ty::Task(..) | Ty::Scope => problem = Some("a task belongs to the scope that started it".into()),
                 _ => {}
@@ -129,7 +144,7 @@ impl Checker<'_> {
         };
         let ty = match &value.kind {
             ExprKind::Closure { params, body } if params.is_empty() => {
-                self.body.borders.push(Border { size: self.body.locals.len(), names: Vec::new(), this: None });
+                self.open_border(true);
                 let ty = self.separate(|c| c.closure(params, body, None, value.span));
                 let border = self.body.borders.pop().expect("added above");
                 self.close_border(border, value.span);
@@ -144,22 +159,46 @@ impl Checker<'_> {
                 ty
             }
             _ => {
-                self.separate(|c| c.expr(value, Some(&Ty::Unknown)));
+                let count = self.errors.len();
+                let ty = self.separate(|c| c.expr(value, Some(&Ty::Unknown)));
+                if matches!(ty, Ty::Func { .. }) {
+                    return self.spawned_value(value, ty, &scope_name, &form);
+                }
+                if ty == Ty::Unknown && self.errors.len() > count {
+                    return Ty::Unknown;
+                }
                 self.error_help(value.span, "`spawn` takes one closure without parameters", form);
                 return Ty::Unknown;
             }
         };
-        let Ty::Func { params, result, fails } = ty else { return Ty::Unknown };
+        self.spawned(ty, value.span, &scope_name, &form)
+    }
+
+    /// `s.spawn(work)`, where `work` holds a function.
+    fn spawned_value(&mut self, value: &Expr, ty: Ty, scope_name: &str, form: &str) -> Ty {
+        let wanted = Ty::Func { sendable: true, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+        let ty = self.as_sendable(value, ty, Some(&wanted));
+        if let Ty::Func { sendable: false, .. } = ty {
+            let why = self.stuck.get(&value.span).cloned().unwrap_or_else(|| ANY_FUNCTION.into());
+            self.error(value.span, format!("this function cannot go to a parallel task, because {why}"));
+            return Ty::Unknown;
+        }
+        self.spawned(ty, value.span, scope_name, form)
+    }
+
+    /// The task that runs a function of this type.
+    fn spawned(&mut self, ty: Ty, span: Span, scope_name: &str, form: &str) -> Ty {
+        let Ty::Func { params, result, fails, .. } = ty else { return Ty::Unknown };
         if !params.is_empty() {
-            self.error_help(value.span, "`spawn` takes one closure without parameters", form);
+            self.error_help(span, "`spawn` takes one closure without parameters", form);
             return Ty::Unknown;
         }
         let result = if *result == Ty::Never { Ty::Void } else { *result };
-        self.must_be_sendable(&result, "the result of this task cannot leave it", value.span);
+        self.must_be_sendable(&result, "the result of this task cannot leave it", span);
         for fail in &fails {
-            self.must_be_sendable(fail, "an error of this task cannot leave it", value.span);
+            self.must_be_sendable(fail, "an error of this task cannot leave it", span);
         }
-        self.scope_fails(&scope_name, &fails);
+        self.scope_fails(scope_name, &fails);
         Ty::Task(Box::new(result), fails)
     }
 
@@ -181,13 +220,13 @@ impl Checker<'_> {
             self.error_help(span, message, form);
             return Ty::Unknown;
         };
-        let function = Ty::Func { params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+        let function = Ty::Func { sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
         // Only the number of parameters is known, so a closure gets nothing else to go by.
         let expected = matches!(&value.kind, ExprKind::Closure { params, .. } if !params.is_empty()).then_some(&function);
         let count = self.errors.len();
         match self.separate(|c| c.expr(value, expected)) {
             Ty::Unknown => Ty::Unknown,
-            Ty::Func { params, result, fails } if params.is_empty() => {
+            Ty::Func { params, result, fails, .. } if params.is_empty() => {
                 Ty::Task(Box::new(if *result == Ty::Never { Ty::Void } else { *result }), fails)
             }
             _ => {
@@ -203,6 +242,13 @@ impl Checker<'_> {
     fn close_border(&mut self, border: Border, span: Span) {
         for (name, place) in &border.names {
             if let Some(index) = self.local(name) {
+                if let Some(carried) = self.body.locals[index].carried.clone() {
+                    if let Some(why) = &carried.problem {
+                        self.error_help(*place, format!("`{name}` cannot go to a parallel task, because {why}"), COPY);
+                    }
+                    self.send_locals(&carried, *place);
+                    continue;
+                }
                 let ty = self.body.locals[index].ty.clone();
                 self.must_be_sendable(&ty, &format!("`{name}` cannot go to a parallel task"), *place);
             }
@@ -214,10 +260,92 @@ impl Checker<'_> {
         self.captures.insert(span, Captures { names, this: border.this.is_some() });
     }
 
+    pub(super) fn open_border(&mut self, is_task: bool) {
+        self.body.borders.push(Border { is_task, size: self.body.locals.len(), names: Vec::new(), this: None, changes: None });
+    }
+
+    /// Notes what a closure uses from around it, and whether that can go to a parallel task.
+    pub(super) fn close_closure(&mut self, span: Span) {
+        let border = self.body.borders.pop().expect("opened before");
+        let mut problem = border.changes.map(|name| format!("it changes `{name}`, which is outside it"));
+        let mut locals = Vec::new();
+        for (name, _) in &border.names {
+            let Some(index) = self.local(name) else { continue };
+            locals.push(index);
+            let local = &self.body.locals[index];
+            let why = match &local.carried {
+                Some(carried) => carried.problem.clone(),
+                None => self.unsendable(&local.ty, &mut Vec::new()),
+            };
+            problem = problem.or_else(|| why.map(|why| format!("it uses `{name}`, and {why}")));
+        }
+        if let (Some(_), Some(this)) = (border.this, &self.body.this) {
+            problem = problem.or_else(|| self.unsendable(this, &mut Vec::new()).map(|why| format!("it uses `self`, and {why}")));
+        }
+        let names = border.names.into_iter().map(|(name, _)| name).collect();
+        self.captures.insert(span, Captures { names, this: border.this.is_some() });
+        self.carried.insert(span, Carried { problem, locals });
+    }
+
+    /// What is known about the function that an expression gives, if it is a closure or names one.
+    fn carried_by(&self, expr: &Expr) -> Option<Carried> {
+        match &expr.kind {
+            ExprKind::Closure { .. } => self.carried.get(&expr.span).cloned(),
+            ExprKind::Name(name) => match self.local(name) {
+                Some(index) => {
+                    let mut carried = self.body.locals[index].carried.clone()?;
+                    carried.locals.push(index);
+                    Some(carried)
+                }
+                None => match self.globals.get(&expr.span) {
+                    Some(Global::Function(id)) if self.functions[*id].foreign.is_none() => Some(Carried { problem: None, locals: Vec::new() }),
+                    _ => None,
+                },
+            },
+            _ => None,
+        }
+    }
+
+    /// Declares a name, and remembers what is known about the function that it starts with.
+    pub(super) fn declare_carried(&mut self, name: &Name, ty: Ty, kind: Kind, value: Option<&Expr>) {
+        let is_plain = matches!(ty.present(), Ty::Func { sendable: false, .. });
+        let carried = value.filter(|_| is_plain).and_then(|v| self.carried_by(v));
+        self.declare(name, ty, kind);
+        self.body.locals.last_mut().expect("just declared").carried = carried;
+    }
+
+    /// The type of a function where a `sendable` one is expected: marked if it can go to a parallel task.
+    pub(super) fn as_sendable(&mut self, expr: &Expr, ty: Ty, expected: Option<&Ty>) -> Ty {
+        let Some(Ty::Func { sendable: true, .. }) = expected.map(Ty::present) else { return ty };
+        let Ty::Func { sendable: false, params, result, fails } = ty else { return ty };
+        let carried = self.carried_by(expr);
+        let problem = carried.as_ref().map_or(Some(ANY_FUNCTION.to_string()), |c| c.problem.clone());
+        let sendable = problem.is_none();
+        match problem {
+            Some(why) => {
+                self.stuck.insert(expr.span, why);
+            }
+            None => self.send_locals(&carried.expect("known to be sendable"), expr.span),
+        }
+        Ty::Func { sendable, params, result, fails }
+    }
+
+    /// These names go to a parallel task, so they may not change.
+    fn send_locals(&mut self, carried: &Carried, span: Span) {
+        for &index in &carried.locals {
+            self.body.locals[index].sent.get_or_insert(span);
+            if let Some(inner) = self.body.locals[index].carried.clone() {
+                self.send_locals(&inner, span);
+            }
+        }
+    }
+
     pub(super) fn uses_local(&mut self, index: usize, span: Span) {
         let local = &mut self.body.locals[index];
         for border in self.body.borders.iter_mut().filter(|b| index < b.size) {
-            local.sent.get_or_insert(span);
+            if border.is_task {
+                local.sent.get_or_insert(span);
+            }
             if !border.names.iter().any(|(n, _)| *n == local.name) {
                 border.names.push((local.name.clone(), span));
             }
@@ -231,7 +359,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn changes_local(&mut self, index: usize, span: Span) {
-        if self.body.borders.iter().any(|b| index < b.size) {
+        let name = &self.body.locals[index].name;
+        for border in self.body.borders.iter_mut().filter(|b| index < b.size) {
+            border.changes.get_or_insert_with(|| name.clone());
+        }
+        if self.body.borders.iter().any(|b| b.is_task && index < b.size) {
             let message = format!("a parallel task cannot change `{}`, which is outside it", self.body.locals[index].name);
             self.error_help(span, message, "return the new value from the task, or send it through a channel");
         } else {

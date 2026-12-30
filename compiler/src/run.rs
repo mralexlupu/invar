@@ -10,7 +10,7 @@ mod upgrades;
 mod windows;
 
 use crate::ast::*;
-use crate::check::{Global, Program, Target, TypeKindInfo, library};
+use crate::check::{Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -743,7 +743,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 result => result?,
             },
-            ExprKind::Closure { params, body } => self.closure(params, body, env.clone()),
+            ExprKind::Closure { params, body } => self.closure(params, body, self.program.captures.get(&span), env.clone()),
             ExprKind::If { condition, then, otherwise } => {
                 if self.expr(condition, env)?.is_true() {
                     self.block(then, env)?
@@ -1335,7 +1335,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     pub fn call_value(&mut self, function: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
         let Value::Func(function) = function else { return unsupported(span, "this call") };
         match &**function {
-            Func::Closure { params, body, env } => {
+            Func::Closure { params, body, env, .. } => {
                 self.guard_stack(span)?;
                 let mut env = env.clone();
                 for (name, value) in params.iter().zip(args) {

@@ -277,7 +277,7 @@ fn only_values_cross() {
         (format!("{entity} func go() {{ scope s {{ s.spawn(() => print(\"{{n}}\")) }} }}\n}}"), "`self` cannot go to a parallel task"),
         (format!("{entity}}}\nvar! (_a, _b) = channel<Counter>(capacity: 1)"), "this cannot go through a channel"),
         (format!("{entity}}}\nfunc f(Sender<Counter> _s) {{}}"), "this cannot go through a channel"),
-        ("var! f = () => 1\nscope s { s.spawn(() => f()) }".into(), "a function may use anything"),
+        ("void run(() => Int f) { scope s { s.spawn(() => { _ = f() }) } }".into(), "a function may use anything unless its type is marked `sendable`"),
         ("func go<T>(T x) { scope s { s.spawn(() => { _ = x }) } }".into(), "`T` can be any type"),
         ("scope s { s.spawn(() => { s.spawn(() => 1) }) }".into(), "`s` cannot go to a parallel task"),
         ("var n = 0\nscope s { s.spawn(() => print(\"{n}\")) }\nn = 1".into(), "`n` changes, so a parallel task cannot use it"),
@@ -285,6 +285,63 @@ fn only_values_cross() {
         ("var l = [1]\nscope s { s.spawn(() => { l[0] = 1 }) }\nprint(\"{l}\")".into(), "a parallel task cannot change `l`"),
     ] {
         rejects(&source, expected);
+    }
+}
+
+const EACH: &str = "U[] each<T: Sendable, U: Sendable>(T[] items, sendable (T) => U work) {
+    scope s {
+        var! tasks = items.map(item => s.spawn(() => work(item)))
+        return tasks.map(t => t.join())
+    }
+}
+";
+
+#[test]
+fn closures_cross_with_what_they_use() {
+    for (source, expected) in [
+        // Passed on through a parameter, by name and as a closure.
+        ("Int double(Int n) => n * 2\nInt! k = 3\nprint(\"{each([1, 2, 3], n => n * k)} {each([4, 5], double)}\")", "[3, 6, 9] [8, 10]"),
+        // Held in a constant, and used by another closure.
+        ("Int! k = 3\n(Int) => Int! scale = n => n * k\n(Int) => Int! more = n => scale(n) + 1\nscope s { print(\"{s.spawn(() => more(2)).join()}\") }\nprint(\"{each([1], more)}\")", "7\n[4]"),
+        ("sendable () => Int! f = () => 5\nvar! g = () => 6\nscope s { print(\"{s.spawn(f).join()} {s.spawn(g).join()}\") }", "5 6"),
+        // In fields, lists, results and channels.
+        ("data Job(String name, sendable (Int) => Int work)\nInt! k = 10\nJob[]! jobs = [Job(\"a\", n => n + k), Job(\"b\", n => n * k)]\n\
+          scope s { print(\"{jobs.map(j => s.spawn(() => (j.work)(2))).map(t => t.join())}\") }", "[12, 20]"),
+        ("var! (jobs, inbox) = channel<sendable () => Int>(capacity: 4)\nscope s {\n var! t = s.spawn(() => {\n var sum = 0\n for job in inbox { sum += job() }\n return sum\n })\n\
+          for i in [1, 2, 3] { jobs.send(() => i * i) }\n jobs.close()\n print(\"{t.join()}\")\n}", "14"),
+        ("scope s {\n var! t = s.spawn(() => {\n Int! k = 4\n sendable (Int) => Int! f = n => n + k\n return f\n })\n var! f = t.join()\n print(\"{f(1)}\")\n}", "5"),
+        // It may take what cannot cross itself, because each task makes its own.
+        ("entity Counter { Int n\n void add() { n += 1 } }\nsendable (Counter) => Int! f = c => { c.add()\n return c.n }\nscope s { print(\"{s.spawn(() => f(Counter())).join()}\") }", "1"),
+        ("data P(Int x) {\n sendable () => Int adder() { return () => x + 1 }\n}\nscope s { print(\"{s.spawn(P(2).adder()).join()}\") }", "3"),
+        // A marked function fits where an unmarked one is wanted.
+        ("Int twice((Int) => Int f) => f(f(1))\nsendable (Int) => Int! f = n => n + 1\nprint(\"{twice(f)}\")", "3"),
+        // `sendable` is still a name.
+        ("Int sendable(Int n) => n\nprint(\"{sendable(2)}\")", "2"),
+    ] {
+        prints(&format!("{EACH}{source}\n_ = each([1], n => n)"), expected);
+    }
+}
+
+#[test]
+fn closures_that_use_shared_things_stay() {
+    let counter = "entity Counter {\n Int n\n void add() { n += 1 }\n}\nvar! c = Counter()\n";
+    for (source, expected) in [
+        (format!("{counter}_ = each([1], n => n + c.n)"), "this function cannot go to a parallel task, because it uses `c`, and `Counter` is an entity"),
+        (format!("{counter}() => Int! f = () => c.n\n() => Int! g = () => f()\nscope s {{ s.spawn(() => {{ _ = g() }}) }}"), "`g` cannot go to a parallel task, because it uses `f`"),
+        (format!("{counter}() => Int! f = () => c.n\nscope s {{ s.spawn(f) }}"), "because it uses `c`"),
+        (format!("{counter}sendable () => Int! _f = () => c.n"), "it uses `c`"),
+        ("var n = 0\n_ = each([1], x => { n += x\n return x })\nprint(\"{n}\")".into(), "it changes `n`, which is outside it"),
+        ("var n = 0\n_ = each([1], x => x + n)\nn = 1".into(), "`n` changes, so a parallel task cannot use it"),
+        ("var n = 0\n() => Int! f = () => n\nscope s { s.spawn(f) }\nn = 1".into(), "`n` changes, so a parallel task cannot use it"),
+        ("Int! k = 1\n(Int) => Int f = n => n + k\n_ = each([1], f)\nf = n => n".into(), "`f` changes"),
+        ("void go((Int) => Int f) { _ = each([1], f) }".into(), "marked `sendable`"),
+        ("void go<T>(T[] all) { _ = each(all, x => 1) }".into(), "`each` needs `T: Sendable`"),
+        (format!("{counter}_ = each([c], x => 1)"), "`each` needs `T: Sendable`"),
+        ("void f(sendable (Int) _x) { }".into(), "only functions are marked"),
+    ] {
+        let source = format!("{EACH}{source}\n");
+        let report = invar::check(&source);
+        assert!(report.errors.iter().any(|d| d.message.contains(expected)), "{source}\nexpected: {expected}\nfound: {:?}", report.errors);
     }
 }
 

@@ -201,7 +201,8 @@ pub enum TypeKind {
     List(Box<Type>),
     Optional(Box<Type>),
     Tuple(Vec<Type>),
-    Function { params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
+    /// `sendable` says that it can go to a parallel task.
+    Function { sendable: bool, params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

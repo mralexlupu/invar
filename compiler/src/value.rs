@@ -1,7 +1,7 @@
 //! Values of a running program.
 
 use crate::ast::{Body, Name};
-use crate::check::{FunctionInfo, Program, TypeKindInfo};
+use crate::check::{Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::tasks::{ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
@@ -42,15 +42,15 @@ pub(crate) enum Value<'a> {
     Func(Rc<Func<'a>>),
     /// Never zero.
     Pointer(usize),
-    Scope(Arc<Scope>),
+    Scope(Arc<Scope<'a>>),
     Task(Rc<Started<'a>>),
-    Sender(Arc<SenderEnd>),
-    Receiver(Arc<ReceiverEnd>),
+    Sender(Arc<SenderEnd<'a>>),
+    Receiver(Arc<ReceiverEnd<'a>>),
 }
 
 /// A task, and its result or error if that stayed on this thread.
 pub(crate) struct Started<'a> {
-    pub task: Arc<Task>,
+    pub task: Arc<Task<'a>>,
     pub kept: RefCell<Option<Result<Value<'a>, Value<'a>>>>,
 }
 
@@ -118,7 +118,8 @@ pub(crate) struct Entity<'a> {
 }
 
 pub(crate) enum Func<'a> {
-    Closure { params: &'a [Name], body: &'a Body, env: Env<'a> },
+    /// `used` is what it uses from around it.
+    Closure { params: &'a [Name], body: &'a Body, used: Option<&'a Captures>, env: Env<'a> },
     /// A declared function, and the value it belongs to.
     Declared(usize, Option<Value<'a>>),
     /// A library function, its group, the value it belongs to and its result type.
