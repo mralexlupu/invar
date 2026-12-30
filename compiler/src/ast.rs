@@ -28,7 +28,8 @@ pub enum ItemKind {
     Data(TypeDecl),
     Entity(TypeDecl),
     Enum { name: Name, traits: Vec<Type>, variants: Vec<Variant>, members: Vec<Member> },
-    Store { name: Name, members: Vec<Member> },
+    /// The version is 1 if none is written.
+    Store { name: Name, version: Option<Version>, members: Vec<Member> },
     Trait { name: Name, functions: Vec<Function> },
     Extend { ty: Type, traits: Vec<Type>, members: Vec<Member> },
     Extern { abi: String, functions: Vec<Function> },
@@ -84,6 +85,30 @@ pub enum MemberKind {
     /// `expose person.name, person.email`
     Expose(Vec<Vec<Name>>),
     View(View),
+    /// `upgrade 3 { ... }` in a store: how to make version 3 out of version 2.
+    Upgrade { version: Version, changes: Vec<Change> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Version {
+    pub number: u32,
+    pub span: Span,
+}
+
+/// One line of an upgrade step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// `Customer`, `Customer.mail` or `Shape.Circle.size`
+    pub path: Vec<Name>,
+    pub kind: ChangeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChangeKind {
+    Rename(Name),
+    Drop,
+    Set(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -375,7 +375,8 @@ impl Parser {
         if self.is_soft("store") {
             self.advance();
             let name = self.type_name("a store")?;
-            return Ok(ItemKind::Store { name, members: self.members()? });
+            let version = if self.eat_word("version") { Some(self.version()?) } else { None };
+            return Ok(ItemKind::Store { name, version, members: self.members()? });
         }
         if self.is_soft("trait") {
             self.advance();
@@ -539,6 +540,13 @@ impl Parser {
             };
             return Ok(MemberKind::Action { function, when });
         }
+        if self.is_word("upgrade") && matches!(self.ahead(1).tok, Tok::Int(_)) {
+            self.advance();
+            let version = self.version()?;
+            let open = self.expect("{")?;
+            let changes = self.within(Context::default(), |p| p.entries(open, Self::change));
+            return Ok(MemberKind::Upgrade { version, changes });
+        }
         if self.is_soft("expose") {
             self.advance();
             let mut paths = Vec::new();
@@ -584,6 +592,56 @@ impl Parser {
             return Err(self.missing_value(&name));
         }
         Ok(MemberKind::Field { ty, constant, name, value })
+    }
+
+    fn version(&mut self) -> Parsed<Version> {
+        let number = match &self.token().tok {
+            Tok::Int(text) => text.parse().ok().filter(|n| *n > 0),
+            _ => return Err(self.expected("the number of a version")),
+        };
+        let span = self.advance();
+        let number = number.ok_or_else(|| Diag::new(span, "versions count from 1"))?;
+        Ok(Version { number, span })
+    }
+
+    /// `rename Customer.mail to email`, `drop Customer.fax` or `Invoice.due = old => ...`
+    fn change(&mut self) -> Parsed<Change> {
+        let start = self.span();
+        let is_word = |p: &Self, word: &str| p.is_word(word) && p.name_ahead(1).is_some();
+        let (path, kind) = if is_word(self, "rename") {
+            self.advance();
+            let path = self.saved_path()?;
+            self.expect_word("to")?;
+            (path, ChangeKind::Rename(self.saved_name()?))
+        } else if is_word(self, "drop") {
+            self.advance();
+            (self.saved_path()?, ChangeKind::Drop)
+        } else {
+            if self.word().is_none_or(|w| !w.starts_with(char::is_uppercase)) {
+                return Err(self.expected("`rename`, `drop` or something like `Invoice.due = old => ...`"));
+            }
+            let path = self.saved_path()?;
+            self.expect("=")?;
+            (path, ChangeKind::Set(self.expr()?))
+        };
+        let span = self.since(start);
+        self.end_of_line()?;
+        Ok(Change { path, kind, span })
+    }
+
+    /// The name of a type, field or variant.
+    fn saved_name(&mut self) -> Parsed<Name> {
+        match self.word() {
+            Some(word) if !RESERVED.contains(&word) => Ok(Name { text: word.into(), span: self.advance() }),
+            _ => Err(self.expected("the name of a type, field or variant")),
+        }
+    }
+    fn saved_path(&mut self) -> Parsed<Vec<Name>> {
+        let mut path = vec![self.saved_name()?];
+        while self.eat(".") {
+            path.push(self.saved_name()?);
+        }
+        Ok(path)
     }
 
     fn missing_value(&self, name: &Name) -> Diag {

@@ -45,6 +45,8 @@ pub(crate) struct Batch {
 /// What a file says about itself.
 pub(crate) struct Header {
     pub store: String,
+    /// Which version of the store saved it.
+    pub version: u32,
     /// The types it was saved with, one line for each part.
     pub shape: Vec<String>,
     pub next_id: u64,
@@ -106,6 +108,8 @@ impl File {
         }
         Ok(Some(Header {
             store: info("store")?,
+            // Early files do not say.
+            version: info("version").unwrap_or_else(|_| "1".into()).parse().map_err(|_| "it is damaged")?,
             shape: info("shape")?.lines().map(String::from).collect(),
             next_id: info("next id")?.parse().map_err(|_| "it is damaged")?,
         }))
@@ -148,7 +152,8 @@ impl File {
             }
             change.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {INFO} (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))?;
             let next_id = header.next_id.to_string();
-            let info = [("format", FORMAT), ("store", &header.store), ("shape", &header.shape.join("\n")), ("next id", &next_id)];
+            let version = header.version.to_string();
+            let info = [("format", FORMAT), ("store", &header.store), ("version", &version), ("shape", &header.shape.join("\n")), ("next id", &next_id)];
             for (key, value) in info {
                 change.execute(&format!("INSERT OR REPLACE INTO {INFO} VALUES (?, ?)"), [key, value])?;
             }
@@ -333,7 +338,7 @@ mod tests {
     fn fresh(path: &str) -> File {
         let mut file = File::open(path).unwrap();
         assert!(file.header().unwrap().is_none());
-        let header = Header { store: "Notes".into(), shape: vec!["a".into(), "b".into()], next_id: 1 };
+        let header = Header { store: "Notes".into(), version: 1, shape: vec!["a".into(), "b".into()], next_id: 1 };
         file.rewrite(&header, &[], &[table()], &Batch { ops: vec![], next_id: 1 }).unwrap();
         file
     }

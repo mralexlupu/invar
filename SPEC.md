@@ -230,17 +230,16 @@ entity Invoice(Customer! customer) {
 - `Blob` holds a large file that stays on disk. Reading one suspends and can fail.
 
 ### Upgrading
-Today, `open` makes the automatic changes below, also for fields with an optional type, and refuses a file that needs any
-of the others. An entity type without saved entities can change freely. Versions and upgrade steps come later.
-
-- A store has a version. Releasing a version records the shape of its saved data in a file that is committed with the
-  source. The compiler compares the model with the last recorded shape:
+- A store has a version, which is 1 if none is written. `invar release app.invar` records the shape of its saved data and
+  its rules in `app.versions`, which is committed with the source. Run it for every version that reaches users.
+- A released version never changes: the next change to the model needs `version N + 1`. Until that is released, it can
+  change freely. The compiler compares each version with the one before:
 
 | Change | Result |
 |---|---|
-| New table, new enum variant, or new field with a default | Automatic |
+| New table, new enum variant, or new field with a default or an optional type | Automatic |
 | Field or variant removed or renamed, type changed, required field added | Compile error until an upgrade step covers it |
-| Rule added or changed | Compile error until there is a step, which may be empty: saved data may break the rule |
+| Rule added or changed | Compile error until there is a step, which may be empty: saved data may break the rule. A change in a function that a rule calls is not noticed |
 
 ```
 store Books version 3 {
@@ -252,10 +251,20 @@ store Books version 3 {
 }
 ```
 - `upgrade 3` turns version 2 into version 3. `old` has the recorded shape of version 2, so old types need not stay in
-  the source.
-- `open` upgrades a copy, checks every rule and then replaces the file. If anything fails, the original is unchanged and
-  the error names the entity and the rule.
-- A program cannot open a file saved by a newer version of the store.
+  the source. It has only what was saved: no computed properties and no `many`.
+- `rename` and `drop` use the old names, and also work for types. `X.y = ...` uses the new names, and takes a value or a
+  function of `old`, which must be pure.
+- `Status = old => ...` replaces every value of a `data`, enum or distinct type. `Status.Paused = old => .Open` replaces
+  one variant. Both reach values inside lists, maps and other values.
+- In a step, a type name means the type as it was in the version that the step makes. A type that has not changed since
+  is the one in the source, with its functions. If it changes later, a step that uses those functions stops compiling.
+- If a field with a default was added in one version and removed in a later one, the step that added it must give older
+  files a value, because its default is no longer known.
+- A step cannot create entities, and a store cannot be renamed.
+- `open` runs the steps in memory, checks every rule and then replaces everything in the file at once. If anything
+  fails, the file is unchanged and the error names the entity and the rule.
+- A program cannot open a file saved by a newer version of the store. If a file was saved while a version was still being
+  written, `open` makes the automatic changes and refuses it if it needs any other.
 
 ## 7. Generics and traits
 - `T? largest<T: Ord>(T[] items)`.

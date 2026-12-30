@@ -3,6 +3,7 @@
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
 mod stores;
+mod upgrades;
 mod windows;
 
 use crate::ast::*;
@@ -216,6 +217,11 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.program.type_names.get(name).copied().flatten()
     }
 
+    /// The type that a name stands for at this place.
+    fn type_at(&self, name: &str, span: Span) -> Option<usize> {
+        self.program.places.get(&span).copied().or_else(|| self.type_id(name))
+    }
+
     fn declare(&mut self, item: &'a Item) {
         let (name, header, members): (&Name, &'a [Param], &'a [Member]) = match &item.kind {
             ItemKind::Const { name, value, .. } => {
@@ -235,7 +241,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 return;
             }
             ItemKind::Entity(decl) => (&decl.name, &decl.header, &decl.members),
-            ItemKind::Store { name, members } => (name, &[], members),
+            ItemKind::Store { name, members, .. } => (name, &[], members),
             _ => return,
         };
         let Some(id) = self.type_id(&name.text) else { return };
@@ -837,7 +843,12 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn part(&self, entity: &Entity<'a>, name: &str) -> Option<Part<'a>> {
-        self.shapes.get(&entity.ty)?.parts.get(name).copied()
+        if let Some(shape) = self.shapes.get(&entity.ty) {
+            return shape.parts.get(name).copied();
+        }
+        // An entity of an older version, in an upgrade step.
+        let TypeKindInfo::Entity(info) = &self.program.types[entity.ty].kind else { return None };
+        info.fields.iter().position(|f| f.name == name).map(Part::Field)
     }
 
     /// A field, computed property or function of a value. `library` includes what the library adds to its type.
@@ -1007,7 +1018,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             return Ok(None);
         }
         let list = args.unwrap_or(&[]);
-        if let Some(id) = self.type_id(first) {
+        if let Some(id) = self.type_at(first, object.span) {
             return match &self.program.types[id].kind {
                 TypeKindInfo::Enum(all) => {
                     let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else {
@@ -1075,8 +1086,11 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn build_variant(&mut self, id: usize, variant: usize, args: &'a [Arg], env: &mut Env<'a>) -> Eval<'a> {
-        let fields = self.variants.get(&id).map_or(&[][..], |all| &all[variant].fields);
-        let values = self.header_args(args, fields, env)?;
+        let values = match (self.variants.get(&id), &self.program.types[id].kind) {
+            (Some(all), _) => self.header_args(args, &all[variant].fields, env)?,
+            (None, TypeKindInfo::Enum(all)) => self.plain_args(args, &all[variant].1, env)?,
+            _ => Vec::new(),
+        };
         Ok(Value::Enum(id, variant, parts(values)))
     }
 
@@ -1100,6 +1114,22 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     fn present_args(&mut self, args: &'a [Arg], params: &[Param], env: &mut Env<'a>) -> Eval<'a, Vec<Value<'a>>> {
         Ok(self.args(args, params, env)?.into_iter().flatten().collect())
+    }
+
+    /// The arguments for a type that was not declared in the source, and so has no defaults.
+    fn plain_args(&mut self, args: &'a [Arg], fields: &[crate::check::ParamInfo], env: &mut Env<'a>) -> Eval<'a, Vec<Value<'a>>> {
+        let mut out = vec![Value::None; fields.len()];
+        for (i, arg) in args.iter().enumerate() {
+            let place = match &arg.label {
+                Some(label) => fields.iter().position(|f| f.name == label.text),
+                None => Some(i),
+            };
+            let value = self.expr(&arg.value, env)?;
+            if let Some(place) = place.and_then(|i| out.get_mut(i)) {
+                *place = value;
+            }
+        }
+        Ok(out)
     }
 
     /// The arguments for a header, with its defaults filled in.
@@ -1135,7 +1165,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 if name == "Date" {
                     return self.make_date(args, span, env).map(Some);
                 }
-                if let Some(id) = self.type_id(name) {
+                if let Some(id) = self.type_at(name, function.span) {
                     return self.make(id, args, span, env).map(Some);
                 }
                 if let Some(this) = env.this.clone()
@@ -1329,14 +1359,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             TypeKindInfo::Data(fields) => {
                 let values = match self.headers.get(&id).copied() {
                     Some(header) => self.header_args(args, header, env)?,
-                    // A built-in error, which has only a message.
-                    None => {
-                        let mut values = Vec::with_capacity(fields.len());
-                        for arg in args {
-                            values.push(self.expr(&arg.value, env)?);
-                        }
-                        values
-                    }
+                    // A built-in error, or a type of an older version.
+                    None => self.plain_args(args, fields, env)?,
                 };
                 Ok(Value::Data(id, parts(values)))
             }

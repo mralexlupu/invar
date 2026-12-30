@@ -3,9 +3,12 @@
 //! skipped, never silently accepted.
 
 mod saving;
+mod upgrades;
 mod views;
 
 pub(crate) use saving::{describe_types, saved_types};
+pub(crate) use upgrades::release;
+pub(crate) use upgrades::{EntityStep, Source, Step, StepExpr, Upgrades, ValueStep, VariantStep};
 pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 
 use crate::ast::{Body as Body_, *};
@@ -40,6 +43,10 @@ pub(crate) struct Program<'a> {
     pub notes: HashMap<Span, Ty>,
     /// What each name found on a type's own list of functions, by the place of the name.
     pub targets: HashMap<Span, Target<'a>>,
+    /// In upgrade steps, names mean the types of that version. This has each one's type, by its place.
+    pub places: HashMap<Span, usize>,
+    /// The versions of each store that can be saved.
+    pub upgrades: HashMap<usize, Upgrades<'a>>,
 }
 
 pub(crate) enum Target<'a> {
@@ -51,16 +58,17 @@ pub(crate) enum Target<'a> {
     Table,
 }
 
-pub(crate) fn check(file: &File) -> (Report, Program<'_>) {
+/// `source` is the text of `file`, and `versions` that of the file with its released versions.
+pub(crate) fn check<'a>(file: &'a File, source: &str, versions: &str) -> (Report, Program<'a>) {
     let mut checker = Checker::new();
-    checker.file(file);
+    checker.file(file, source, versions);
     let mut errors = checker.errors;
     // A type may be looked up more than once, so drop repeats.
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, type_names, functions, function_names, attached, views, notes, targets, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names, functions, function_names, attached, views, notes, targets })
+    let Checker { types, type_names, functions, function_names, attached, views, notes, targets, places, upgrades, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names, functions, function_names, attached, views, notes, targets, places, upgrades })
 }
 
 fn prelude() -> &'static File {
@@ -175,6 +183,8 @@ impl EntityInfo {
 
 pub(crate) struct TypeInfo<'a> {
     pub name: String,
+    /// For a type of an older version of a store. It exists only in upgrade steps.
+    pub version: Option<u32>,
     pub kind: TypeKindInfo<'a>,
 }
 
@@ -292,6 +302,11 @@ struct Checker<'a> {
     top_names: HashSet<String>,
     notes: HashMap<Span, Ty>,
     targets: HashMap<Span, Target<'a>>,
+    places: HashMap<Span, usize>,
+    upgrades: HashMap<usize, Upgrades<'a>>,
+    /// Stores that the program opens from a file.
+    opened: HashSet<usize>,
+    in_upgrade: bool,
     body: Body,
 }
 
@@ -322,11 +337,15 @@ impl<'a> Checker<'a> {
             top_names: HashSet::new(),
             notes: HashMap::new(),
             targets: HashMap::new(),
+            places: HashMap::new(),
+            upgrades: HashMap::new(),
+            opened: HashSet::new(),
+            in_upgrade: false,
             body: Body::default(),
         };
         for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "UiError"] {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
-            checker.types.push(TypeInfo { name: name.into(), kind: TypeKindInfo::Data(vec![message]) });
+            checker.types.push(TypeInfo { name: name.into(), version: None, kind: TypeKindInfo::Data(vec![message]) });
             checker.type_names.insert(name.into(), Some(checker.types.len() - 1));
         }
         checker
@@ -360,7 +379,7 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------ Declarations
 
-    fn file(&mut self, file: &'a File) {
+    fn file(&mut self, file: &'a File, source: &str, versions: &str) {
         for item in &file.items {
             self.declare_type_name(item);
         }
@@ -386,6 +405,7 @@ impl<'a> Checker<'a> {
             self.check_item(item);
         }
         self.check_entry(file);
+        self.check_upgrades(file, source, versions);
         self.check_purity();
     }
 
@@ -405,7 +425,7 @@ impl<'a> Checker<'a> {
             return self.error(name.span, format!("`{}` is already a built-in type", name.text));
         }
         let id = kind.map(|kind| {
-            self.types.push(TypeInfo { name: name.text.clone(), kind });
+            self.types.push(TypeInfo { name: name.text.clone(), version: None, kind });
             self.types.len() - 1
         });
         if self.type_names.insert(name.text.clone(), id).is_some() {
@@ -448,7 +468,7 @@ impl<'a> Checker<'a> {
                 self.attach(Ty::Named(id), traits, members);
             }
             ItemKind::Entity(decl) => self.declare_entity(&decl.name, &decl.header, &decl.traits, &decl.members),
-            ItemKind::Store { name, members } => self.declare_entity(name, &[], &[], members),
+            ItemKind::Store { name, members, .. } => self.declare_entity(name, &[], &[], members),
             ItemKind::Distinct { name, base } => {
                 let base = self.resolve(base);
                 if let Some(id) = self.type_id(name) {
@@ -516,6 +536,12 @@ impl<'a> Checker<'a> {
                     None => continue,
                 },
                 MemberKind::Rule { .. } => continue,
+                MemberKind::Upgrade { version, .. } => {
+                    if !is_store {
+                        self.error_help(version.span, "only a store has upgrade steps", "move this to the store that saves it");
+                    }
+                    continue;
+                }
             };
             if !taken.insert(name.text.clone()) {
                 let message = if name.text == "id" { "every entity already has an `id`".into() } else if is_store && name.text == "saved" { "every store already has `saved`".into() } else { format!("`{}` is declared twice", name.text) };
@@ -538,7 +564,7 @@ impl<'a> Checker<'a> {
         for item in &file.items {
             let (name, members) = match &item.kind {
                 ItemKind::Entity(decl) => (&decl.name, &decl.members),
-                ItemKind::Store { name, members } => (name, members),
+                ItemKind::Store { name, members, .. } => (name, members),
                 _ => continue,
             };
             if let Some(id) = self.type_id(name) {
@@ -775,7 +801,7 @@ impl<'a> Checker<'a> {
                 }
                 self.declare_view(view, None, item.span);
             }
-            ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members } => {
+            ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. } => {
                 let owner = self.type_id(name);
                 for member in members {
                     if let (MemberKind::View(view), Some(_)) = (&member.kind, owner) {
@@ -1335,7 +1361,7 @@ impl<'a> Checker<'a> {
                 self.check_defaults(node, header);
                 self.check_entity(name, members);
             }
-            ItemKind::Store { name, members } => self.check_entity(name, members),
+            ItemKind::Store { name, members, .. } => self.check_entity(name, members),
             ItemKind::Enum { variants, .. } => {
                 for variant in variants {
                     self.check_defaults(node, &variant.fields);
@@ -3250,6 +3276,7 @@ impl<'a> Checker<'a> {
                 "open" => {
                     let path = ParamInfo { name: "path".into(), ty: Ty::Str, has_default: false };
                     self.impure(span, format!("opens `{first}`"));
+                    self.opened.insert(id);
                     if let Err(problem) = saved_types(&self.types, id) {
                         self.error_help(name.span, problem, format!("change that, or use `{first}.in_memory()`"));
                     }
@@ -3313,6 +3340,7 @@ impl<'a> Checker<'a> {
             return Some(Ty::Unknown);
         }
         let args = call.map_or(&[][..], |(_, args, _)| args);
+        self.note_place(object.span, &ty);
         Some(match self.variant(&ty, name) {
             Some((_, fields)) => {
                 self.separate(|c| c.build(&name.text, fields, args, span));
@@ -3538,6 +3566,7 @@ impl<'a> Checker<'a> {
             }
             return Ty::Unknown;
         };
+        self.note_place(at, &Ty::Named(id));
         let fields = match &self.types[id].kind {
             TypeKindInfo::Data(fields) => fields.clone(),
             TypeKindInfo::Entity(entity) if entity.is_store => {
@@ -3801,7 +3830,10 @@ fn show_type(types: &[TypeInfo], ty: &Ty) -> String {
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
             format!("({}) => {}{fails}", list(params, ", "), show_type(types, result))
         }
-        Ty::Named(id) => types[*id].name.clone(),
+        Ty::Named(id) => match types[*id].version {
+            Some(version) => format!("{} (version {version})", types[*id].name),
+            None => types[*id].name.clone(),
+        },
         Ty::Param(name) => name.clone(),
         Ty::Errors(ts) => list(ts, " | "),
         Ty::None => "none".into(),

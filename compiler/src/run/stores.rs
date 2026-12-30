@@ -1,9 +1,10 @@
 //! Opens stores from disk, and passes on what actions change.
 
+use super::upgrades::Rows;
 use super::*;
 use crate::check::{describe_types, saved_types};
 use crate::json::{self, Json, Links};
-use crate::storage::{Batch, Cell, File, Header, Op, Saver, Table};
+use crate::storage::{Batch, Cell, File, Header, Op, Row, Saver, Table};
 
 /// A store that is kept in a file.
 pub(super) struct SavedStore<'a> {
@@ -22,10 +23,7 @@ impl<'a> Machine<'a, '_> {
     /// `Books.open(path)`
     pub(super) fn open_store(&mut self, id: usize, path: &str, span: Span) -> Eval<'a> {
         let program: &'a Program<'a> = self.program;
-        let io = |m: &Self, problem: String| match m.failure::<()>("IoError", format!("cannot open {path}: {problem}")) {
-            Err(stop) => stop,
-            Ok(()) => unreachable!("a failure is an error"),
-        };
+        let io = |m: &Self, problem: String| m.open_problem(path, &problem);
         let TypeKindInfo::Entity(info) = &program.types[id].kind else { return unsupported(span, "this store") };
         let saved = saved_types(&program.types, id).map_err(|p| io(self, p))?;
         let shape = describe_types(&program.types, &saved);
@@ -33,13 +31,15 @@ impl<'a> Machine<'a, '_> {
         let types: Vec<usize> = std::iter::once(id).chain(info.tables.iter().map(|(_, held)| *held)).collect();
         let tables: Vec<Table> = types.iter().map(|&ty| table_of(program, ty)).collect();
 
+        let upgrades = program.upgrades.get(&id);
+        let version = upgrades.map_or(1, |u| u.version);
         let mut file = File::open(path).map_err(|p| io(self, p))?;
         let Some(header) = file.header().map_err(|p| io(self, p))? else {
             let created = self.create(id, Vec::new(), span)?;
             let Value::Entity(store) = &created else { return unsupported(span, "this store") };
             let row = self.row(store).map_err(|p| io(self, p))?;
             let batch = Batch { ops: vec![Op::Put(0, store.id, row)], next_id: self.next_id };
-            let header = Header { store: program.types[id].name.clone(), shape: lines, next_id: self.next_id };
+            let header = Header { store: program.types[id].name.clone(), version, shape: lines, next_id: self.next_id };
             file.rewrite(&header, &[], &tables, &batch).map_err(|p| io(self, p))?;
             self.keep(store.clone(), path, span, types, file.start(tables));
             return Ok(created);
@@ -47,11 +47,21 @@ impl<'a> Machine<'a, '_> {
         if header.store != program.types[id].name {
             return Err(io(self, format!("it holds a `{}`, not a `{}`", header.store, program.types[id].name)));
         }
-        let mut rows = Vec::new();
-        for table in &tables {
-            rows.push(file.rows(table).map_err(|p| io(self, p))?);
+        if header.version > version {
+            let name = &header.store;
+            return Err(io(self, format!("it was saved by version {} of `{name}`, and this program has version {version}", header.version)));
         }
-        if header.shape != lines {
+        let is_older = header.version < version;
+        let mut rows: Vec<Vec<Row>> = Vec::new();
+        if let Some(upgrades) = upgrades.filter(|_| is_older) {
+            let mut upgraded: Rows = self.upgrade(upgrades, &header, &file, path, span)?;
+            rows.extend(tables.iter().map(|t| upgraded.remove(&t.name).unwrap_or_default()));
+        } else {
+            for table in &tables {
+                rows.push(file.rows(table).map_err(|p| io(self, p))?);
+            }
+        }
+        if !is_older && header.shape != lines {
             let empty: Vec<&str> = tables.iter().zip(&rows).filter(|(_, rows)| rows.is_empty()).map(|(t, _)| t.name.as_str()).collect();
             compare(&header.shape, &shape, &empty).map_err(|p| io(self, p))?;
         }
@@ -106,7 +116,7 @@ impl<'a> Machine<'a, '_> {
                 wide.push(Rc::downgrade(entity));
             }
         }
-        if header.shape != lines {
+        if is_older || header.shape != lines {
             let mut ops = Vec::new();
             for (table, entities) in all.iter().enumerate() {
                 for entity in entities {
@@ -114,7 +124,7 @@ impl<'a> Machine<'a, '_> {
                 }
             }
             let old: Vec<String> = header.shape.iter().filter_map(|l| l.strip_prefix("entity ").map(String::from)).collect();
-            let header = Header { shape: lines, ..header };
+            let header = Header { shape: lines, version, ..header };
             let batch = Batch { ops, next_id: self.next_id };
             file.rewrite(&header, &old, &tables, &batch).map_err(|p| io(self, p))?;
         }
@@ -123,11 +133,18 @@ impl<'a> Machine<'a, '_> {
         Ok(Value::Entity(store))
     }
 
+    pub(super) fn open_problem(&self, path: &str, problem: &str) -> Stop<'a> {
+        match self.failure::<()>("IoError", format!("cannot open {path}: {problem}")) {
+            Err(stop) => stop,
+            Ok(()) => unreachable!("a failure is an error"),
+        }
+    }
+
     fn keep(&mut self, entity: Rc<Entity<'a>>, path: &str, span: Span, types: Vec<usize>, saver: Saver) {
         self.saved.push(SavedStore { entity, path: path.into(), span, types, saver, reported: None });
     }
 
-    fn read_row(&mut self, entity: &Entity<'a>, cells: Vec<Option<Cell>>, links: &Links<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
+    pub(super) fn read_row(&mut self, entity: &Entity<'a>, cells: Vec<Option<Cell>>, links: &Links<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
         let program: &'a Program<'a> = self.program;
         let info = &program.types[entity.ty];
         let TypeKindInfo::Entity(details) = &info.kind else { return Ok(Ok(Vec::new())) };
@@ -145,16 +162,23 @@ impl<'a> Machine<'a, '_> {
                         Err(problem) => return Ok(Err(format!("`{}` {}, `{}`: {problem}", info.name, entity.id, field.name))),
                     }
                 }
+                None if info.version.is_some() => return Ok(Err(format!("`{}` {} has no `{}`", info.name, entity.id, field.name))),
                 // `compare` has made sure that this one can be left out.
-                None => match i.checked_sub(details.header.len()) {
-                    Some(i) => self.starting_value(entity.ty, i)?,
-                    None if details.header[i].has_default => self.header_default(entity.ty, None, i)?,
-                    None if field.ty.is_optional() => Value::None,
-                    None => return crash(span, "a value is missing; this is a bug in Invar"),
-                },
+                None if details.header.get(i).is_none_or(|p| p.has_default) => self.field_default(entity.ty, i)?,
+                None if field.ty.is_optional() => Value::None,
+                None => return crash(span, "a value is missing; this is a bug in Invar"),
             });
         }
         Ok(Ok(fields))
+    }
+
+    /// The value that a field of an entity starts with.
+    pub(super) fn field_default(&mut self, ty: usize, i: usize) -> Eval<'a> {
+        let TypeKindInfo::Entity(info) = &self.program.types[ty].kind else { return self.header_default(ty, None, i) };
+        match i.checked_sub(info.header.len()) {
+            Some(i) => self.starting_value(ty, i),
+            None => self.header_default(ty, None, i),
+        }
     }
 
     /// The outer result is for code that runs on the way: a default value is Invar code.
@@ -247,7 +271,7 @@ impl<'a> Machine<'a, '_> {
     }
 }
 
-fn table_of(program: &Program, ty: usize) -> Table {
+pub(super) fn table_of(program: &Program, ty: usize) -> Table {
     let info = &program.types[ty];
     let columns = if let TypeKindInfo::Entity(e) = &info.kind { e.fields.iter().map(|f| f.name.clone()).collect() } else { Vec::new() };
     Table { name: info.name.clone(), columns }
@@ -286,7 +310,7 @@ fn compare(old: &[String], new: &[(String, bool)], empty: &[&str]) -> Result<(),
 }
 
 /// Simple values are easy to read with other programs. The rest is JSON.
-fn to_cell(program: &Program, value: &Value) -> Result<Cell, String> {
+pub(super) fn to_cell(program: &Program, value: &Value) -> Result<Cell, String> {
     Ok(match value {
         Value::None => Cell::Null,
         Value::Bool(b) => Cell::Integer((*b).into()),
