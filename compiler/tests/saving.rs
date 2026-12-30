@@ -65,7 +65,7 @@ entity Thing(
     String text, Char letter, Bool yes, Int low, Int high, UInt64 big, Int8 small, Float real, Float none_real, Decimal cost, Date day,
     Code code, Level level, Mark mark, Mark plain, Part part, Int? missing, Int? given, String[] words, Part[] parts,
     Map<String, Int> ages, Map<Int, Part> by_number, Map<Other, Bool> flags, Other other, Other? maybe, Other? nobody, Other[] others,
-    Id<Other> other_id, (Other, Decimal) pair, Map<Code, Date> days, Float[] reals
+    Id<Other> other_id, (Other, Decimal) pair, Map<Code, Date> days, Float[] reals, Set<Code> codes, Set<Other> friends
 ) {
     Int counter = 7
 }
@@ -82,7 +82,7 @@ store Things {
             "line\n\"quoted\" 'one' ș 王 \{", '\n', true, Int.min, Int.max, 18446744073709551615, -128, 0.1, 1.0 / 0.0, -12.05, Date(2028, 2, 29),
             Code("\{"), Level(3), Mark.Star(2, note: "[x]"), Mark.Plain, Part("p", Mark.Many([Mark.Plain, Mark.Star(1, note: none)])), none, 0,
             ["", "null"], [Part("q")], ["x": 1, "": 2], [5: Part("r")], [b: true], a, b, none, [b, a, b],
-            a.id, (b, 1), [Code("k"): Date(1, 1, 1)], [1.5, -0.25, 123456789.125]
+            a.id, (b, 1), [Code("k"): Date(1, 1, 1)], [1.5, -0.25, 123456789.125], [Code("z"), Code("y"), Code("z")], [b, a, b]
         ))
     }
     action visit() { visits += 1 }
@@ -92,7 +92,7 @@ void show(Things s) {
         print("{t.text}|{t.letter}|{t.yes}|{t.low}|{t.high}|{t.big}|{t.small}|{t.real}|{t.none_real}|{t.cost}|{t.day}")
         print("{t.code}|{t.level}|{t.mark}|{t.plain}|{t.part}|{t.missing}|{t.given}|{t.words}|{t.parts}|{t.ages}|{t.by_number}")
         print("{t.flags.entries().map(e => "{e.key.name}{e.value}")}|{t.other.name}|{t.maybe?.name}|{t.nobody == none}|{t.others.map(o => o.name)}")
-        print("{t.other_id == t.other.id}|{t.other == s.others[0]}|{t.pair == (s.others[1], 1)}|{t.days}|{t.reals}|{t.counter}")
+        print("{t.other_id == t.other.id}|{t.other == s.others[0]}|{t.pair == (s.others[1], 1)}|{t.days}|{t.reals}|{t.counter}|{t.codes}|{t.friends.to_list().map(o => o.name)}|{t.friends.contains(t.other)}")
     }
     print("{s.favourite?.name}")
 }

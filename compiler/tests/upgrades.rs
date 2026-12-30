@@ -295,6 +295,11 @@ fn a_failed_upgrade_changes_nothing() {
     run(one, "", &file);
     let problem = run(two, &release(one, ""), &file).1.unwrap();
     assert!(problem.contains("`S` 1, `m`: two keys of a map become the same"), "{problem}");
+    // In a set nothing is lost.
+    let sets = |source: &str| source.replace("Map<E, Int>", "Set<E>").replace("[.A: 1, .B: 2]", "[.A, .B]");
+    let file = Temp::new("sets");
+    assert_eq!(run(&sets(one), "", &file).1, None);
+    assert_eq!(run(&sets(two), &release(&sets(one), ""), &file), ("[A]\n".into(), None));
 }
 
 #[test]

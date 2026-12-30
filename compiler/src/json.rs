@@ -87,6 +87,10 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
             }
             format!("[{}]", written.join(","))
         }
+        Value::Set(items) => {
+            let written: Result<Vec<_>, _> = items.keys().map(|v| write(program, v, stored)).collect();
+            format!("[{}]", written?.join(","))
+        }
         Value::Entry(entry) => format!("[{},{}]", write(program, &entry.0, stored)?, write(program, &entry.1, stored)?),
         Value::Distinct(_, inner) => write(program, inner, stored)?,
         Value::Data(id, fields) => match &program.types[*id].kind {
@@ -161,6 +165,13 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             }
             Value::list(out)
         }
+        (Ty::Set(inner), Json::List(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.push(build(program, item, inner, links, defaults)?);
+            }
+            Value::set(out)
+        }
         (Ty::Tuple(types), Json::List(items)) if types.len() == items.len() => {
             let mut out = Vec::new();
             for (item, ty) in items.iter().zip(types) {
@@ -224,7 +235,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         (Ty::Int | Ty::Sized(_) | Ty::Float, _) => return wrong("a number"),
         (Ty::Bool, _) => return wrong("true or false"),
         (Ty::Str | Ty::Char | Ty::Decimal | Ty::Date, _) => return wrong("text"),
-        (Ty::List(_) | Ty::Tuple(_), _) => return wrong("a list"),
+        (Ty::List(_) | Ty::Set(_) | Ty::Tuple(_), _) => return wrong("a list"),
         (Ty::Map(..), _) => return wrong("an object"),
         _ => return Err("this type cannot be read from JSON".into()),
     })

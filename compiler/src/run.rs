@@ -476,7 +476,11 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(place) => self.read(place)?,
             None => self.expr(items, env)?,
         };
-        let Value::List(list) = list else { return self.for_received(&list, pattern, body, items.span, env) };
+        let list = match list {
+            Value::List(list) => list,
+            Value::Set(set) => parts(set.keys().cloned().collect()),
+            other => return self.for_received(&other, pattern, body, items.span, env),
+        };
         for index in 0..list.len() {
             self.go_on()?;
             let item = list[index].clone();
@@ -661,7 +665,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 for item in items {
                     out.push(self.expr(item, env)?);
                 }
-                Value::list(out)
+                if let Some(Ty::Set(_)) = self.program.notes.get(&span) { Value::set(out) } else { Value::list(out) }
             }
             ExprKind::Map(entries) => {
                 let mut map = Table::default();
@@ -1746,6 +1750,11 @@ impl<'a, 'o> Machine<'a, 'o> {
                         let rest = items.iter().filter(|v| **v != target).cloned().collect();
                         changes.push((holder.clone(), i, Value::list(rest)));
                     }
+                    (_, Value::Set(items)) if items.keys().all(|v| matches!(v, Value::Entity(_))) => {
+                        let mut rest = items.clone();
+                        Rc::make_mut(&mut rest).remove(&target);
+                        changes.push((holder.clone(), i, Value::Set(rest)));
+                    }
                     _ if holder.stored.get() => {
                         let name = |id: usize| &self.program.types[id].name;
                         let message = format!("a `{}` still needs this `{}`", name(holder.ty), name(item.ty));
@@ -1786,6 +1795,7 @@ fn any_entity<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Rc<Entity<'a>>) -> bo
             items.iter().any(|v| any_entity(v, test))
         }
         Value::Map(map) => map.entries.iter().any(|(k, v)| any_entity(k, test) || any_entity(v, test)),
+        Value::Set(items) => items.keys().any(|v| any_entity(v, test)),
         Value::Entry(entry) => any_entity(&entry.0, test) || any_entity(&entry.1, test),
         Value::Distinct(_, inner) => any_entity(inner, test),
         _ => false,
@@ -1907,6 +1917,15 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
             Rc::make_mut(&mut a).extend(b.iter().cloned());
             Value::List(a)
         }
+        (Value::Set(mut a), Value::Set(b)) if op == Add => {
+            let all = Rc::make_mut(&mut a);
+            b.keys().for_each(|item| all.set(item.clone(), Value::Void));
+            Value::Set(a)
+        }
+        (Value::Set(mut a), Value::Set(b)) if op == Sub => {
+            Rc::make_mut(&mut a).retain(|item| b.get(item).is_none());
+            Value::Set(a)
+        }
         _ => return unsupported(span, "this calculation"),
     })
 }
@@ -1920,6 +1939,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Date(_) => "Day",
         Value::List(_) => "List",
         Value::Map(_) => "Map",
+        Value::Set(_) => "Set",
         Value::Bytes(_) => "Bytes",
         Value::Task(_) => "Task",
         Value::Sender(_) => "Sender",

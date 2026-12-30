@@ -210,6 +210,16 @@ fn numbers_text_and_comparison() {
         ("Bool f(() => Int a, () => Int b) => a == b", "cannot be compared"),
         ("Float f(Float a) => a % 2", "`%` does not work"),
         ("Map<Float, Int> m\nprint(\"{m}\")", "cannot be the key"),
+        ("Set<Float> s\nprint(\"{s}\")", "`Float` cannot be in a set"),
+        ("Set<Int?> s\nprint(\"{s}\")", "a set cannot hold optional values"),
+        ("Set s\nprint(\"{s}\")", "`Set` needs the type of its elements"),
+        ("print(\"{[1.5].to_set()}\")", "`to_set` does not work on `Float[]`"),
+        ("Set<Int> s = [1, \"a\"]\nprint(\"{s}\")", "String"),
+        ("Set<Int> s\ns += 1\nprint(\"{s}\")", "put it in brackets, as in `+ [item]`"),
+        ("Set<Int> s\ns.add(1)\nprint(\"{s}\")", "write `items += [item]`"),
+        ("Set<Int> f(Set<Int> s, Int[] more) => s + more", "`.to_set()`"),
+        ("Set<Int> s = [1]\nfor var x in s { x = 2 }\nprint(\"{s}\")", "cannot be changed in place"),
+        ("Int f(Set<Int> s) => s[0]", "has no elements"),
         ("Int f(Int a) => a + [1]", "`+` does not work"),
     ]);
 }

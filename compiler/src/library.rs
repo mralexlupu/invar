@@ -91,6 +91,22 @@ impl<'a> Machine<'a, '_> {
                 }
                 _ => return missing(name),
             }),
+            (_, Value::Set(mut items)) => Ok(match (name, first) {
+                ("length", _) => Value::Int(items.entries.len() as i64),
+                ("is_empty", _) => Value::Bool(items.entries.is_empty()),
+                ("contains", item) => Value::Bool(items.get(&item).is_some()),
+                ("to_list", _) => Value::list(items.keys().cloned().collect()),
+                ("remove", item) => {
+                    Rc::make_mut(&mut items).remove(&item);
+                    Value::Set(items)
+                }
+                ("intersect", Value::Set(other)) => {
+                    Rc::make_mut(&mut items).retain(|item| other.get(item).is_some());
+                    Value::Set(items)
+                }
+                ("is_subset_of", Value::Set(other)) => Value::Bool(items.keys().all(|item| other.get(item).is_some())),
+                _ => return missing(name),
+            }),
             (_, Value::List(items)) => self.list_method(items, name, first, ty, span)?.map_or_else(|| missing(name), Ok),
             _ => missing(name),
         }
@@ -117,6 +133,7 @@ impl<'a> Machine<'a, '_> {
                 let (start, rest) = items.split_at(count.min(items.len()));
                 Value::list(if name == "take" { start } else { rest }.to_vec())
             }
+            "to_set" => Value::set(items.iter().cloned()),
             "reverse" => {
                 Rc::make_mut(&mut items).reverse();
                 Value::List(items)

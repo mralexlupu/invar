@@ -181,6 +181,7 @@ impl<'a> Maker<'a> {
                 }
                 Value::Map(Rc::new(map))
             }
+            Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
             Ty::Optional(inner) => {
                 if length == 0 || self.below(4) == 0 { Value::None } else { self.value(inner, size, depth + 1)? }
             }
@@ -305,6 +306,23 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
                 Value::Map(rest)
             };
             map.entries.iter().map(without).collect()
+        }
+        Value::Set(items) if !items.entries.is_empty() => {
+            let all: Vec<Value<'a>> = items.keys().cloned().collect();
+            let mut out = vec![Value::set([])];
+            for i in 0..all.len() {
+                let mut rest = all.clone();
+                rest.remove(i);
+                out.push(Value::set(rest));
+            }
+            for changed in within(&parts(all)) {
+                let changed = Value::set(changed.iter().cloned());
+                // An element that became like another one is gone, which was tried above.
+                if matches!(&changed, Value::Set(set) if set.entries.len() == items.entries.len()) {
+                    out.push(changed);
+                }
+            }
+            out
         }
         Value::Tuple(parts) => within(parts).into_iter().map(Value::Tuple).collect(),
         Value::Data(id, parts) => within(parts).into_iter().map(|p| Value::Data(*id, p)).collect(),

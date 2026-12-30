@@ -128,7 +128,11 @@ The name is a working name until a trademark check is done. So far a parser, mos
 
 ### Collections
 - `T[]` is a list, `Map<K, V>` a map and `Set<T>` a set. All are immutable values.
-  Literals: `[1, 2]`, `["a": 1]`, and `[]` or `[:]` when empty.
+  Literals: `[1, 2]`, `["a": 1]`, and `[]` or `[:]` when empty. A list literal makes a set where a set is expected, as in
+  `Set<Int> primes = [2, 3]`. Elsewhere, `items.to_set()` makes one from a list.
+- A set holds each element once and remembers the order in which they were added, but sets with the same elements are
+  equal in any order. Elements must be usable as map keys. `a + b` joins two sets and `a - b` leaves out what `b` has, so
+  `seen += [word]` adds an element. `for` loops over a set directly.
 - Collections cannot hold optionals. Leave missing values out instead.
 - Assigning through a variable replaces the value it holds: `counts[word] = 1`, `items += [item]`,
   `todo.done = true`. Lists and maps share structure internally, so this does not copy the whole collection.
@@ -224,7 +228,7 @@ entity Invoice(Customer! customer) {
 - Removing an entity affects links to it as follows:
   - a required link from a stored entity blocks removal with `StillReferenced`;
   - an optional link becomes `none`;
-  - a list of entities drops it.
+  - a list or set of entities drops it.
 - A link from an entity that is in no table, such as a window's, never blocks removal.
 - A removed entity that is still held elsewhere can be read, but its actions fail with `NotAllowed`. So does an action
   that would leave a stored entity linked to a removed one. A removed entity cannot be added again.

@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
-const LATER_TYPES: &[&str] = &["Set", "Buffer", "Scope", "Mutex", "Atomic"];
+const LATER_TYPES: &[&str] = &["Buffer", "Scope", "Mutex", "Atomic"];
 const LATER_NAMES: &[&str] = &["same"];
 const LATER_FUNCTIONS: &[&str] = &["fs.open"];
 pub(crate) const MODULES: &[(&str, &str)] = &[("fs", "Fs"), ("hash", "Hash"), ("json", "Json"), ("env", "Env"), ("ui", "Ui")];
@@ -692,7 +692,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
+        ["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Id", "Map", "Set", "Entry", "Task", "Sender", "Receiver", "Eq", "Hash", "Ord"].contains(&name)
             || SIZED.iter().any(|(n, ..)| *n == name)
             || LATER_TYPES.contains(&name)
     }
@@ -1167,6 +1167,18 @@ impl<'a> Checker<'a> {
             let (key, value) = (Box::new(key_type), Box::new(value));
             return if name == "Map" { Ty::Map(key, value) } else { Ty::Entry(key, value) };
         }
+        if name == "Set" {
+            let [element] = args else {
+                self.error_help(span, "`Set` needs the type of its elements", "write something like `Set<String>`");
+                return Ty::Unknown;
+            };
+            let ty = self.element(element, "a set");
+            if !self.satisfies(&ty, &Bound::Hash) {
+                let message = format!("`{}` cannot be in a set", self.show(&ty));
+                self.error(element.span, message);
+            }
+            return Ty::Set(Box::new(ty));
+        }
         if LATER_TYPES.contains(&name.as_str()) {
             return self.skip(&format!("`{name}`"));
         }
@@ -1208,7 +1220,7 @@ impl<'a> Checker<'a> {
             Some(None) => Ty::Unknown,
             None if self.explain_hidden(name, span) => Ty::Unknown,
             None => {
-                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Task", "Sender", "Receiver"];
+                let mut known: Vec<&str> = vec!["Int", "Float", "Bool", "String", "Char", "Decimal", "Date", "Pointer", "Bytes", "Map", "Set", "Task", "Sender", "Receiver"];
                 known.extend(self.names.types.keys().map(String::as_str));
                 let diag = Diag::new(span, format!("there is no type named `{name}`"));
                 self.errors.push(suggest(diag, name, known));
@@ -1294,7 +1306,7 @@ impl<'a> Checker<'a> {
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
                     Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) => false,
-                    Ty::List(a) | Ty::Optional(a) => all(&[(**a).clone()]),
+                    Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
                     Ty::Named(id) if self.entity(*id).is_some() => true,
@@ -2137,6 +2149,12 @@ impl<'a> Checker<'a> {
                 }
                 (**element).clone()
             }
+            Ty::Set(element) => {
+                if variable {
+                    self.error_help(pattern.span, "the elements of a set cannot be changed in place", "remove the `var`, and build a new set");
+                }
+                (**element).clone()
+            }
             Ty::Unknown | Ty::Never => Ty::Unknown,
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
@@ -2149,7 +2167,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_)) {
+        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Set(_)) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -2736,7 +2754,7 @@ impl<'a> Checker<'a> {
     /// Works out the type of an expression. `expected` guides literals; it is not enforced here.
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.expr_inner(expr, expected);
-        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
+        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
         ty
@@ -3225,6 +3243,10 @@ impl<'a> Checker<'a> {
     }
 
     fn list_value(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
+        if let Some(Ty::Set(element)) = expected.map(Ty::present) {
+            self.common(items.iter(), Some(&**element), "a set");
+            return Ty::Set(element.clone());
+        }
         let element = match expected.map(Ty::present) {
             Some(Ty::List(element)) => Some((**element).clone()),
             Some(Ty::Unknown) => Some(Ty::Unknown),
@@ -3362,7 +3384,7 @@ impl<'a> Checker<'a> {
             return Ty::Bool;
         }
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
-        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_))) };
+        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_) | Ty::Set(_))) };
         // A literal takes the type of the other side, so look at the other side first.
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
@@ -3452,6 +3474,9 @@ impl<'a> Checker<'a> {
         {
             return a.clone();
         }
+        if matches!(op, Add | Sub) && matches!(a, Ty::Set(_)) && a == b {
+            return a.clone();
+        }
         let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
         let diag = Diag::new(left.to(right), message);
         self.errors.push(match (a, b) {
@@ -3461,6 +3486,8 @@ impl<'a> Checker<'a> {
             (Ty::Decimal, other) | (other, Ty::Decimal) if other.is_whole() => diag.help("convert the whole number with `.to_decimal()`"),
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => diag.help("convert the `Int` with `.to_float()`"),
             (Ty::List(element), other) if op == Add && self.fits(other, element) => diag.help("put it in a list, as in `+ [item]`"),
+            (Ty::Set(element), other) if matches!(op, Add | Sub) && self.fits(other, element) => diag.help(format!("put it in brackets, as in `{sign} [item]`")),
+            (Ty::Set(a), Ty::List(b)) | (Ty::List(b), Ty::Set(a)) if a == b => diag.help("turn the list into a set with `.to_set()`"),
             _ => diag,
         });
         Ty::Unknown
@@ -3532,6 +3559,10 @@ impl<'a> Checker<'a> {
                 known.insert("V".into(), (**value).clone());
                 "Map"
             }
+            Ty::Set(element) => {
+                known.insert("T".into(), (**element).clone());
+                "Set"
+            }
             Ty::Bytes => "Bytes",
             Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) => {
                 known.insert("T".into(), (**value).clone());
@@ -3557,6 +3588,10 @@ impl<'a> Checker<'a> {
             self.errors.push(diag.help(help));
             return;
         }
+        if matches!(ty, Ty::Set(_)) && name.text == "add" {
+            self.errors.push(diag.help("write `items += [item]`"));
+            return;
+        }
         let mut known: Vec<String> = Vec::new();
         if let Ty::Named(id) = ty {
             match &self.types[*id].kind {
@@ -3579,6 +3614,7 @@ impl<'a> Checker<'a> {
             Ty::Str => "Text",
             Ty::List(_) => "List",
             Ty::Map(..) => "Map",
+            Ty::Set(_) => "Set",
             Ty::Decimal => "Decimal",
             Ty::Date => "Day",
             Ty::Bytes => "Bytes",
@@ -3907,7 +3943,8 @@ impl<'a> Checker<'a> {
                     Found::Library(function, _) => {
                         let element = if let Ty::List(element) = &ty { element.present().clone() } else { Ty::Unknown };
                         let wrong = (has_attribute(function, "number") && !element.is_number() && element != Ty::Unknown)
-                            || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown));
+                            || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown))
+                            || (has_attribute(function, "hash") && !self.satisfies(&element, &Bound::Hash));
                         if wrong {
                             let message = format!("`{}` does not work on `{}`", name.text, self.show(&ty));
                             self.error(name.span, message);
@@ -4056,6 +4093,7 @@ impl<'a> Checker<'a> {
             if self.is_builtin_type(name) {
                 let help = match name {
                     "Map" => "write `[:]`",
+                    "Set" => "write `[1, 2]` where a set is expected, or use `.to_set()` on a list",
                     "Task" => "start one in a `scope`, with `spawn`",
                     "Sender" | "Receiver" => "write `var! (sender, receiver) = channel<Int>(capacity: 16)`",
                     "Bytes" => "read them from a file with `fs.read_bytes`",
@@ -4340,6 +4378,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::List(t) if matches!(**t, Ty::Func { .. }) || matches!(&**t, Ty::Task(_, fails) if !fails.is_empty()) => format!("({})[]", write_type(t, name)),
         Ty::List(t) => format!("{}[]", write_type(t, name)),
         Ty::Map(k, v) => format!("Map<{}, {}>", write_type(k, name), write_type(v, name)),
+        Ty::Set(t) => format!("Set<{}>", write_type(t, name)),
         Ty::Entry(k, v) => format!("Entry<{}, {}>", write_type(k, name), write_type(v, name)),
         Ty::Optional(t) => format!("{}?", write_type(t, name)),
         Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
@@ -4391,7 +4430,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         (Ty::Optional(a), Ty::Optional(b)) => unify(a, b, known, name),
         (Ty::Optional(_), Ty::None) => {}
         (Ty::Optional(a), _) => unify(a, found, known, name),
-        (Ty::List(a), Ty::List(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => unify(a, b, known, name),
+        (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => unify(a, b, known, name),
         (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) => unify(a, b, known, name),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => {
             unify(a, c, known, name);

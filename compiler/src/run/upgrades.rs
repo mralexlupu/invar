@@ -146,6 +146,11 @@ impl<'a> Machine<'a, '_> {
                 }
                 Ok(Value::Map(Rc::new(out)))
             }
+            // Elements that become the same are one element.
+            Value::Set(items) => {
+                let items: Vec<Value<'a>> = items.keys().cloned().collect();
+                all(self, &items)?.map(Value::set)
+            }
             Value::Distinct(id, inner) => match step.values.get(id) {
                 Some(ValueStep { whole: Some(expr), .. }) => Ok(self.step_value(*expr, value, ready)?),
                 found => {

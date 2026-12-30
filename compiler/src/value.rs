@@ -30,6 +30,8 @@ pub(crate) enum Value<'a> {
     Char(char),
     List(Rc<Parts<'a>>),
     Map(Rc<Table<'a>>),
+    /// The elements are the keys, and every value is `Void`.
+    Set(Rc<Table<'a>>),
     Tuple(Rc<Parts<'a>>),
     Entry(Rc<(Value<'a>, Value<'a>)>),
     Data(usize, Rc<Parts<'a>>),
@@ -153,6 +155,14 @@ impl<'a> Table<'a> {
             }
         }
     }
+    /// Keeps only the entries whose key passes the test.
+    pub fn retain(&mut self, mut test: impl FnMut(&Value<'a>) -> bool) {
+        self.entries.retain(|(key, _)| test(key));
+        self.places = self.entries.iter().enumerate().map(|(i, (key, _))| (key.clone(), i)).collect();
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &Value<'a>> {
+        self.entries.iter().map(|(key, _)| key)
+    }
     pub fn remove(&mut self, key: &Value<'a>) {
         if let Some(i) = self.places.remove(key) {
             self.entries.remove(i);
@@ -175,7 +185,7 @@ impl PartialEq for Value<'_> {
             (Str(a), Str(b)) => a == b,
             (Char(a), Char(b)) => a == b,
             (List(a), List(b)) | (Tuple(a), Tuple(b)) => a == b,
-            (Map(a), Map(b)) => {
+            (Map(a), Map(b)) | (Set(a), Set(b)) => {
                 a.entries.len() == b.entries.len() && a.entries.iter().all(|(k, v)| b.get(k) == Some(v))
             }
             (Entry(a), Entry(b)) => a == b,
@@ -211,8 +221,8 @@ impl Hash for Value<'_> {
             Bytes(a) => a.hash(state),
             Char(a) => a.hash(state),
             List(a) | Tuple(a) | Data(_, a) => a.hash(state),
-            // Equal maps may differ in order.
-            Map(a) => a.entries.len().hash(state),
+            // Equal maps and sets may differ in order.
+            Map(a) | Set(a) => a.entries.len().hash(state),
             Entry(a) => a.hash(state),
             Enum(_, i, a) => (i, a).hash(state),
             Distinct(_, a) => a.hash(state),
@@ -229,6 +239,12 @@ impl<'a> Value<'a> {
     }
     pub fn list(items: Vec<Value<'a>>) -> Self {
         Value::List(parts(items))
+    }
+    /// Elements that are there already keep their first place.
+    pub fn set(items: impl IntoIterator<Item = Value<'a>>) -> Self {
+        let mut table = Table::default();
+        items.into_iter().for_each(|item| table.set(item, Value::Void));
+        Value::Set(Rc::new(table))
     }
     pub fn is_none(&self) -> bool {
         matches!(self, Value::None)
@@ -262,6 +278,7 @@ impl<'a> Value<'a> {
             (value, Ty::Optional(inner)) => value.has_type(inner),
             (Value::List(items), Ty::List(ty)) => items.iter().all(|v| v.has_type(ty)),
             (Value::Map(map), Ty::Map(k, v)) => map.entries.iter().all(|(a, b)| a.has_type(k) && b.has_type(v)),
+            (Value::Set(items), Ty::Set(ty)) => items.keys().all(|v| v.has_type(ty)),
             (Value::Tuple(items), Ty::Tuple(types)) => {
                 items.len() == types.len() && items.iter().zip(types).all(|(v, t)| v.has_type(t))
             }
@@ -283,6 +300,7 @@ impl<'a> Value<'a> {
             Ty::Str => Value::text(""),
             Ty::List(_) => Value::list(Vec::new()),
             Ty::Map(..) => Value::Map(Rc::default()),
+            Ty::Set(_) => Value::Set(Rc::default()),
             Ty::Optional(_) | Ty::None => Value::None,
             _ => return Option::None,
         })
@@ -317,6 +335,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
             let entry = |(k, v): &(Value, Value)| format!("{}: {}", show(program, k, true), show(program, v, true));
             format!("[{}]", map.entries.iter().map(entry).collect::<Vec<_>>().join(", "))
         }
+        Value::Set(items) => format!("[{}]", items.keys().map(|v| show(program, v, true)).collect::<Vec<_>>().join(", ")),
         Value::Tuple(items) => format!("({})", all(items)),
         Value::Entry(entry) => format!("{}: {}", show(program, &entry.0, true), show(program, &entry.1, true)),
         Value::Data(id, fields) => {

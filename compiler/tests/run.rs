@@ -99,7 +99,7 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run("Set<Int> numbers\nprint(\"{numbers.length}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = invar::run("Buffer<Int> numbers\nprint(\"{numbers.length}\")", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
     assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
@@ -430,6 +430,46 @@ fn test_blocks_report_what_failed() {
         "13: this is not true | ",
     ];
     assert_eq!(results, expected);
+}
+
+#[test]
+fn sets() {
+    prints(&[
+        ("Set<Int> s = [3, 1, 3]\ns += [2, 1]\nprint(\"{s} {s.length} {s.contains(2)} {s.contains(9)} {s.is_empty()}\")", "[3, 1, 2] 3 true false false"),
+        ("Set<String> s\nprint(\"{s} {s.is_empty()}\")\ns = [\"a\"]\nprint(\"{s}\")", "[] true\n[\"a\"]"),
+        ("Set<Int> a = [1, 2, 3]\nSet<Int> b = [3, 2, 5]\nprint(\"{a + b} {a - b} {a.intersect(b)} {a.remove(1)} {a}\")", "[1, 2, 3, 5] [1] [2, 3] [2, 3] [1, 2, 3]"),
+        ("Set<Int> a = [1, 2]\nprint(\"{a == [2, 1]} {[1] == a} {a.is_subset_of([1, 2, 3])} {a.is_subset_of([1])}\")", "true false true false"),
+        // Finding elements still works after some were left out.
+        ("Set<Int> a = [1, 2, 3, 4]\na -= [1, 3]\na += [4, 1]\nprint(\"{a} {a.contains(2)} {a.contains(3)}\")", "[2, 4, 1] true false"),
+        ("var s = [\"b\", \"a\", \"b\"].to_set()\nfor x in s { s += [\"{x}{x}\"] }\nprint(\"{s.to_list().sort_by(x => x)}\")", "[\"a\", \"aa\", \"b\", \"bb\"]"),
+        ("Int f(Set<Int> s = [1, 1]) => s.length\nprint(\"{f()} {f([1, 2, 2])}\")", "1 2"),
+        ("Set<Set<Int>> s = [[1, 2], [2, 1], []]\nMap<Set<Int>, Int> m = [[1, 2]: 5]\nprint(\"{s} {m[[2, 1]]}\")", "[[1, 2], []] 5"),
+        ("Set<T> unique<T: Hash>(T[] items) => items.to_set()\nprint(\"{unique([1, 1])}\")", "[1]"),
+        ("Set<Date> a = [Date(2027, 1, 2)]\nSet<Date> b = try json.decode(json.encode(a))\nSet<Int> c = try json.decode(\"[1, 1]\")\nprint(\"{a == b} {c}\")", "true [1]"),
+    ]);
+}
+
+#[test]
+fn generated_sets_shrink() {
+    let results = tests(
+        "test \"a\" for Set<Int> s { assert s.length < 2 }\n\
+         test \"b\" for Set<Int8> a, Set<Int8> b { assert (a - b) + a.intersect(b) == a\n assert a.is_subset_of(a + b) }\n\
+         test \"c\" for Set<Int> s { assert not s.to_list().any(x => x > 9) }",
+    );
+    assert!(results[0].contains("it fails when s = [0, ") || results[0].contains(", 0]"), "{}", results[0]);
+    assert_eq!(results[1], "ok");
+    assert!(results[2].contains("it fails when s = [10]"), "{}", results[2]);
+}
+
+#[test]
+fn removing_an_entity_drops_it_from_sets() {
+    prints(&[(
+        "entity A(String name) { }\nentity B(Set<A> all) { }\nstore S {\n table A items\n table B holders\n\
+         action fill() {\n var! a = items.add(A(\"a\"))\n var! b = items.add(A(\"b\"))\n holders.add(B([a, b, a]))\n }\n\
+         action drop() { try items.remove(items[0]) }\n}\nS! s = S.in_memory()\ntry s.fill()\ntry s.drop()\n\
+         print(\"{s.holders[0].all.to_list().map(a => a.name)} {s.holders[0].all.contains(s.items[0])}\")",
+        "[\"b\"] true",
+    )]);
 }
 
 #[test]

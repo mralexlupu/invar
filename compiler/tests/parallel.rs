@@ -72,12 +72,13 @@ fn every_kind_of_value_crosses_unchanged() {
             var! rest = (Code(\"c\"), 'd', Date(2027, 1, 15), true)
             Decimal! price = 12.50
             UInt8! small = 200
-            var! task = s.spawn(() => (shape, map, rest, price, small))
+            Set<Int>! set = [2, 1, 2]
+            var! task = s.spawn(() => (shape, map, rest, price, small, set))
             var! result = task.join()
-            assert result == (shape, map, rest, price, small)
+            assert result == (shape, map, rest, price, small, set)
             print(\"{result}\")
         }",
-        "(Line(Point(x: 1, y: 2.5, name: none), Point(x: 1, y: 2.5, name: \"b\")), [\"a\": [1, 2], \"b\": []], (\"c\", 'd', 2027-01-15, true), 12.5, 200)",
+        "(Line(Point(x: 1, y: 2.5, name: none), Point(x: 1, y: 2.5, name: \"b\")), [\"a\": [1, 2], \"b\": []], (\"c\", 'd', 2027-01-15, true), 12.5, 200, [2, 1])",
     );
 }
 

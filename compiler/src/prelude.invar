@@ -4,6 +4,7 @@
 //   @io        does input or output, so it is not pure
 //   @number    only for lists of numbers
 //   @strings   only for lists of strings
+//   @hash      only for lists whose elements can be keys
 //   @called    cannot be passed around, only called
 
 trait Global {
@@ -105,6 +106,7 @@ trait List {
     T[] sort_by<U: Ord>((T) => U key)
     Map<U, T[]> group_by<U: Hash>((T) => U key)
     (T[], T[]) partition((T) => Bool test)
+    @hash Set<T> to_set()
     @number T sum()
     @strings String join(String separator)
 }
@@ -118,6 +120,19 @@ trait Map {
     V[] values()
     Entry<K, V>[] entries()
     Map<K, V> remove(K key)
+}
+
+// T is the element type. `+` joins two sets, and `-` leaves out what the second one has.
+trait Set {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    Set<T> remove(T item)
+    // What both sets have.
+    Set<T> intersect(Set<T> other)
+    Bool is_subset_of(Set<T> other)
+    // In the order in which the elements were added.
+    T[] to_list()
 }
 
 // Halves round away from zero.

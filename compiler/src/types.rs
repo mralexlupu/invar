@@ -26,6 +26,7 @@ pub enum Ty {
     Void,
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
     /// One entry of a map, with `key` and `value`.
     Entry(Box<Ty>, Box<Ty>),
     Optional(Box<Ty>),
@@ -88,14 +89,14 @@ impl Ty {
     /// Whether `Type name` without a value is allowed.
     pub fn has_default(&self) -> bool {
         self.is_number()
-            || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Optional(_) | Ty::Unknown)
+            || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Optional(_) | Ty::Unknown)
     }
     pub fn any(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
         if test(self) {
             return true;
         }
         match self {
-            Ty::List(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => a.any(test),
+            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) => a.any(test),
             Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
@@ -115,6 +116,7 @@ impl Ty {
         match self {
             Ty::Param(name) => known.get(name).cloned().unwrap_or_else(|| self.clone()),
             Ty::List(a) => Ty::List(go(a)),
+            Ty::Set(a) => Ty::Set(go(a)),
             Ty::Sender(a) => Ty::Sender(go(a)),
             Ty::Receiver(a) => Ty::Receiver(go(a)),
             Ty::Task(a, fails) => Ty::Task(go(a), all(fails)),

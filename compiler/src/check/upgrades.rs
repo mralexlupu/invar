@@ -252,6 +252,12 @@ impl TypeReader<'_> {
                     self.eat(">").then_some(())?;
                     if word == "Map" { Ty::Map(key, value) } else { Ty::Entry(key, value) }
                 }
+                "Set" => {
+                    self.eat("<").then_some(())?;
+                    let element = Box::new(self.read()?);
+                    self.eat(">").then_some(())?;
+                    Ty::Set(element)
+                }
                 "Id" => {
                     self.eat("<").then_some(())?;
                     let Ty::Named(id) = self.read()? else { return None };

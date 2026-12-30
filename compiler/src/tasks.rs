@@ -29,6 +29,7 @@ pub(crate) enum Parcel {
     Char(char),
     List(Vec<Parcel>),
     Map(Vec<(Parcel, Parcel)>),
+    Set(Vec<Parcel>),
     Tuple(Vec<Parcel>),
     Entry(Box<(Parcel, Parcel)>),
     Data(usize, Vec<Parcel>),
@@ -57,6 +58,7 @@ impl Parcel {
             Value::Char(c) => Parcel::Char(*c),
             Value::List(items) => Parcel::List(all(items)?),
             Value::Map(map) => Parcel::Map(map.entries.iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
+            Value::Set(items) => Parcel::Set(items.keys().map(Parcel::pack).collect::<Option<_>>()?),
             Value::Tuple(items) => Parcel::Tuple(all(items)?),
             Value::Entry(entry) => Parcel::Entry(Box::new((Parcel::pack(&entry.0)?, Parcel::pack(&entry.1)?))),
             Value::Data(id, items) => Parcel::Data(*id, all(items)?),
@@ -91,6 +93,7 @@ impl Parcel {
                 }
                 Value::Map(Rc::new(map))
             }
+            Parcel::Set(items) => Value::set(items.iter().map(Parcel::unpack)),
             Parcel::Tuple(items) => Value::Tuple(all(items)),
             Parcel::Entry(entry) => Value::Entry(Rc::new((entry.0.unpack(), entry.1.unpack()))),
             Parcel::Data(id, items) => Value::Data(*id, all(items)),

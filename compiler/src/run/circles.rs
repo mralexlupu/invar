@@ -131,7 +131,7 @@ impl<'a> Node<'a> {
             Value::Entity(entity) => Node::Entity(entity.clone()),
             Value::Func(func) => Node::Func(func.clone()),
             Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => Node::Parts(parts.clone()),
-            Value::Map(map) => Node::Map(map.clone()),
+            Value::Map(map) | Value::Set(map) => Node::Map(map.clone()),
             Value::Entry(entry) => Node::Entry(entry.clone()),
             Value::Distinct(_, inner) => Node::Distinct(inner.clone()),
             Value::Task(started) => Node::Task(started.clone()),
@@ -194,7 +194,7 @@ impl<'a> Node<'a> {
             },
             Node::Slot(slot) => look(&*slot.try_borrow().ok()?),
             Node::Parts(parts) => parts[piece(parts.len())].iter().for_each(look),
-            // Keys come twice, because a map keeps them in two places.
+            // Keys come twice, because a map or set keeps them in two places.
             Node::Map(map) => map.entries[piece(map.entries.len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
@@ -599,7 +599,7 @@ impl<'a> Circles<'a> {
             match value {
                 Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => self.held.extend(Rc::into_inner(inner)),
                 Value::Entity(entity) => self.held.extend(Rc::into_inner(entity).map(|e| e.fields.take())),
-                Value::Map(map) => return map.entries.len(),
+                Value::Map(map) | Value::Set(map) => return map.entries.len(),
                 _ => {}
             }
             return 1;

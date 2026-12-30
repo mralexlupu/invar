@@ -494,7 +494,11 @@ impl<'a> Machine<'a, '_> {
             Some(place) => self.read(place)?,
             None => self.expr(items, env)?,
         };
-        let Value::List(list) = list else { return unsupported(items.span, "this loop") };
+        let list = match list {
+            Value::List(list) => list,
+            Value::Set(set) => parts(set.keys().cloned().collect()),
+            _ => return unsupported(items.span, "this loop"),
+        };
         for (index, item) in list.iter().enumerate() {
             let (size, bound) = (env.vars.len(), self.window.bound.len());
             self.matches(pattern, item, env)?;
