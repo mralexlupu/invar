@@ -16,8 +16,8 @@ entity Book(String title) {
 }
 ```
 
-**Status:** early design. The specification is a draft, and Invar is a working name. The parser compiles but its tests
-have not been run yet. There is no type checker, interpreter or code generator.
+**Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the
+samples and its tests pass on Linux. There is no type checker, interpreter or code generator yet, so programs cannot run.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar)

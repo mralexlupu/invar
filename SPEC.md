@@ -1,7 +1,7 @@
 # Invar: draft specification 0.3
 
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
-The name is a working name until a trademark check is done. Nothing here is implemented yet.
+The name is a working name until a trademark check is done. So far only the parser exists.
 
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
@@ -251,3 +251,4 @@ wrapper being correct. Foreign calls that may block are marked `@blocking` and r
 7. Do large image buffers need a checked "move" between domains?
 8. Are generics compiled as a copy per type (fast code) or shared (fast builds)?
 9. How do packages declare that they use `unsafe`?
+10. Windows Smart App Control blocks unsigned programs. How does Invar help developers sign the apps they ship?

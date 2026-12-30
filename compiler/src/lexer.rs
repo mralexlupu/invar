@@ -106,6 +106,8 @@ impl<'a> Lexer<'a> {
                 self.string()
             } else if c == '\'' {
                 self.char_literal()
+            } else if let Some(word) = self.foreign_operator() {
+                word
             } else if let Some(symbol) = self.symbol() {
                 match symbol {
                     "{" => depth += 1,
@@ -154,15 +156,18 @@ impl<'a> Lexer<'a> {
         if float { Tok::Float(text) } else { Tok::Int(text) }
     }
 
+    /// Reports `&&` or `||`, then reads it as the word that was meant.
+    fn foreign_operator(&mut self) -> Option<Tok> {
+        let start = self.pos;
+        let (written, instead) =
+            [("&&", "and"), ("||", "or")].into_iter().find(|(written, _)| self.rest().starts_with(written))?;
+        self.pos += written.len();
+        self.error(start, format!("`{written}` is not an operator"), Some(&format!("write `{instead}`")));
+        Some(Tok::Word(instead.into()))
+    }
+
     fn symbol(&mut self) -> Option<&'static str> {
         let start = self.pos;
-        for (written, instead) in [("&&", "and"), ("||", "or")] {
-            if self.rest().starts_with(written) {
-                self.pos += written.len();
-                self.error(start, format!("`{written}` is not an operator"), Some(&format!("write `{instead}`")));
-                return None;
-            }
-        }
         if let Some(symbol) = SYMBOLS.iter().find(|s| self.rest().starts_with(**s)) {
             self.pos += symbol.len();
             return Some(symbol);
