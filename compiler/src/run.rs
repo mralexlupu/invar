@@ -414,10 +414,13 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value, stmt.span, env)?,
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body, env)?,
-            StmtKind::While { condition, body } => {
-                while self.expr(condition, env)?.is_true() {
+            StmtKind::While { name, condition, body } => {
+                let size = env.vars.len();
+                while self.holds(name, condition, env)? {
                     self.go_on()?;
-                    match self.block(body, env) {
+                    let result = self.block(body, env);
+                    env.vars.truncate(size);
+                    match result {
                         Ok(_) | Err(Stop::Continue) => {}
                         Err(Stop::Break) => break,
                         Err(stop) => return Err(stop),
@@ -452,6 +455,17 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(Value::Void)
     }
 
+    /// Whether the block after a condition runs. With a name, that is when there is a value, which then gets the name.
+    fn holds(&mut self, name: &'a Option<Name>, condition: &'a Expr, env: &mut Env<'a>) -> Eval<'a, bool> {
+        let value = self.expr(condition, env)?;
+        let Some(name) = name else { return Ok(value.is_true()) };
+        let is_present = !matches!(value, Value::None);
+        if is_present {
+            bind(env, &name.text, value);
+        }
+        Ok(is_present)
+    }
+
     fn type_name(&self, ty: &Ty) -> String {
         if let Ty::Named(id) = ty { self.program.types[*id].name.clone() } else { "a value".into() }
     }
@@ -483,15 +497,18 @@ impl<'a, 'o> Machine<'a, 'o> {
             None => self.expr(items, env)?,
         };
         let list = match list {
-            Value::List(list) => list,
+            Value::List(list) => Items::List(list),
+            Value::Range(range) => Items::Range(range),
             // Changes to it during the loop do not matter to the loop.
-            Value::Buffer(buffer) => buffer.items.borrow().clone(),
-            Value::Set(set) => parts(set.keys().cloned().collect()),
+            Value::Buffer(buffer) => Items::List(buffer.items.borrow().clone()),
+            Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
             other => return self.for_received(&other, pattern, body, items.span, env),
         };
-        for index in 0..list.len() {
+        let mut next = 0;
+        while let Some(item) = list.get(next) {
+            let index = next;
+            next += 1;
             self.go_on()?;
-            let item = list[index].clone();
             let size = env.vars.len();
             self.matches(pattern, &item, env)?;
             let result = self.block(body, env);
@@ -675,6 +692,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 if let Some(Ty::Set(_)) = self.program.notes.get(&span) { Value::set(out) } else { Value::list(out) }
             }
+            ExprKind::Range { start: Some(start), end: Some(end), inclusive } => {
+                let (Value::Int(start), Value::Int(end)) = (self.expr(start, env)?, self.expr(end, env)?) else {
+                    return unsupported(span, "this range");
+                };
+                Value::Range(Rc::new(Range::new(start.into(), i128::from(end) + i128::from(*inclusive))))
+            }
+            ExprKind::Range { .. } => return unsupported(span, "a range without an end"),
             ExprKind::Map(entries) => {
                 let mut map = Table::default();
                 for (key, value) in entries {
@@ -751,10 +775,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 result => result?,
             },
-            ExprKind::Closure { params, body } => self.closure(params, body, self.program.captures.get(&span), env.clone()),
-            ExprKind::If { condition, then, otherwise } => {
-                if self.expr(condition, env)?.is_true() {
-                    self.block(then, env)?
+            ExprKind::Closure { params, body, .. } => self.closure(params, body, self.program.captures.get(&span), env.clone()),
+            ExprKind::If { name, condition, then, otherwise } => {
+                let size = env.vars.len();
+                if self.holds(name, condition, env)? {
+                    let result = self.block(then, env);
+                    env.vars.truncate(size);
+                    result?
                 } else if let Some(otherwise) = otherwise {
                     self.expr(otherwise, env)?
                 } else {
@@ -860,6 +887,27 @@ impl<'a, 'o> Machine<'a, 'o> {
                 self.match_all(patterns, parts, env)?
             }
             PatternKind::Literal(literal) => self.expr(literal, env)? == *value,
+            PatternKind::Range { start, end, inclusive } => {
+                let (start, end) = (self.expr(start, env)?, self.expr(end, env)?);
+                let last = if *inclusive { BinaryOp::LessEqual } else { BinaryOp::Less };
+                compare(BinaryOp::LessEqual, &start, value) && compare(last, value, &end)
+            }
+            PatternKind::Data { ty, fields } => {
+                let Value::Data(id, parts) = value else { return Ok(false) };
+                self.program.notes.get(&ty.span) == Some(&Ty::Named(*id)) && self.match_all(fields, parts, env)?
+            }
+            PatternKind::List { before, rest, after } => {
+                let Value::List(items) = value else { return Ok(false) };
+                let fixed = before.len() + after.len();
+                if items.len() < fixed || (rest.is_none() && items.len() > fixed) {
+                    return Ok(false);
+                }
+                let tail = items.len() - after.len();
+                if let Some(Rest { name: Some(name), .. }) = rest {
+                    bind(env, &name.text, Value::list(items[before.len()..tail].to_vec()));
+                }
+                self.match_all(before, items, env)? && self.match_all(after, &items[tail..], env)?
+            }
             PatternKind::Typed { ty, name } => {
                 bind(env, &name.text, value.clone());
                 match (value, self.program.notes.get(&ty.span)) {
@@ -1036,6 +1084,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             ExprKind::Index { object, index } => {
                 let Some(value) = self.chain(object, env)? else { return Ok(None) };
+                if let ExprKind::Range { start, end, inclusive } = &index.kind {
+                    return self.part_of_list(&value, start, end, *inclusive, index.span, env).map(Some);
+                }
                 let at = self.expr(index, env)?;
                 self.index(&value, &at, index.span).map(Some)
             }
@@ -1047,6 +1098,35 @@ impl<'a, 'o> Machine<'a, 'o> {
     fn receiver(&mut self, object: &'a Expr, optional: bool, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
         let value = self.chain(object, env)?;
         Ok(value.filter(|v| !(optional && v.is_none())))
+    }
+
+    /// `items[1..<4]`
+    fn part_of_list(&mut self, value: &Value<'a>, start: &'a Option<Box<Expr>>, end: &'a Option<Box<Expr>>, inclusive: bool, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+        let mut bound = |bound: &'a Option<Box<Expr>>| match bound {
+            Some(bound) => self.expr(bound, env).map(Some),
+            None => Ok(None),
+        };
+        let (start, end) = (bound(start)?, bound(end)?);
+        let Value::List(items) = value else { return unsupported(span, "a part of this") };
+        let place = |bound: &Option<Value<'a>>, missing: usize, last: usize| match bound {
+            Some(Value::Int(i)) => usize::try_from(*i).ok().filter(|i| *i <= last).ok_or(*i),
+            _ => Ok(missing),
+        };
+        let length = items.len();
+        // The last element that `..=` can name comes one before the last place that `..<` can.
+        let last = if inclusive { length.wrapping_sub(1) } else { length };
+        let outside = |i: i64| crash(span, format!("{i} lies outside the list, which has {length}, counted from 0"));
+        let start = match place(&start, 0, length) {
+            Ok(start) => start,
+            Err(i) => return outside(i),
+        };
+        let end = match place(&end, length, last) {
+            Ok(end) if inclusive && length > 0 => end + 1,
+            Ok(end) if !inclusive => end,
+            Ok(end) => return outside(end as i64),
+            Err(i) => return outside(i),
+        };
+        Ok(Value::list(items.get(start..end).unwrap_or(&[]).to_vec()))
     }
 
     fn index(&self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
@@ -1902,6 +1982,7 @@ fn rebuild<'a>(pattern: &Pattern, value: &Value<'a>, names: &mut std::slice::Ite
     };
     match (&pattern.kind, value) {
         (PatternKind::Tuple(patterns), Value::Tuple(parts)) => Value::Tuple(all(patterns, parts)),
+        (PatternKind::Data { fields, .. }, Value::Data(id, parts)) => Value::Data(*id, all(fields, parts)),
         (PatternKind::Variant { fields, .. }, Value::Enum(id, variant, parts)) => {
             Value::Enum(*id, *variant, all(fields, parts))
         }
@@ -1997,6 +2078,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Decimal(_) => "Decimal",
         Value::Date(_) => "Day",
         Value::List(_) => "List",
+        Value::Range(_) => "Range",
         Value::Map(_) => "Map",
         Value::Set(_) => "Set",
         Value::Bytes(_) => "Bytes",

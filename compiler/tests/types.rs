@@ -184,6 +184,142 @@ fn a_missing_value_must_be_handled() {
     ]);
 }
 
+#[test]
+fn a_condition_can_name_a_value() {
+    accepts(&[
+        "Int f(Int[] a) => if var! x = a.first { x + 1 } else { 0 }",
+        "Int f(Int[] a, Int[] b) => if var! x = a.first { x } else if var! x = b.first { x } else { 0 }",
+        "entity E(Int? n) {\n Int f() {\n if var! x = n { return x }\n return 0\n }\n}",
+        "func f(String path) {\n use file = try fs.open(path)\n while var! line = try file.read_line() { print(line) }\n}",
+        // The block may never run, so the code after it does.
+        "Int f(Int[] a) {\n while var! x = a.first { return x }\n return 0\n}",
+        "Int f(Int[] a) {\n if var! x = a.first { return x } else { return 0 }\n}",
+    ]);
+    rejects(&[
+        ("if var! x = 5 { print(\"{x}\") }", "this `Int` is never `none`"),
+        ("if var! x = none { print(\"{x}\") }", "always `none`"),
+        ("void f(Int? a) { if var! x = a { } }", "`x` is never used"),
+        ("void f(Int? a) {\n if var! x = a { print(\"{x}\") } else { print(\"{x}\") }\n}", "`x`"),
+        ("void f(Int? a) {\n if var! x = a { print(\"{x}\") }\n print(\"{x}\")\n}", "3: "),
+        ("void f(Int? a) { if var! a = a { print(\"{a}\") } }", "already exists"),
+        ("void f(Int? a) {\n if var! x = a {\n x = x + 1\n }\n}", "constant"),
+        ("Int f(Int[] a) {\n while var! x = a.first { return x }\n}", "not every path returns"),
+        ("void f(File g) { while var! x = g.read_line() { print(x) } }", "can fail"),
+    ]);
+}
+
+#[test]
+fn closures_can_state_their_types() {
+    accepts(&[
+        "var! double = (Int x) => x * 2\nprint(\"{double(2)}\")",
+        "(Int, Int) => Int f() => (Int a, Int b) => a + b",
+        "Int[] f(String[] a) => a.map((String s) => s.length)",
+        "Decimal f(Int[] a) => a.fold(0, (Decimal sum, Int x) => sum + x.to_decimal())",
+        "T[] f<T>(T[] a) {\n var! same_one = (T x) => x\n return a.map(same_one)\n}",
+        "var! f = (Int? x, Map<String, Int> m) => (x ?? 0) + m.length\nprint(\"{f(none, [:])}\")",
+    ]);
+    rejects(&[
+        ("Int[] f(Int[] a) => a.map((String x) => x.length)", "this parameter is `Int` here, not `String`"),
+        ("var! f = (Int x) => x\nprint(\"{f(\"a\")}\")", "expected `Int`"),
+        ("var! f = (Oops _x) => 1\nprint(\"{f(1)}\")", "no type named `Oops`"),
+        ("var! f = x => x\nprint(\"{f(1)}\")", "as in `(Int x) => ...`"),
+        ("Int[] f(Int[] a) => a.map((Int x, Int y) => x + y)", "takes 2 values, but 1 is expected"),
+    ]);
+}
+
+#[test]
+fn list_methods_have_types() {
+    accepts(&[
+        "Int[] f(Int[][] a) => a.flat_map(x => x)",
+        "(Int, String)[] f(Int[] a, String[] b) => a.zip(b)",
+        "String? f(String[] a) => a.min_by(s => s.length) ?? a.max_by(s => s)",
+        "Int f(Int[] a) => a.count(x => x > 1)",
+        // A literal takes its type from the result.
+        "Decimal f(Int[] a) => a.fold(0, (sum, x) => sum + x.to_decimal())",
+        "Int[] f(Int[] a) => a.fold([], (all, x) => [x] + all)",
+        "T f<T>(T a) => a\nFloat! x = f(1)\nprint(\"{x} {f(2) + 1}\")",
+        "Int f(String[] a) => a.fold(0, (sum, s) => sum + s.length)",
+        "Int[] f(Int[] a) => a.fold<Int[]>([], (all, x) => [x] + all)",
+        "func f(String[] a) => try a.flat_map(p => [try fs.read_text(p)])",
+    ]);
+    rejects(&[
+        ("Int[] f(Int[] a) => a.flat_map(x => x)", "expected `(Int) => Int[]`, found `(Int) => Int`"),
+        ("data P(Int x)\nP? f(P[] a) => a.min_by(p => p)", "has no order"),
+        ("Int f(Int[] a) => a.count(x => x)", "Bool"),
+        ("T f<T>(T a) => a\nString! x = f(1)\nprint(x)", "expected `String`, found `Int`"),
+        ("String f(Int[] a) => a.fold(\"\", (_s, x) => x)", "String"),
+        ("Int? f(Int[] a) => a.max_by(x => x) + 1", "may be `none`"),
+    ]);
+}
+
+#[test]
+fn ranges_and_parts_of_lists() {
+    accepts(&[
+        "Int f(Int n) {\n Int total\n for i in 0..<n + 1 { total += i }\n for i in (1..=10).reverse().step(n) { total += i }\n return total\n}",
+        "pure Int[] f(Int[] a) => a[1..] + a[..<2] + a[..=0] + a[1..<a.length - 1]",
+        "Bool f(Int n) => match n {\n -5..=5 => true\n 6..<9 => false\n _ => true\n}",
+        "Bool f(Decimal n) => match n {\n 0..=0.5 => true\n _ => false\n}",
+        "Bool f(Int? n) => match n {\n 1..=5 => true\n none => false\n _ => true\n}",
+        "var! r = 0..<3\nfor i in r { print(\"{i}\") }",
+    ]);
+    rejects(&[
+        ("for i in 0..<\"a\" { print(\"{i}\") }", "expected `Int`"),
+        ("for var i in 0..<3 { i = 1 }", "cannot be changed"),
+        ("for i in 0..<3 {\n i = i + 1\n}", "constant in this loop"),
+        ("print(\"{0..<3}\")", "cannot be written as text"),
+        ("print(\"{(0..<3) == (0..<3)}\")", "cannot be compared"),
+        ("void f(Range _r) {}", "no type named `Range`"),
+        ("print(\"abc\"[0..<2])", "only a list can be cut"),
+        ("Int[] a = [1]\na[0..] = [2]\nprint(\"{a}\")", "a part of a list cannot be assigned"),
+        ("Int f(Int[] a) => a[1..]", "expected `Int`, found `Int[]`"),
+        ("Int f(Int n) => match n {\n 1..=5 => 1\n}", "does not cover `_`"),
+        ("Int f(Int n) => match n {\n 5..=1 => 1\n _ => 2\n}", "this range is empty"),
+        ("Int f(Int n) => match n {\n 5..<5 => 1\n _ => 2\n}", "this range is empty"),
+        ("Int f(Int n) => match n {\n 1..=5 => 1\n 1..=5 => 3\n _ => 2\n}", "already cover"),
+    ]);
+}
+
+#[test]
+fn patterns_open_data_and_lists() {
+    let point = "data Point(Int x, Bool on)\n";
+    for case in [
+        "Int f(Point p) => match p {\n Point(x, true) => x\n Point(_, false) => 0\n}",
+        "Int f(Point? p) => match p {\n none => 1\n Point(x, _) => x\n}",
+        "Int f(Point[] a) {\n Int total\n for Point(x, _) in a { total += x }\n return total\n}",
+        "void f() {\n Point[] a\n for var Point(x, _on) in a { x += 1 }\n}",
+        "Int f(Point[] a) => match a {\n [] => 0\n [Point(x, _)] => x\n [Point(x, _), .., Point(y, _)] => x + y\n}",
+    ] {
+        accepts(&[&format!("{point}{case}")]);
+    }
+    accepts(&[
+        "Int f(Int[] a) => match a {\n [] => 0\n [first, ..rest] => first + rest.length\n}",
+        "Int f(Int[] a) => match a {\n [.., last] => last\n [] => 0\n}",
+        "Int f(Bool[] a) => match a {\n [true, ..] => 1\n [.., false] => 2\n [false, .., true] => 3\n [] => 4\n}",
+        "Int f(Int[]? a) => match a {\n none => 0\n [..] => 1\n}",
+        "Int f(Int[][] a) => match a {\n [[x, ..], ..] => x\n [[], ..] => 1\n [] => 2\n}",
+        "data A(Int n)\ndata B(Int n)\nvoid f(Int x) fails A | B {\n if x > 1 { fail A(x) }\n fail B(x)\n}\nf(1) catch e {\n match e {\n A(n) => print(\"{n}\")\n B b => print(\"{b.n}\")\n }\n}",
+    ]);
+    for (rest, expected) in [
+        ("Int f(Point p) => match p {\n Point(x, true) => x\n}", "does not cover `Point(_, false)`"),
+        ("Int f(Point p) => match p {\n Point(x) => x\n}", "`Point` has 2 fields, but this lists 1"),
+        ("Int f(Int p) => match p {\n Point(x, _) => x\n _ => 1\n}", "this is `Int`, not `Point`"),
+        ("Int f(Point p) => match p {\n Point(_, _) => 1\n _ => 1\n}", "already cover"),
+        ("entity E(Int n)\nInt f(E e) => match e {\n E(n) => n\n _ => 1\n}", "not `data`"),
+    ] {
+        rejects(&[(&format!("{point}{rest}"), expected)]);
+    }
+    rejects(&[
+        ("Int f(Int[] a) => match a {\n [] => 0\n [x] => x\n}", "does not cover `[_, _, ..]`"),
+        ("Int f(Int[] a) => match a {\n [x, ..] => x\n}", "does not cover `[]`"),
+        ("Int f(Int[] a) => match a {\n [] => 0\n [_, _, ..] => 1\n}", "does not cover `[_]`"),
+        ("Int f(Bool[] a) => match a {\n [] => 0\n [true, ..] => 1\n}", "does not cover `[false, ..]`"),
+        ("Int f(Int[] a) => match a {\n [..] => 0\n [_] => 1\n}", "already cover"),
+        ("Int f(Int a) => match a {\n [] => 0\n _ => 1\n}", "this is `Int`, not a list"),
+        ("void f(Int[][] a) {\n for [x, y] in a { print(\"{x}{y}\") }\n}", "does not cover `[]`"),
+        ("void f() {\n Int[][] a\n for var [..all] in a { all = [] }\n}", "cannot be changed in place"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {
@@ -629,6 +765,7 @@ fn views() {
         "for var item in items { Checkbox(item.name, bind: item.done) }\nfor (i, item) in items.enumerate() { Text(\"{i}{item.name}\") }",
         "part(1)\npart(a: 1, b: n)\nfor item in items { small(item) }",
         "Item! item = chosen ?? return\nText(item.name)",
+        "if var! item = chosen { Checkbox(item.name, bind: on) } else { Text(\"none\") }",
         "Item?! item = chosen\nif item != none { small(item) } else { Text(\"none\") }",
         "for item in items {\n    if item.done { continue }\n    small(item)\n}",
         "Text(\"{ui.today}\")\nText(\"{items.filter(i => i.done).length}\")",

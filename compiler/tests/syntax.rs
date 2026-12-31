@@ -25,6 +25,10 @@ fn show(e: &Expr) -> String {
         }
         ExprKind::Unary { op, value } => format!("({op:?} {})", show(value)),
         ExprKind::Binary { op, left, right } => format!("({} {op:?} {})", show(left), show(right)),
+        ExprKind::Range { start, end, inclusive } => {
+            let bound = |bound: &Option<Box<Expr>>| bound.as_ref().map_or(String::new(), |b| show(b));
+            format!("({} {} {})", bound(start), if *inclusive { "..=" } else { "..<" }, bound(end))
+        }
         ExprKind::Try(value) => format!("(try {})", show(value)),
         ExprKind::Fallback { value, fallback } => format!("({} ?? {})", show(value), show(fallback)),
         ExprKind::Catch { value, fallback } => format!("({} catch {})", show(value), show(fallback)),
@@ -33,7 +37,7 @@ fn show(e: &Expr) -> String {
         ExprKind::Fail(value) => format!("fail {}", show(value)),
         ExprKind::Continue => "continue".into(),
         ExprKind::With { object, fields } => format!("({} with {})", show(object), fields.len()),
-        ExprKind::Closure { params, body } => match &**body {
+        ExprKind::Closure { params, body, .. } => match &**body {
             Body::Expr(body) => format!("({} => {})", params.len(), show(body)),
             Body::Block(_) => format!("({} => block)", params.len()),
         },
@@ -80,6 +84,9 @@ fn operators_group_as_the_spec_says() {
         ("[:]", "map0"),
         ("[\"a\": 1, \"b\": 2]", "map2"),
         ("a < b", "(a Less b)"),
+        ("0..<n + 1", "(0 ..< (n Add 1))"),
+        ("a[1..]", "a[(1 ..< )]"),
+        ("a[..=-1]", "a[( ..= (Negate 1))]"),
         ("channel<Hit>(1)", "channel<1>(1)"),
     ] {
         assert_eq!(read(source), expected, "in {source}");
@@ -157,6 +164,18 @@ fn mistakes_are_explained() {
         ("entity Staff(Person! p) {\n expose name\n}", 2, 9, "related entity", "name.name"),
         ("f(a: 1, 2)", 1, 9, "needs a label", "labelled"),
         ("a = \"x{}\"", 1, 7, "no value", "literal brace"),
+        ("if var x = a { }", 1, 4, "always constant", "`var!`"),
+        ("while var! x = a = b { }", 1, 18, "assigns", "`==`"),
+        ("a = (Int x, y) => x", 1, 5, "only some", "all of them"),
+        ("a = (Int! x) => x", 1, 9, "always constant", "remove"),
+        ("a = 1..5", 1, 6, "whether the end", "`..<`"),
+        ("a = b[..]", 1, 7, "expected a value", "items[1..]"),
+        ("match a {\n 1..5 => b\n}", 2, 3, "whether the end", "`..=`"),
+        ("match a {\n [.., b, ..] => b\n}", 2, 10, "at most one", "which elements"),
+        ("a = \"\"\"b\"\"\"", 1, 5, "on the line after", "line break"),
+        ("a = \"\"\"\n b", 1, 5, "no closing", "line of its own"),
+        ("a = \"\"\"\n  b\n c\n  \"\"\"", 3, 1, "indented less", "closing"),
+        ("a = \"\"\"\n b\\\n \"\"\"", 2, 3, "nothing follows", "backslash"),
         ("func f() fails Oops { }", 1, 10, "already infers", "`func`"),
     ] {
         let (_, errors) = invar::parse(source);

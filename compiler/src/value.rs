@@ -31,6 +31,7 @@ pub(crate) enum Value<'a> {
     Bytes(Rc<[u8]>),
     Char(char),
     List(Rc<Parts<'a>>),
+    Range(Rc<Range>),
     Map(Rc<Table<'a>>),
     /// The elements are the keys, and every value is `Void`.
     Set(Rc<Table<'a>>),
@@ -52,6 +53,50 @@ pub(crate) enum Value<'a> {
     Mutex(Arc<Lock<'a>>),
     Atomic(Arc<AtomicI64>),
     File(Rc<crate::files::OpenFile>),
+}
+
+/// The numbers `first`, `first + step` and so on. The wide type holds every range of `Int` and its count.
+#[derive(PartialEq)]
+pub(crate) struct Range {
+    pub first: i128,
+    pub count: i128,
+    /// Negative when counting down.
+    pub step: i128,
+}
+
+impl Range {
+    /// From `start` up to but not including `end`.
+    pub fn new(start: i128, end: i128) -> Self {
+        Range { first: start, count: (end - start).max(0), step: 1 }
+    }
+    pub fn at(&self, i: i128) -> i64 {
+        // Every number of a range lies between two `Int`s.
+        (self.first + i * self.step) as i64
+    }
+    pub fn every(&self, by: i64) -> Self {
+        let by = i128::from(by);
+        let count = (self.count + by - 1) / by;
+        // With one number or none, the distance means nothing and could grow without end.
+        Range { first: self.first, count, step: if count > 1 { self.step * by } else { 1 } }
+    }
+    pub fn reverse(&self) -> Self {
+        Range { first: self.first + (self.count - 1).max(0) * self.step, count: self.count, step: -self.step }
+    }
+}
+
+/// What a loop goes over.
+pub(crate) enum Items<'a> {
+    List(Rc<Parts<'a>>),
+    Range(Rc<Range>),
+}
+
+impl<'a> Items<'a> {
+    pub fn get(&self, i: usize) -> Option<Value<'a>> {
+        match self {
+            Items::List(list) => list.get(i).cloned(),
+            Items::Range(range) => ((i as i128) < range.count).then(|| Value::Int(range.at(i as i128))),
+        }
+    }
 }
 
 /// A list that changes in place. It shares its elements with a frozen list until one of them changes.
@@ -208,6 +253,7 @@ impl PartialEq for Value<'_> {
             (Map(a), Map(b)) | (Set(a), Set(b)) => {
                 a.entries.len() == b.entries.len() && a.entries.iter().all(|(k, v)| b.get(k) == Some(v))
             }
+            (Range(a), Range(b)) => a == b,
             (Entry(a), Entry(b)) => a == b,
             (Data(s, a), Data(t, b)) => s == t && a == b,
             (Enum(s, i, a), Enum(t, j, b)) => s == t && i == j && a == b,
@@ -236,7 +282,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
+            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -348,6 +394,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Char(c) if quoted => format!("{c:?}"),
         Value::Char(c) => c.to_string(),
         Value::Bytes(bytes) => hex(bytes),
+        Value::Range(_) => "a range".into(),
         Value::Scope(_) => "a scope".into(),
         Value::Task(_) => "a task".into(),
         Value::Sender(_) => "a sender".into(),

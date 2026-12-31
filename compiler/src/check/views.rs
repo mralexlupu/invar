@@ -193,8 +193,8 @@ impl<'a> Checker<'a> {
 
     fn view_expr(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::If { condition, then, otherwise } => {
-                self.branches(condition, |c| c.view_block(then), |c| {
+            ExprKind::If { name, condition, then, otherwise } => {
+                self.branches(name, condition, |c| c.view_block(then), |c| {
                     if let Some(otherwise) = otherwise {
                         c.view_expr(otherwise);
                     }

@@ -224,6 +224,104 @@ fn functions_closures_and_loops() {
 }
 
 #[test]
+fn conditions_that_name_a_value() {
+    prints(&[
+        ("Int[] a = [1, 2, 3]\nwhile var! x = a.first {\n    a = a.drop(1)\n    if x == 2 { continue }\n    print(\"{x}\")\n}\nprint(\"{a}\")", "1\n3\n[]"),
+        ("Int[] a = [1, 2, 3]\nwhile var! x = a.first {\n    if x == 2 { break }\n    a = a.drop(1)\n}\nvar! x = 9\nprint(\"{a} {x}\")", "[2, 3] 9"),
+        ("Bool?! b = false\nif var! x = b { print(\"{x}\") } else { print(\"none\") }", "false"),
+        ("Int f(Int? a, Int? b) => if var! x = a { x } else if var! y = b { y * 10 } else { 0 }\nprint(\"{f(1, 2)} {f(none, 2)} {f(none, none)}\")", "1 20 0"),
+        // Each round has a constant of its own.
+        ("(() => Int)[] all\nInt[] a = [1, 2]\nwhile var! x = a.first {\n    a = a.drop(1)\n    all += [() => x]\n}\nprint(\"{all.map(f => f())}\")", "[1, 2]"),
+        ("entity E {\n    Int? n = 4\n    Int f() {\n        if var! x = n {\n            n = none\n            return x\n        }\n        return 0\n    }\n}\nvar! e = E()\nprint(\"{e.f()} {e.f()}\")", "4 0"),
+    ]);
+}
+
+#[test]
+fn closures_with_types() {
+    prints(&[
+        ("var! double = (Int x) => x * 2\nprint(\"{[1, 2].map(double)} {double(4)}\")", "[2, 4] 8"),
+        ("var! f = (\n    Int a,\n    String b,\n) => {\n    return \"{a}{b}\"\n}\nprint(f(1, \"x\"))", "1x"),
+        ("var! f = (Int x) => x + 1\nscope s {\n    var! t = s.spawn(() => f(1))\n    print(\"{t.join()}\")\n}", "2"),
+    ]);
+}
+
+#[test]
+fn more_list_methods() {
+    prints(&[
+        ("print(\"{[1, 2, 3].flat_map(x => [x, x * 10].take(x - 1))}\")", "[2, 3, 30]"),
+        ("print(\"{[1, 2, 3].zip([\"a\", \"b\"])}\")", "[(1, \"a\"), (2, \"b\")]"),
+        ("var! w = [\"bb\", \"a\", \"cc\", \"d\"]\nprint(\"{w.min_by(s => s.length)} {w.max_by(s => s.length)} {w.count(s => s.length > 1)}\")", "a bb 2"),
+        ("Int[] a\nprint(\"{a.min_by(x => x)} {a.max_by(x => x)} {a.count(x => x > 0)} {a.fold(7, (s, x) => s + x)}\")", "none none 0 7"),
+        ("print(\"{[1, 2, 3].fold(\"\", (s, x) => \"{s}{x}\")} {[1, 2].fold<Int[]>([], (all, x) => [x] + all)}\")", "123 [2, 1]"),
+        ("Decimal! total = [1, 2].fold<Decimal>(0.5, (sum, x) => sum + x.to_decimal())\nprint(\"{total}\")", "3.5"),
+        ("data Bad(Int n)\nInt f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{[1, 2, 3].fold(0, (s, x) => s + try f(x)) catch 9}\")", "9"),
+    ]);
+}
+
+#[test]
+fn ranges() {
+    let all = |range: &str| format!("Int[] all\nfor i in {range} {{ all += [i] }}\nprint(\"{{all}}\")");
+    for (range, expected) in [
+        ("0..<3", "[0, 1, 2]"),
+        ("1..=3", "[1, 2, 3]"),
+        ("3..<3", "[]"),
+        ("5..=1", "[]"),
+        ("(0..<10).step(4)", "[0, 4, 8]"),
+        ("(0..=8).step(4)", "[0, 4, 8]"),
+        ("(1..=4).reverse()", "[4, 3, 2, 1]"),
+        ("(1..=10).reverse().step(3)", "[10, 7, 4, 1]"),
+        ("(0..<10).step(4).reverse()", "[8, 4, 0]"),
+        ("(5..=1).reverse()", "[]"),
+        ("9223372036854775806..=9223372036854775807", "[9223372036854775806, 9223372036854775807]"),
+        ("(0..<3).step(9223372036854775807).step(9223372036854775807)", "[0]"),
+    ] {
+        prints(&[(&all(range), expected)]);
+    }
+    prints(&[
+        // The numbers are made one by one.
+        ("for i in 0..<9000000000000000000 {\n    if i == 1 { continue }\n    if i > 2 { break }\n    print(\"{i}\")\n}", "0\n2"),
+        ("String grade(Int n) => match n {\n    50..=100 => \"pass\"\n    -5..<50 => \"fail\"\n    _ => \"?\"\n}\nprint(\"{[100, 50, 49, -5, -6, 101].map(grade)}\")", "[\"pass\", \"pass\", \"fail\", \"fail\", \"?\", \"?\"]"),
+        ("Bool f(Decimal n) => match n {\n    0..=0.5 => true\n    _ => false\n}\nprint(\"{f(0.5)} {f(0.51)}\")", "true false"),
+        ("var! r = 1..=3\nscope s {\n    var! t = s.spawn(() => {\n        Int sum\n        for i in r { sum += i }\n        return sum\n    })\n    print(\"{t.join()}\")\n}", "6"),
+        ("var! a = [1, 2, 3, 4]\nprint(\"{a[1..<3]} {a[2..]} {a[..<1]} {a[..=1]} {a[4..]} {a[0..=3]} {a[3..<1]}\")", "[2, 3] [3, 4] [1] [1, 2] [] [1, 2, 3, 4] []"),
+        ("Int[] a\nprint(\"{a[0..]} {a[..<0]}\")", "[] []"),
+    ]);
+    stops(&[
+        ("for i in (0..<3).step(0) { print(\"{i}\") }", "`step` needs a number of 1 or more"),
+        ("var! a = [1, 2]\nprint(\"{a[1..<3]}\")", "3 lies outside the list, which has 2"),
+        ("var! a = [1, 2]\nprint(\"{a[0..=2]}\")", "2 lies outside the list"),
+        ("var! a = [1, 2]\nprint(\"{a[-1..]}\")", "-1 lies outside the list"),
+        ("Int[] a\nprint(\"{a[..=0]}\")", "0 lies outside the list"),
+    ]);
+}
+
+#[test]
+fn data_and_list_patterns() {
+    prints(&[
+        ("data P(Int x, Int y)\nInt f(P p) => match p {\n    P(0, y) => y\n    P(x, _) => x * 10\n}\nprint(\"{f(P(0, 5))} {f(P(2, 5))}\")", "5 20"),
+        ("data P(Int x, Int y)\nP[] all = [P(1, 2), P(3, 4)]\nfor var P(x, y) in all { x += y }\nprint(\"{all.map(p => p.x)}\")", "[3, 7]"),
+        ("String f(Int[] a) => match a {\n    [] => \"none\"\n    [x] => \"one {x}\"\n    [0, .., 0] => \"zeros\"\n    [first, ..rest, last] => \"{first} {rest} {last}\"\n}\nprint(\"{f([])}, {f([1])}, {f([0, 5, 0])}, {f([1, 2])}, {f([1, 2, 3, 4])}\")", "none, one 1, zeros, 1 [] 2, 1 [2, 3] 4"),
+        ("Int sum(Int[] a) => match a {\n    [] => 0\n    [first, ..rest] => first + sum(rest)\n}\nprint(\"{sum([1, 2, 3])}\")", "6"),
+        ("data A(Int n)\ndata B(Int n)\nvoid f(Int x) fails A | B {\n    if x > 1 { fail A(x) }\n    fail B(x)\n}\nfor x in [1, 2] {\n    f(x) catch e {\n        match e {\n            A(n) => print(\"a{n}\")\n            B(n) => print(\"b{n}\")\n        }\n    }\n}", "b1\na2"),
+    ]);
+}
+
+#[test]
+fn long_and_raw_text() {
+    prints(&[
+        ("var! n = 5\nprint(\"\"\"\n    a {n}\n      b\\t\\{\n\n    \"c\" \"\"\n    \"\"\")", "a 5\n  b\t{\n\n\"c\" \"\""),
+        ("String s = \"\"\"\n    \"\"\"\nprint(\"{s.length}\")", "0"),
+        // A last empty line is part of the text.
+        ("String s = \"\"\"\n    a\n\n    \"\"\"\nprint(\"{s.length}\")", "2"),
+        // Line breaks are the same on every computer.
+        ("print(\"\"\"\r\n  a\r\n\r\n  b\r\n  \"\"\".replace(\"\\n\", \"|\"))\r\n", "a||b"),
+        ("print(r\"C:\\new\\{temp}\")", "C:\\new\\{temp}"),
+        ("print(r\"\"\"\n  a\\d{2}\n    \"b\"\n  \"\"\")", "a\\d{2}\n  \"b\""),
+        ("var! r = 1\nprint(\"{r}\")", "1"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

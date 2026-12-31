@@ -80,6 +80,11 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
 - A `Char` is written `'a'`.
 - Strings are immutable and interpolate: `"Hello {name}"`. A literal brace is `\{`.
+  - `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""`,
+    which has a line of its own, is taken off every line. A line with less is an error, unless it is empty. The text ends
+    before the last line break. `{name}` and escapes work as usual. Line breaks are always `\n`, also in files from
+    Windows.
+  - `r"C:\new\{temp}"` is raw text: no escapes and no interpolation. `r"""` does the same for several lines.
 - `Pointer` is an address that C code gave out (section 11).
 - `type UserId = distinct Int` creates a separate type. Build it with `UserId(5)` and read it with `.value`.
 
@@ -119,8 +124,10 @@ The name is a working name until a trademark check is done. So far a parser, mos
 ### Optionals
 - `T?` holds a `T` or `none`. A `T` is accepted wherever a `T?` is expected.
 - After a check against `none`, including one earlier in the same `and` or `or`, a constant or an uncaptured local is
-  treated as a `T`. An entity's variable fields are not, because another task may change them; copy the field to a
-  constant first.
+  treated as a `T`. An entity's variable fields are not, because another task may change them; name the value with
+  `if var!` instead.
+- `if var! member = book.borrower { ... }` runs the block if the value is not `none`. The constant exists only inside the
+  block, not in the `else`. `while var! line = try file.read_line() { ... }` reads the value again each time.
 - `a?.b` continues only if `a` is present. `a ?? b` supplies a fallback, which may be `return`, `fail`,
   `continue` or `break`.
 - Nested optionals (`T??`) do not exist. A type parameter never stands for an optional, so a map cannot hold
@@ -144,6 +151,10 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - `for var item in items` allows assignment to `item`, which replaces that element of `items`.
 - Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
   and `partition` (matching and not matching).
+  - `count` says how many match. `flat_map` joins the lists that a function gives. `a.zip(b)` pairs up two lists and is as
+    long as the shorter one.
+  - `min_by` and `max_by` give the first element with the smallest or largest key, or `none` for an empty list.
+  - `items.fold(0, (sum, x) => sum + x)` combines all elements, from the first to the last.
 - `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
   `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
   - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)` and `clear` change it too. `get(i)` gives an optional.
@@ -159,16 +170,30 @@ The name is a working name until a trademark check is done. So far a parser, mos
   `pub` and recursive functions must state them.
 - Function bodies use `return`. A single expression can be written `Int double(Int x) => x * 2`.
 - `x => expr` and `(a, b) => { ... }` are closures. Their type is written `(Int, Int) => Int`. A function's name
-  without parentheses is a function value. `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
+  without parentheses is a function value. A closure may state the types of its parameters, all or none:
+  `var! double = (Int x) => x * 2`. This is needed only where the context does not give them.
+- `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
 - Arguments are positional or labelled. After the first labelled argument, all must be labelled.
 - `if` and `match` can be used as values; each branch's value is its last expression.
 - `for item in items { ... }` and `while condition { ... }` are the loops.
-- `match` must cover every case. Patterns are variants, literals, tuples, names, `Type name` and `_`, with optional
-  `if` guards.
+- `match` must cover every case. Patterns are variants, literals, ranges, tuples, `data`, lists, names, `Type name` and
+  `_`, with optional `if` guards.
+  - `Point(x, _)` opens a `data` value. It lists every field, in order.
+  - `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
+    Covering every case includes every length.
+  - `50..=100 => "pass"` matches numbers of any type, `Decimal` and `Float` too. A range that can never match is an error.
+
+### Ranges
+- `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
+- `for i in 0..<10` goes over the numbers, which are `Int`. If the start is past the end, there are none.
+- `(0..<100).step(10)` skips and `(1..=10).reverse()` counts down. A step below 1 panics.
+- `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
+  bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
+- A constant can hold a range, but its type has no name, so a field or parameter cannot.
 
 ### Operator order
-From tightest to loosest: calls, `.`, `[ ]` and `with`; `try` and unary `-`; `*` `/` `%`; `+` `-`; comparisons, which
-cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means `(try a()) ?? b`.
+From tightest to loosest: calls, `.`, `[ ]` and `with`; `try` and unary `-`; `*` `/` `%`; `+` `-`; ranges;
+comparisons, which cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means `(try a()) ?? b`.
 
 ### Purity
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
@@ -652,38 +677,11 @@ T twice<T: Number>(T x) => x + x
 - `T: Number` stands for any built-in number type. It allows `+`, `-`, `*`, comparisons and number literals. There is no `/`,
   because `Decimal` has none.
 
-### Ranges
-- `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
-- A range works in `for` and as a pattern: `50..=100 => "pass"`. One whose start is past its end is empty.
-- In `for`, `(0..<100).step(10)` skips and `(1..=10).reverse()` counts down. A step below 1 panics.
-- `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
-  bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
-
-### Lambdas
-- A closure may state the types of its parameters, all or none: `var! double = (Int x) => x * 2`. This is needed only where
-  the context does not give them.
-
-### Patterns
-- `Point(x, _)` opens a `data` value. It lists every field, in order.
-- `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
-- `match` must still cover every case, which for lists includes every length.
-
-### Optionals
-```
-if var! member = book.borrower { print(member.name) }
-while var! line = try file.read_line() { print(line) }
-```
-- `if var! name = value` runs the block if the value is not `none`. The constant exists only inside the block, so this also
-  works for an entity's variable field. `while` reads the value again each time.
-
 ### Text
-- `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""` is
-  taken off every line; a line with less is an error. The text ends before the last line break. `{name}` works as usual.
 - `to_text` works on all numbers and dates: `x.to_text(decimals: 2)`, `n.to_text(width: 8)`,
   `due.to_text("d MMMM yyyy")`. There are no format codes inside `{ }`.
 - `to_text` writes English names and a decimal point on every computer. `due.to_text("d MMMM yyyy", locale: Locale.user())`
   follows the user's language.
-- `r"C:\new\{temp}"` is raw text: no escapes and no interpolation. `r"""` does the same for several lines.
 
 ### Parallel work on lists
 ```
@@ -819,20 +817,18 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 ### Lists
 | Group | New functions |
 |---|---|
-| Change | `flat_map` `filter_map` `flatten` `zip` `unzip` `insert_at` |
+| Change | `filter_map` `flatten` `unzip` `insert_at` |
 | Select | `take_while` `drop_while` `unique` `unique_by` |
 | Search | `find_last` `index_of` `find_index` |
-| Reduce | `fold` `reduce` `running_fold` `count` `sum_by` `combine_all` |
-| Order | `sort` `sort_with` `min` `max` `min_by` `max_by` `is_sorted` |
+| Reduce | `reduce` `running_fold` `sum_by` `combine_all` |
+| Order | `sort` `sort_with` `min` `max` `is_sorted` |
 | Group | `count_by` `index_by` `to_map` |
 | Split | `chunks` `windows` `chunk_by` |
 
 ```
-U fold<U>(U start, (U, T) => U step)
 T? reduce((T, T) => T combine)                 // none if the list is empty
 U[] running_fold<U>(U start, (U, T) => U step) // the result after each element
 U[] filter_map<U>((T) => U? change)            // leaves out each none
-(T, U)[] zip<U>(U[] other)                     // ends with the shorter list
 T[] sort_with((T, T) => Order compare)
 Map<U, Int> count_by<U: Hash>((T) => U key)
 Map<U, T> index_by<U: Hash>((T) => U key)      // the last one with a key stays
@@ -840,7 +836,7 @@ T[][] chunks(Int size)                         // the last may be shorter
 T[][] windows(Int size)                        // each run of `size` neighbours
 T[][] chunk_by<U: Eq>((T) => U key)            // splits where the key changes
 ```
-- `count` takes a test and gives a number. `min` and the like give `none` for an empty list. `unique` keeps the first of equal
+- `min` and `max` give `none` for an empty list. `unique` keeps the first of equal
   elements. A size below 1 panics.
 - `sort_by(key, descending: true)` sorts the other way.
 - `to_map` works on a list of pairs. The last pair with a key stays.

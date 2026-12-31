@@ -225,7 +225,8 @@ pub enum StmtKind {
     Use { name: Name, value: Expr, close: Body },
     Assign { place: Expr, op: AssignOp, value: Expr },
     For { variable: bool, pattern: Pattern, items: Expr, body: Block },
-    While { condition: Expr, body: Block },
+    /// With `name`, `while var! name = condition`: it runs as long as the value is not `none`.
+    While { name: Option<Name>, condition: Expr, body: Block },
     Scope { name: Name, body: Block },
     Defer(Body),
     Assert { value: Expr, fails: Option<Type> },
@@ -268,6 +269,8 @@ pub enum ExprKind {
     Index { object: Box<Expr>, index: Box<Expr> },
     Call { function: Box<Expr>, types: Vec<Type>, args: Vec<Arg> },
     With { object: Box<Expr>, fields: Vec<(Name, Expr)> },
+    /// `a..<b` or `a..=b`. Only inside `[ ]` can one end be missing.
+    Range { start: Option<Box<Expr>>, end: Option<Box<Expr>>, inclusive: bool },
     Unary { op: UnaryOp, value: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
     Try(Box<Expr>),
@@ -277,8 +280,10 @@ pub enum ExprKind {
     Catch { value: Box<Expr>, fallback: Box<Expr> },
     /// `value catch e { ... }`
     CatchBlock { value: Box<Expr>, error: Name, body: Block },
-    Closure { params: Vec<Name>, body: Box<Body> },
-    If { condition: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
+    /// `types` is empty if the context gives the types of the parameters.
+    Closure { params: Vec<Name>, types: Vec<Type>, body: Box<Body> },
+    /// With `name`, `if var! name = condition`: `then` runs if the value is not `none`.
+    If { name: Option<Name>, condition: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
     Match { value: Box<Expr>, arms: Vec<Arm> },
     Block(Block),
     Unsafe(Block),
@@ -323,7 +328,20 @@ pub enum PatternKind {
     Variant { ty: Option<Type>, name: Name, fields: Vec<Pattern> },
     /// A number, string, character, `true`, `false` or `none`.
     Literal(Box<Expr>),
+    /// `50..=100`, between two numbers.
+    Range { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
     Tuple(Vec<Pattern>),
+    /// `Point(x, _)`
+    Data { ty: Type, fields: Vec<Pattern> },
+    /// `[a, b]` or `[first, ..rest, last]`
+    List { before: Vec<Pattern>, rest: Option<Rest>, after: Vec<Pattern> },
+}
+
+/// `..` in a list pattern, and the name for the elements it stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rest {
+    pub name: Option<Name>,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

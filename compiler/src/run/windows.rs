@@ -459,9 +459,12 @@ impl<'a> Machine<'a, '_> {
 
     fn view_expr(&mut self, expr: &'a Expr, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
         match &expr.kind {
-            ExprKind::If { condition, then, otherwise } => {
-                if self.expr(condition, env)?.is_true() {
-                    self.view_block(then, env, level)
+            ExprKind::If { name, condition, then, otherwise } => {
+                let size = env.vars.len();
+                if self.holds(name, condition, env)? {
+                    let result = self.view_block(then, env, level);
+                    env.vars.truncate(size);
+                    result
                 } else if let Some(otherwise) = otherwise {
                     self.view_expr(otherwise, env, level)
                 } else {
@@ -511,13 +514,17 @@ impl<'a> Machine<'a, '_> {
             None => self.expr(items, env)?,
         };
         let list = match list {
-            Value::List(list) => list,
-            Value::Set(set) => parts(set.keys().cloned().collect()),
+            Value::List(list) => Items::List(list),
+            Value::Range(range) => Items::Range(range),
+            Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
             _ => return unsupported(items.span, "this loop"),
         };
-        for (index, item) in list.iter().enumerate() {
+        let mut next = 0;
+        while let Some(item) = list.get(next) {
+            let index = next;
+            next += 1;
             let (size, bound) = (env.vars.len(), self.window.bound.len());
-            self.matches(pattern, item, env)?;
+            self.matches(pattern, &item, env)?;
             if let Some(place) = &place {
                 let mut place = place.clone();
                 place.steps.push(Step::Index(Value::Int(index as i64), items.span));
@@ -650,14 +657,15 @@ fn bind_places<'a>(pattern: &'a Pattern, place: Place<'a>, out: &mut Vec<(&'a st
     match &pattern.kind {
         PatternKind::Name(name) => out.push((name, place)),
         PatternKind::Typed { name, .. } => out.push((&name.text, place)),
-        PatternKind::Tuple(patterns) | PatternKind::Variant { fields: patterns, .. } => {
+        PatternKind::Tuple(patterns) | PatternKind::Data { fields: patterns, .. } | PatternKind::Variant { fields: patterns, .. } => {
             for (i, pattern) in patterns.iter().enumerate() {
                 let mut part = place.clone();
                 part.steps.push(Step::Field(i));
                 bind_places(pattern, part, out);
             }
         }
-        PatternKind::Any | PatternKind::Literal(_) => {}
+        // The checker allows no names in a list that is changed in place.
+        PatternKind::Any | PatternKind::Literal(_) | PatternKind::Range { .. } | PatternKind::List { .. } => {}
     }
 }
 
