@@ -539,7 +539,12 @@ A single file outside a package needs no declaration.
 ## 13. Decided against
 - **Inheritance:** real things have several roles at once; relationships model that better.
 - **Declaring by assignment (`x = 5`):** it could not be told apart from changing `x`.
-- **Pipelines, list comprehensions, separate mutable collections:** existing features already cover them.
+- **List comprehensions, separate mutable collections:** existing features already cover them.
+- **The operator `|>`:** methods chain already, and `f.then(g)` joins functions. `pipeline()` (section 14) is something else:
+  it runs the steps at the same time.
+- **Higher-kinded types and monads:** `try` covers their main use, and they make error messages hard to read.
+- **Specialization, variadic templates and numbers as type parameters:** they add much to the language for little use in apps.
+- **`identity`, `curry` and `flip`:** a closure is clearer. **`fold_right`:** use `reverse().fold(...)`.
 - **Checked moves between domains:** they would bring in ownership rules. `freeze` covers the common case.
 - **`weak` references:** a weak link can become empty at any time, so a required link could not be one, and forgetting to
   write `weak` would leak memory. The circle collector needs nothing from the programmer.
@@ -619,6 +624,34 @@ data Vec(Float x, Float y): Add {
 - A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
   `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
 
+- Tuples have an order if their parts do. The first parts compare first, so `sort_by(p => (p.last, p.first))` works.
+- `Order` has `then(other)`, which decides when the first is `.Equal`, and `reverse()`.
+- `: Combine` with `Money combine(Money other)` says how two values of a type become one. It must be pure, and the grouping
+  must not matter: `a.combine(b).combine(c)` equals `a.combine(b.combine(c))`. The compiler cannot check that, but a test
+  with generated inputs can. `items.combine_all()` gives `none` for an empty list.
+
+### Generic functions
+```
+U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {
+    U[] out = []
+    for item in items { out += [try work(item)] }
+    return out
+}
+
+extend<T: Ord + Hash> T[] {
+    Bool is_rising() => is_sorted() and unique().length == length
+}
+
+T twice<T: Number>(T x) => x + x
+```
+- A type parameter after `fails` stands for the errors of a function that is passed in: none, one or several. If there are
+  none, the call needs no `try`. The library's own functions that take a closure work the same way.
+- A function that takes a closure is pure in a call if everything else in it is pure and the closure is too. A parameter of
+  type `pure (T) => U` accepts only pure functions. `pure sendable (T) => U` asks for both.
+- `extend<T>` adds members to a generic type, here to every list whose elements have an order and can be keys. The rules of `extend` apply.
+- `T: Number` stands for any built-in number type. It allows `+`, `-`, `*`, comparisons and number literals. There is no `/`,
+  because `Decimal` has none.
+
 ### Ranges
 - `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
 - A range works in `for` and as a pattern: `50..=100 => "pass"`. One whose start is past its end is empty.
@@ -665,6 +698,92 @@ parallel for path in paths { try compress(path) }
   cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
 - The first error cancels the other items and leaves the call or loop. What finished items did is not undone.
 - `continue` works in the body. `break` and `return` do not, because other items are already running.
+- `parallel_filter` and `parallel_sort_by` give the same result as `filter` and `sort_by`.
+- `parallel_fold(start, step, combine)` folds parts of the list at the same time, each from `start`, and joins the results with
+  `combine`. The result is the same each time only if the grouping does not matter to `combine` and `start` adds nothing,
+  such as 0 for a sum.
+
+### Pipelines
+```
+Saved[] saved = try photos.pipeline()
+    .stage(path => try load(path))
+    .stage(image => resize(image), at_once: 4)
+    .stage(image => try save(image))
+    .run()
+```
+- Each item goes through the stages in order, and all stages work at the same time: while the first item is in the second
+  stage, the second item is in the first.
+- A stage works on one item at a time, or on as many as `at_once` says. Results keep the order of the source.
+  `.run(ordered: false)` gives them as they finish.
+- A stage that is ahead waits for the next one, so memory stays limited. One item may wait between two stages, or more with
+  `.stage(f, waiting: 10)`.
+- The source is a list, a `Receiver` or an `Iterate`. What goes from stage to stage must be sendable, and stages follow the
+  rules of `s.spawn`.
+
+| Step | Meaning |
+|---|---|
+| `.stage(f)` | Gives each item to `f`. If `f` gives `none`, the item is left out |
+| `.stage_many(f)` | `f` gives a list, and each element goes on by itself |
+| `.stage_with(start, f)` | `f` takes what it remembers and an item, and gives both anew as a pair. It has no `at_once` |
+| `.batch(100)` | Goes on with lists of 100 items. The last may be shorter |
+
+| End | Meaning |
+|---|---|
+| `.run()` | Gives a list of the results |
+| `.each(f)` | Calls `f` with each result in the caller's domain, so it can call actions, for example to show progress |
+| `for x in pipeline` | The same as a loop. Leaving the loop cancels the rest |
+
+- Nothing runs before the end is called. The end fails with the errors of all stages, so `try` covers the chain, and a loop
+  is written `for x in try pipeline`.
+- The first error cancels the other items. What finished stages did is not undone. To go on after an error, a stage
+  handles it, or gives a `Result`.
+- A pipeline helps when stages have different limits, such as one disk and four cores. If every stage can run freely,
+  `parallel_map(x => b(a(x)))` is simpler.
+
+### Different work at the same time
+```
+var! (user, orders) = parallel (try load_user(id), try load_orders(id))
+Page page = try race([() => try load(near), () => try load(far)])
+```
+- `parallel (a, b)` runs each expression as a parallel task and gives a tuple. The first error cancels the others.
+- `race(works)` gives the result or error of the first one to finish and cancels the others. `first_success(works)` passes over
+  errors, and fails with the last one if all fail. Both panic if the list is empty.
+- `retry(times: 3, wait: Duration.seconds(1), work)` tries again after an error. The last error leaves the call.
+- `every(Duration.minutes(5), work)` repeats until its task is cancelled or `work` fails. Runs never overlap.
+- `var! limit = Limit(4)` lets at most four tasks at a time into `limit.run(work)`; others wait. A `Limit` is sendable.
+- `s.spawn(work, priority: .Low)` runs only while no task of normal priority is waiting for a processor core.
+
+### More channels
+- `var! news = broadcast<Int>(capacity: 16)` makes a channel where each receiver gets every value sent after it joined.
+  `news.receiver()` joins and `news.send(x)` sends. The sender waits for the slowest receiver.
+- `receiver.debounce(Duration.millis(300))` gives a receiver of only those values that are followed by a pause of that length.
+  `receiver.throttle(d)` lets at most one value through in that time and drops the others.
+
+### Actors
+```
+scope s {
+    var! shop = s.actor(() => Stock())
+    shop.tell(stock => stock.add(5))
+    Int left = shop.ask(stock => stock.count)
+}
+```
+- `s.actor(make)` runs `make` in a new domain, which owns the entity that it gives. The result is an `Actor<Stock>`, which is
+  sendable. The entity itself never leaves its domain.
+- `ask(f)` runs `f` there and waits for its result. It fails with the errors of `f`. `tell(f)` does not wait for `f`, which must
+  handle its own errors. It waits only if 1,000 calls are waiting already; `s.actor(make, waiting: 50)` changes that.
+- `f` must be `sendable`, and so must its result. Calls run one at a time in the order they arrive, and each one ends before
+  the next begins, even if it waits for something. So no locks are needed.
+- An actor that asks itself, also through others, would wait forever, so the program stops with an error.
+- The actor ends when nothing refers to it any more and its calls are done.
+
+### Shared maps
+- `SharedMap<K, V>()` is a map that tasks change together. `get`, `set`, `remove` and `update(key, change)` each happen as a whole,
+  and tasks that use different keys rarely wait for each other. `to_map()` gives a `Map` of one moment.
+
+### How tasks run
+- Parallel tasks share a pool with one thread per processor core, so a program can have many thousands of them. `@blocking`
+  functions and file access use other threads.
+- Sendable values are shared between domains and not copied. Their counters are atomic, as section 8 says.
 
 ### Time limits
 - `within(Duration.seconds(5), () => try load(url))` gives the result of the function, or cancels it and fails with `TimedOut`.
@@ -686,7 +805,7 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 | `Time` | Time of day | `Time(9, 30)` |
 | `DateTime` | Date and time on a clock, in no particular zone | `DateTime(Date(2027, 1, 15), opens)` |
 | `Instant` | A moment, the same everywhere | `Instant.now()` |
-| `Duration` | A length of time | `Duration.minutes(5)` |
+| `Duration` | A length of time | `Duration.minutes(5)`, `Duration.millis(300)` |
 
 - `Instant - Instant` gives a `Duration`, which can be added to an `Instant` or another `Duration`.
 - `saved.at(Zone.local())` gives the `DateTime` of a moment, and `meeting.instant(zone)` the moment of a `DateTime`. The zone is
@@ -698,7 +817,97 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
 
 ### Lists
-- `flat_map`, `zip`, `min_by`, `max_by`, `count` and `fold` join the list methods.
+| Group | New functions |
+|---|---|
+| Change | `flat_map` `filter_map` `flatten` `zip` `unzip` `insert_at` |
+| Select | `take_while` `drop_while` `unique` `unique_by` |
+| Search | `find_last` `index_of` `find_index` |
+| Reduce | `fold` `reduce` `running_fold` `count` `sum_by` `combine_all` |
+| Order | `sort` `sort_with` `min` `max` `min_by` `max_by` `is_sorted` |
+| Group | `count_by` `index_by` `to_map` |
+| Split | `chunks` `windows` `chunk_by` |
+
+```
+U fold<U>(U start, (U, T) => U step)
+T? reduce((T, T) => T combine)                 // none if the list is empty
+U[] running_fold<U>(U start, (U, T) => U step) // the result after each element
+U[] filter_map<U>((T) => U? change)            // leaves out each none
+(T, U)[] zip<U>(U[] other)                     // ends with the shorter list
+T[] sort_with((T, T) => Order compare)
+Map<U, Int> count_by<U: Hash>((T) => U key)
+Map<U, T> index_by<U: Hash>((T) => U key)      // the last one with a key stays
+T[][] chunks(Int size)                         // the last may be shorter
+T[][] windows(Int size)                        // each run of `size` neighbours
+T[][] chunk_by<U: Eq>((T) => U key)            // splits where the key changes
+```
+- `count` takes a test and gives a number. `min` and the like give `none` for an empty list. `unique` keeps the first of equal
+  elements. A size below 1 panics.
+- `sort_by(key, descending: true)` sorts the other way.
+- `to_map` works on a list of pairs. The last pair with a key stays.
+
+### Other values
+- Maps get `map_values`, `filter`, `merge(other, combine)` and `update(key, change)`. The last gives `change` the old value or `none`.
+- Sets get `map`, `filter`, `any` and `all`.
+- Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
+- Buffers get `sort_by`, `reverse` and `fill`, which change the buffer.
+- `min(a, b)`, `max(a, b)`, `clamp(x, low, high)` and `compare(a, b)` work on all types with an order; `abs(x)` and `sign(x)` on numbers.
+- `repeat(item, count)` and `generate(count, i => i * i)` make lists.
+
+### Lazy sequences
+- `items.iterate()` gives an `Iterate<T>` over a collection. Every `Iterate` has `map`, `filter`, `take`, `drop`, `take_while`,
+  `enumerate`, `zip`, `flat_map` and `chunks`, which do their work only as elements are asked for.
+- `to_list`, `fold`, `find`, `any`, `all`, `count` and `for` ask for them.
+- `iterate(start, next)` repeats a function without end, and `items.iterate().cycle()` repeats a collection.
+  `unfold(start, step)` calls `step` with a state, and ends when it gives `none` and not an element and a new state.
+- An `Iterate` is used up by going over it, and belongs to one domain. Use it for long or endless sequences. For ordinary lists
+  the list methods are simpler.
+
+### More collections
+| Type | Order | Use for |
+|---|---|---|
+| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory |
+| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
+| `MultiMap<K, V>` | As added | Several values for a key |
+| `Bag<T>` | As added | Counting: `count_of(item)`, `most_common(n)` |
+| `BiMap<K, V>` | As added | Finding the key of a value: `key_of(value)` |
+| `Deque<T>` | By position | Adding and removing at both ends |
+| `PriorityQueue<T>` | Smallest first | `first` and `without_first()` |
+| `BitSet` | By number | Sets of small whole numbers |
+| `Grid<T>` | By row and column | Tables and games: `get(row, column)`, `set(row, column, item)` |
+
+- All are immutable values like `Map`, compared by content, and sendable, savable or usable as a key when their parts are.
+  Functions that change one give a new one. `Map` and `Set` stay the usual choice.
+- A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `HashMap(map)` and the like convert.
+- `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
+  pure functions stay pure.
+- `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
+- In a `BiMap`, a value belongs to one key. Setting it for another key removes the first pair.
+- The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
+
+### Functional programming
+```
+enum Result<T, E> {
+    Ok(T value)
+    Failed(E error)
+}
+
+var! prepare = load.then(resize).then(sharpen)
+var! add_tax = add_percent.partial(19)
+Result<Config, IoError> result = attempt(() => try load(path))
+Person moved = person with { address.city: "Cluj" }
+```
+- `f.then(g)` is a function that calls `f` and gives its result to `g`. It can fail with the errors of both, is pure if both are,
+  and sendable if both are. `f.partial(5)` fills in the first argument.
+- `attempt(work)` turns an error into a value, and `result.get()` turns it back: it gives the value or fails. `map` changes
+  the value of a `Result`, and `map_error` its error. In a `Result`, `E` may be several errors: `Result<Config, IoError | JsonError>`.
+  `try` and `catch` stay the usual way; a `Result` is for errors that are kept or sent on.
+- `items.validate(f)` calls `f` on every element and gives a `Result<U[], E[]>`: all results, or all errors.
+  `f` must have a single error type, because a list holds one type. An enum can gather several.
+- `with` reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
+- `memo Int paths(Int x, Int y) { ... }` remembers the results of a pure function. Its parameters must be usable as keys. Each
+  domain remembers up to 10,000 results and forgets the oldest; `memo(most: 100)` changes that.
+- A function that ends by returning a call of itself needs no extra stack, so it can repeat any number of times. This does not
+  hold inside a block with `defer`, `use` or `scope`, or if the call is only part of the result, as in `n * f(n - 1)`.
 
 ### Constants
 - The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
@@ -830,6 +1039,14 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - `debug(x)` prints the place, the expression and its value, and gives the value back. It works in pure code and actions.
   `invar build` refuses a program that contains it.
 - A panic lists the calls that led to it.
+
+### Order of work on the new generics and tasks
+1. Errors of closures, generic types and `extend<T>`. Most of the rest needs them.
+2. The pool of threads, and sharing values without copying.
+3. `parallel_map`, `parallel (...)` and pipelines.
+4. List functions, `Result`, joining functions and lazy sequences.
+5. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+6. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
 None at the moment.
