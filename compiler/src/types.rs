@@ -30,6 +30,8 @@ pub enum Ty {
     /// The identity of an entity.
     Id(usize),
     Void,
+    /// Whole numbers from one to another. Programs cannot write this type.
+    Range,
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),

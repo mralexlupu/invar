@@ -1337,7 +1337,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -2214,6 +2214,12 @@ impl<'a> Checker<'a> {
                 }
                 (**element).clone()
             }
+            Ty::Range => {
+                if variable {
+                    self.error_help(pattern.span, "the numbers of a range cannot be changed", "remove the `var`");
+                }
+                Ty::Int
+            }
             Ty::Unknown | Ty::Never => Ty::Unknown,
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
@@ -2226,7 +2232,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Set(_) | Ty::Buffer(_)) {
+        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -2417,6 +2423,11 @@ impl<'a> Checker<'a> {
                 self.uses_buffer(object, place.span);
                 self.separate(|c| c.check(index, &Ty::Int));
                 Some(*element)
+            }
+            ExprKind::Index { object, index } if matches!(index.kind, ExprKind::Range { .. }) => {
+                self.place(object)?;
+                self.error_help(place.span, "a part of a list cannot be assigned", "assign one element, or build a new list with `+`");
+                None
             }
             ExprKind::Index { object, index } => match self.place(object)? {
                 Ty::Map(key, value) => {
@@ -2640,6 +2651,70 @@ impl<'a> Checker<'a> {
                     other => Pat::Shape(Shape::Literal(literal_text(other)), vec![]),
                 }
             }
+            PatternKind::Range { start, end, inclusive } => {
+                self.check(start, ty);
+                self.check(end, ty);
+                let (first, last) = (literal_text(&start.kind), literal_text(&end.kind));
+                let order = match (first.parse::<i128>(), last.parse::<i128>()) {
+                    (Ok(first), Ok(last)) => first.partial_cmp(&last),
+                    _ => first.parse::<f64>().ok().partial_cmp(&last.parse::<f64>().ok()),
+                };
+                if order.is_some_and(|o| o.is_gt() || (o.is_eq() && !inclusive)) {
+                    self.error_help(pattern.span, "this range is empty, so nothing ever matches it", "write the smaller number first");
+                }
+                Pat::Shape(Shape::Literal(format!("{first}{}{last}", if *inclusive { "..=" } else { "..<" })), vec![])
+            }
+            PatternKind::Data { ty: written, fields } => {
+                let wanted = self.resolve(written);
+                let types = match &wanted {
+                    Ty::Named(id) => match &self.types[*id].kind {
+                        TypeKindInfo::Data(types) => Some(types.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let case = match ty {
+                    Ty::Errors(all) => all.iter().position(|t| *t == wanted),
+                    _ => None,
+                };
+                let fits = case.is_some() || *ty == wanted;
+                if wanted == Ty::Unknown || ty.is_unknown() {
+                    // Reported already.
+                } else if types.is_none() {
+                    let message = format!("`{}` cannot be opened, because it is not `data`", self.show(&wanted));
+                    self.error_help(written.span, message, format!("write `{} name` and use the name", self.show(&wanted)));
+                } else if !fits {
+                    let message = format!("this is `{}`, not `{}`", self.show(ty), self.show(&wanted));
+                    self.error(written.span, message);
+                }
+                let name = self.show(&wanted);
+                let parts = self.field_patterns(&name, types.as_deref(), fields, pattern.span, kind);
+                if !fits || types.is_none() {
+                    return wrong_pattern();
+                }
+                let opened = Pat::Shape(Shape::Tuple, parts);
+                case.map_or(opened.clone(), |i| Pat::Shape(Shape::Case(i), vec![opened]))
+            }
+            PatternKind::List { before, rest, after } => {
+                let element = match ty {
+                    Ty::List(element) => (**element).clone(),
+                    _ => {
+                        if !ty.is_unknown() {
+                            self.error(pattern.span, format!("this is `{}`, not a list", self.show(ty)));
+                        }
+                        Ty::Unknown
+                    }
+                };
+                let before = before.iter().map(|p| self.pattern(p, &element, kind)).collect();
+                if let Some(Rest { name: Some(name), .. }) = rest {
+                    if matches!(kind, Kind::Variable | Kind::Bound) {
+                        self.error_help(name.span, "the remaining elements cannot be changed in place", "remove the `var`");
+                    }
+                    self.declare(name, Ty::List(Box::new(element.clone())), kind);
+                }
+                let after = after.iter().map(|p| self.pattern(p, &element, kind)).collect();
+                if matches!(ty, Ty::List(_)) { Pat::List { before, after, open: rest.is_some() } } else { wrong_pattern() }
+            }
             PatternKind::Typed { ty: written, name } => {
                 let wanted = self.resolve(written);
                 self.declare(name, wanted.clone(), kind);
@@ -2673,19 +2748,28 @@ impl<'a> Checker<'a> {
                     }
                     return Pat::Any;
                 };
-                if types.len() != fields.len() {
-                    let message = format!("`.{}` has {}, but this lists {}", name.text, count(types.len(), "field"), fields.len());
-                    self.error_help(pattern.span, message, "use `_` for a field you do not need");
-                }
-                let mut parts: Vec<Pat> = Vec::new();
-                for (i, field) in fields.iter().enumerate() {
-                    let ty = types.get(i).map_or(Ty::Unknown, |p| p.ty.clone());
-                    parts.push(self.pattern(field, &ty, kind));
-                }
-                parts.resize_with(types.len(), || Pat::Any);
+                let parts = self.field_patterns(&format!(".{}", name.text), Some(&types), fields, pattern.span, kind);
                 Pat::Shape(Shape::Case(index), parts)
             }
         }
+    }
+
+    /// Checks the patterns for the fields of `data` or a variant. `types` is `None` if the fields are not known.
+    fn field_patterns(&mut self, name: &str, types: Option<&[ParamInfo]>, fields: &[Pattern], span: Span, kind: Kind) -> Vec<Pat> {
+        if let Some(types) = types
+            && types.len() != fields.len()
+        {
+            let message = format!("`{name}` has {}, but this lists {}", count(types.len(), "field"), fields.len());
+            self.error_help(span, message, "use `_` for a field you do not need");
+        }
+        let types = types.unwrap_or(&[]);
+        let mut parts: Vec<Pat> = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            let ty = types.get(i).map_or(Ty::Unknown, |p| p.ty.clone());
+            parts.push(self.pattern(field, &ty, kind));
+        }
+        parts.resize_with(types.len(), || Pat::Any);
+        parts
     }
 
     /// Finds a variant of an enum, or explains why there is none.
@@ -2894,7 +2978,7 @@ impl<'a> Checker<'a> {
                     if let StrPart::Expr(value) = part {
                         let ty = self.expr(value, None);
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
-                        if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_) | Ty::File) {
+                        if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_) | Ty::File | Ty::Range) {
                             self.error(value.span, message);
                         } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Atomic) {
                             self.error_help(value.span, message, "read its value with `.get()`");
@@ -2936,6 +3020,12 @@ impl<'a> Checker<'a> {
             }
             ExprKind::List(items) => self.list_value(items, expected, span),
             ExprKind::Map(entries) => self.map_value(entries, expected, span),
+            ExprKind::Range { start, end, .. } => {
+                for bound in [start, end].into_iter().flatten() {
+                    self.separate(|c| c.check(bound, &Ty::Int));
+                }
+                Ty::Range
+            }
             ExprKind::Tuple(parts) => {
                 let types = match expected.map(Ty::present) {
                     Some(Ty::Tuple(types)) if types.len() == parts.len() => types.iter().map(Some).collect(),
@@ -3692,6 +3782,10 @@ impl<'a> Checker<'a> {
                 known.insert("T".into(), (**element).clone());
                 "List"
             }
+            Ty::Range => {
+                known.insert("T".into(), Ty::Range);
+                "Range"
+            }
             Ty::Map(key, value) => {
                 known.insert("K".into(), (**key).clone());
                 known.insert("V".into(), (**value).clone());
@@ -3758,6 +3852,7 @@ impl<'a> Checker<'a> {
         let group = match ty {
             Ty::Str => "Text",
             Ty::List(_) => "List",
+            Ty::Range => "Range",
             Ty::Map(..) => "Map",
             Ty::Set(_) => "Set",
             Ty::Buffer(_) => "Buffer",
@@ -3815,7 +3910,18 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Index { object, index } => {
                 let (ty, stops) = self.receiver(object, false);
+                let is_part = matches!(index.kind, ExprKind::Range { .. });
                 let result = match &ty {
+                    Ty::List(_) if is_part => {
+                        self.expr(index, None);
+                        ty.clone()
+                    }
+                    Ty::Str | Ty::Buffer(_) if is_part => {
+                        self.expr(index, None);
+                        let help = if ty == Ty::Str { "finding the nth character would mean counting from the start" } else { "take the part from the list before it goes in the buffer" };
+                        self.error_help(expr.span, "only a list can be cut with a range", help);
+                        Ty::Unknown
+                    }
                     Ty::List(element) => {
                         self.separate(|c| c.check(index, &Ty::Int));
                         (**element).clone()
@@ -4514,6 +4620,7 @@ impl Shapes<Ty> for Checker<'_> {
             Ty::Errors(all) => (0..all.len()).map(Shape::Case).collect(),
             Ty::Named(id) => match &self.types[*id].kind {
                 TypeKindInfo::Enum(all) => (0..all.len()).map(Shape::Case).collect(),
+                TypeKindInfo::Data(_) => vec![Shape::Tuple],
                 _ => return None,
             },
             _ => return None,
@@ -4525,6 +4632,11 @@ impl Shapes<Ty> for Checker<'_> {
             (Ty::Optional(inner), Shape::Present) => vec![(**inner).clone()],
             (Ty::Tuple(parts), Shape::Tuple) => parts.clone(),
             (Ty::Errors(all), Shape::Case(i)) => vec![all[*i].clone()],
+            (Ty::List(element), Shape::Length { count, .. }) => vec![(**element).clone(); *count],
+            (Ty::Named(id), Shape::Tuple) => match &self.types[*id].kind {
+                TypeKindInfo::Data(fields) => fields.iter().map(|f| f.ty.clone()).collect(),
+                _ => Vec::new(),
+            },
             (Ty::Named(id), Shape::Case(i)) => match &self.types[*id].kind {
                 TypeKindInfo::Enum(all) => all[*i].1.iter().map(|f| f.ty.clone()).collect(),
                 _ => Vec::new(),
@@ -4538,8 +4650,18 @@ impl Shapes<Ty> for Checker<'_> {
             (_, Shape::None) => "none".into(),
             (Ty::Optional(_), Shape::Present) => if parts[0] == "_" { "a value".into() } else { parts[0].clone() },
             (_, Shape::Bool(b)) => b.to_string(),
+            (Ty::Named(_), Shape::Tuple) if parts.iter().all(|p| p == "_") => "_".into(),
+            (Ty::Named(_), Shape::Tuple) => format!("{}({})", self.show(ty), parts.join(", ")),
+            (_, Shape::Length { gap, .. }) => {
+                let mut parts = parts.to_vec();
+                if let Some(gap) = gap {
+                    parts.insert(*gap, "..".into());
+                }
+                format!("[{}]", parts.join(", "))
+            }
             (_, Shape::Tuple) => format!("({})", parts.join(", ")),
             (_, Shape::Literal(text)) => text.clone(),
+            (Ty::Errors(_), Shape::Case(_)) if parts[0] != "_" => parts[0].clone(),
             (Ty::Errors(all), Shape::Case(i)) => format!("{} e", self.show(&all[*i])),
             (Ty::Named(id), Shape::Case(i)) => match &self.types[*id].kind {
                 TypeKindInfo::Enum(all) if parts.is_empty() => format!(".{}", all[*i].0),
@@ -4580,6 +4702,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
         Ty::Atomic => "Atomic".into(),
         Ty::File => "File".into(),
+        Ty::Range => "range".into(),
         Ty::Task(t, fails) => {
             let result = if **t == Ty::Void { String::new() } else { format!("<{}>", write_type(t, name)) };
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
@@ -4607,6 +4730,11 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Never => "nothing".into(),
         Ty::Unknown => "unknown".into(),
     }
+}
+
+/// Stands for a pattern of another type. It covers nothing, so the cases after it are not reported as well.
+fn wrong_pattern() -> Pat {
+    Pat::Shape(Shape::Literal(String::new()), Vec::new())
 }
 
 fn is_jump(expr: &Expr) -> bool {
@@ -4792,6 +4920,7 @@ fn assigned_in_expr(e: &Expr, inside: bool, closures: bool, out: &mut HashSet<St
             expr(left);
             expr(right);
         }
+        ExprKind::Range { start, end, .. } => [start, end].into_iter().flatten().for_each(|e| expr(e)),
         ExprKind::Index { object, index } => {
             expr(object);
             expr(index);

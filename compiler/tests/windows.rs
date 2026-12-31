@@ -410,6 +410,18 @@ fn a_view_names_a_value_that_may_be_missing() {
 }
 
 #[test]
+fn views_loop_over_ranges_and_open_data() {
+    let source = "data Item(String name, Bool done)\nentity Screen {\n    Item[] items = [Item(\"a\", false), Item(\"b\", false)]\n    view {\n        \
+                  for i in 1..=2 { Text(\"{i}\") }\n        for var Item(name, done) in items { Checkbox(name, bind: done) }\n        \
+                  Text(\"{items.count(i => i.done)}\")\n    }\n}\ntry ui.run(\"T\", Screen())";
+    with(source, |user| {
+        user.sees(r#"Column (Text "1", Text "2", Checkbox "a", Checkbox "b", Text "0")"#);
+        user.tick("b");
+        user.sees(r#"Column (Text "1", Text "2", Checkbox "a", Checkbox "b"+, Text "1")"#);
+    });
+}
+
+#[test]
 fn actions_are_offered_only_when_allowed() {
     let source = r#"
 entity Door(String name) {

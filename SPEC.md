@@ -80,6 +80,11 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Boolean operators are `and`, `or` and `not`. `and` and `or` skip the right side when the left decides the result.
 - A `Char` is written `'a'`.
 - Strings are immutable and interpolate: `"Hello {name}"`. A literal brace is `\{`.
+  - `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""`,
+    which has a line of its own, is taken off every line. A line with less is an error, unless it is empty. The text ends
+    before the last line break. `{name}` and escapes work as usual. Line breaks are always `\n`, also in files from
+    Windows.
+  - `r"C:\new\{temp}"` is raw text: no escapes and no interpolation. `r"""` does the same for several lines.
 - `Pointer` is an address that C code gave out (section 11).
 - `type UserId = distinct Int` creates a separate type. Build it with `UserId(5)` and read it with `.value`.
 
@@ -171,12 +176,24 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Arguments are positional or labelled. After the first labelled argument, all must be labelled.
 - `if` and `match` can be used as values; each branch's value is its last expression.
 - `for item in items { ... }` and `while condition { ... }` are the loops.
-- `match` must cover every case. Patterns are variants, literals, tuples, names, `Type name` and `_`, with optional
-  `if` guards.
+- `match` must cover every case. Patterns are variants, literals, ranges, tuples, `data`, lists, names, `Type name` and
+  `_`, with optional `if` guards.
+  - `Point(x, _)` opens a `data` value. It lists every field, in order.
+  - `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
+    Covering every case includes every length.
+  - `50..=100 => "pass"` matches numbers of any type, `Decimal` and `Float` too. A range that can never match is an error.
+
+### Ranges
+- `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
+- `for i in 0..<10` goes over the numbers, which are `Int`. If the start is past the end, there are none.
+- `(0..<100).step(10)` skips and `(1..=10).reverse()` counts down. A step below 1 panics.
+- `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
+  bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
+- A constant can hold a range, but its type has no name, so a field or parameter cannot.
 
 ### Operator order
-From tightest to loosest: calls, `.`, `[ ]` and `with`; `try` and unary `-`; `*` `/` `%`; `+` `-`; comparisons, which
-cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means `(try a()) ?? b`.
+From tightest to loosest: calls, `.`, `[ ]` and `with`; `try` and unary `-`; `*` `/` `%`; `+` `-`; ranges;
+comparisons, which cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `try a() ?? b` means `(try a()) ?? b`.
 
 ### Purity
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
@@ -627,26 +644,11 @@ data Vec(Float x, Float y): Add {
 - A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
   `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
 
-### Ranges
-- `0..<10` leaves out the end and `1..=12` includes it. `..` alone between numbers is an error that names both.
-- A range works in `for` and as a pattern: `50..=100 => "pass"`. One whose start is past its end is empty.
-- In `for`, `(0..<100).step(10)` skips and `(1..=10).reverse()` counts down. A step below 1 panics.
-- `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
-  bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
-
-### Patterns
-- `Point(x, _)` opens a `data` value. It lists every field, in order.
-- `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
-- `match` must still cover every case, which for lists includes every length.
-
 ### Text
-- `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""` is
-  taken off every line; a line with less is an error. The text ends before the last line break. `{name}` works as usual.
 - `to_text` works on all numbers and dates: `x.to_text(decimals: 2)`, `n.to_text(width: 8)`,
   `due.to_text("d MMMM yyyy")`. There are no format codes inside `{ }`.
 - `to_text` writes English names and a decimal point on every computer. `due.to_text("d MMMM yyyy", locale: Locale.user())`
   follows the user's language.
-- `r"C:\new\{temp}"` is raw text: no escapes and no interpolation. `r"""` does the same for several lines.
 
 ### Parallel work on lists
 ```

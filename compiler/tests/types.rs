@@ -252,6 +252,74 @@ fn list_methods_have_types() {
     ]);
 }
 
+#[test]
+fn ranges_and_parts_of_lists() {
+    accepts(&[
+        "Int f(Int n) {\n Int total\n for i in 0..<n + 1 { total += i }\n for i in (1..=10).reverse().step(n) { total += i }\n return total\n}",
+        "pure Int[] f(Int[] a) => a[1..] + a[..<2] + a[..=0] + a[1..<a.length - 1]",
+        "Bool f(Int n) => match n {\n -5..=5 => true\n 6..<9 => false\n _ => true\n}",
+        "Bool f(Decimal n) => match n {\n 0..=0.5 => true\n _ => false\n}",
+        "Bool f(Int? n) => match n {\n 1..=5 => true\n none => false\n _ => true\n}",
+        "var! r = 0..<3\nfor i in r { print(\"{i}\") }",
+    ]);
+    rejects(&[
+        ("for i in 0..<\"a\" { print(\"{i}\") }", "expected `Int`"),
+        ("for var i in 0..<3 { i = 1 }", "cannot be changed"),
+        ("for i in 0..<3 {\n i = i + 1\n}", "constant in this loop"),
+        ("print(\"{0..<3}\")", "cannot be written as text"),
+        ("print(\"{(0..<3) == (0..<3)}\")", "cannot be compared"),
+        ("void f(Range _r) {}", "no type named `Range`"),
+        ("print(\"abc\"[0..<2])", "only a list can be cut"),
+        ("Int[] a = [1]\na[0..] = [2]\nprint(\"{a}\")", "a part of a list cannot be assigned"),
+        ("Int f(Int[] a) => a[1..]", "expected `Int`, found `Int[]`"),
+        ("Int f(Int n) => match n {\n 1..=5 => 1\n}", "does not cover `_`"),
+        ("Int f(Int n) => match n {\n 5..=1 => 1\n _ => 2\n}", "this range is empty"),
+        ("Int f(Int n) => match n {\n 5..<5 => 1\n _ => 2\n}", "this range is empty"),
+        ("Int f(Int n) => match n {\n 1..=5 => 1\n 1..=5 => 3\n _ => 2\n}", "already cover"),
+    ]);
+}
+
+#[test]
+fn patterns_open_data_and_lists() {
+    let point = "data Point(Int x, Bool on)\n";
+    for case in [
+        "Int f(Point p) => match p {\n Point(x, true) => x\n Point(_, false) => 0\n}",
+        "Int f(Point? p) => match p {\n none => 1\n Point(x, _) => x\n}",
+        "Int f(Point[] a) {\n Int total\n for Point(x, _) in a { total += x }\n return total\n}",
+        "void f() {\n Point[] a\n for var Point(x, _on) in a { x += 1 }\n}",
+        "Int f(Point[] a) => match a {\n [] => 0\n [Point(x, _)] => x\n [Point(x, _), .., Point(y, _)] => x + y\n}",
+    ] {
+        accepts(&[&format!("{point}{case}")]);
+    }
+    accepts(&[
+        "Int f(Int[] a) => match a {\n [] => 0\n [first, ..rest] => first + rest.length\n}",
+        "Int f(Int[] a) => match a {\n [.., last] => last\n [] => 0\n}",
+        "Int f(Bool[] a) => match a {\n [true, ..] => 1\n [.., false] => 2\n [false, .., true] => 3\n [] => 4\n}",
+        "Int f(Int[]? a) => match a {\n none => 0\n [..] => 1\n}",
+        "Int f(Int[][] a) => match a {\n [[x, ..], ..] => x\n [[], ..] => 1\n [] => 2\n}",
+        "data A(Int n)\ndata B(Int n)\nvoid f(Int x) fails A | B {\n if x > 1 { fail A(x) }\n fail B(x)\n}\nf(1) catch e {\n match e {\n A(n) => print(\"{n}\")\n B b => print(\"{b.n}\")\n }\n}",
+    ]);
+    for (rest, expected) in [
+        ("Int f(Point p) => match p {\n Point(x, true) => x\n}", "does not cover `Point(_, false)`"),
+        ("Int f(Point p) => match p {\n Point(x) => x\n}", "`Point` has 2 fields, but this lists 1"),
+        ("Int f(Int p) => match p {\n Point(x, _) => x\n _ => 1\n}", "this is `Int`, not `Point`"),
+        ("Int f(Point p) => match p {\n Point(_, _) => 1\n _ => 1\n}", "already cover"),
+        ("entity E(Int n)\nInt f(E e) => match e {\n E(n) => n\n _ => 1\n}", "not `data`"),
+    ] {
+        rejects(&[(&format!("{point}{rest}"), expected)]);
+    }
+    rejects(&[
+        ("Int f(Int[] a) => match a {\n [] => 0\n [x] => x\n}", "does not cover `[_, _, ..]`"),
+        ("Int f(Int[] a) => match a {\n [x, ..] => x\n}", "does not cover `[]`"),
+        ("Int f(Int[] a) => match a {\n [] => 0\n [_, _, ..] => 1\n}", "does not cover `[_]`"),
+        ("Int f(Bool[] a) => match a {\n [] => 0\n [true, ..] => 1\n}", "does not cover `[false, ..]`"),
+        ("Int f(Int[] a) => match a {\n [..] => 0\n [_] => 1\n}", "already cover"),
+        ("Int f(Int a) => match a {\n [] => 0\n _ => 1\n}", "this is `Int`, not a list"),
+        ("void f(Int[][] a) {\n for [x, y] in a { print(\"{x}{y}\") }\n}", "does not cover `[]`"),
+        ("void f() {\n Int[][] a\n for var [..all] in a { all = [] }\n}", "cannot be changed in place"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

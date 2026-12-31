@@ -170,6 +170,13 @@ trait Map {
     Map<K, V> remove(K key)
 }
 
+// Whole numbers. T is the type of a range, which has no name.
+trait Range {
+    // Every `by`th number, beginning with the first.
+    T step(Int by)
+    T reverse()
+}
+
 // T is the element type. `+` joins two sets, and `-` leaves out what the second one has.
 trait Set {
     @property Int length()

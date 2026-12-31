@@ -31,9 +31,12 @@ pub struct Token {
 
 /// Longest first, so that `==` is not read as two `=`.
 const SYMBOLS: &[&str] = &[
-    "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "*=", "/=", "??", "?.", "=", "<", ">", "+",
+    "..<", "..=", "..", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "*=", "/=", "??", "?.", "=", "<", ">", "+",
     "-", "*", "/", "%", "?", "!", ".", ",", ":", ";", "(", ")", "[", "]", "{", "}", "|", "@",
 ];
+
+/// Around text of several lines.
+const LONG: &str = "\"\"\"";
 
 const MAX_NESTED_STRINGS: usize = 32;
 
@@ -112,12 +115,15 @@ impl<'a> Lexer<'a> {
             if in_string && c == '}' && depth == 0 {
                 break;
             }
-            let tok = if c.is_alphabetic() || c == '_' {
+            let tok = if self.rest().starts_with("r\"") {
+                self.bump();
+                self.string(true)
+            } else if c.is_alphabetic() || c == '_' {
                 Tok::Word(self.word())
             } else if c.is_ascii_digit() {
                 self.number()
             } else if c == '"' {
-                self.string()
+                self.string(false)
             } else if c == '\'' {
                 self.char_literal()
             } else if let Some(word) = self.foreign_operator() {
@@ -242,8 +248,124 @@ impl<'a> Lexer<'a> {
         Tok::Char(value.first().copied().unwrap_or(' '))
     }
 
-    fn string(&mut self) -> Tok {
+    /// Reads `{code}` in a string. Gives `false` if it has no end.
+    fn code(&mut self, text: &mut String, parts: &mut Vec<StrTok>) -> bool {
+        let open = self.pos;
+        self.bump();
+        if self.nesting >= MAX_NESTED_STRINGS {
+            self.error(open, "strings are nested too deeply", None);
+            self.pos = self.source.len();
+            return false;
+        }
+        self.nesting += 1;
+        let code = self.tokens(true);
+        self.nesting -= 1;
+        if self.peek() != Some('}') {
+            self.error(open, "this `{` has no closing `}`", Some("write `\\{` for a literal brace"));
+            return false;
+        }
+        self.bump();
+        if !text.is_empty() {
+            parts.push(StrTok::Text(std::mem::take(text)));
+        }
+        parts.push(StrTok::Code(code));
+        true
+    }
+
+    /// Reads text of several lines, from after its opening `"""`.
+    fn long_string(&mut self, start: usize, raw: bool) -> Tok {
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        if self.nesting > 0 {
+            self.error(start, "text of several lines cannot be inside `{ }`", Some("give it a name first"));
+            self.pos += self.rest().find('\n').unwrap_or(self.rest().len());
+            return Tok::Str(parts);
+        }
+        let opening = self.rest().split('\n').next().unwrap_or("");
+        if !opening.trim().is_empty() {
+            self.error(start, "the text starts on the line after `\"\"\"`", Some("add a line break here, and one before the closing `\"\"\"`"));
+            if let Some(end) = opening.find(LONG) {
+                self.pos += end + LONG.len();
+                return Tok::Str(parts);
+            }
+        }
+        self.pos += opening.len();
+        // The closing line says how much indentation is not part of the text.
+        let closing = self.rest().split('\n').skip(1).find(|line| line.trim_start().starts_with(LONG));
+        let Some(closing) = closing else {
+            self.error(start, "this text has no closing `\"\"\"`", Some("put it on a line of its own"));
+            self.pos = self.source.len();
+            return Tok::Str(parts);
+        };
+        let indent = &closing[..closing.len() - closing.trim_start().len()];
+        let mut is_first = true;
+        let mut complained = false;
+        loop {
+            // The line break before this line.
+            self.bump();
+            let line = self.rest().split('\n').next().unwrap_or("");
+            if line.trim_start().starts_with(LONG) {
+                self.pos += indent.len() + LONG.len();
+                break;
+            }
+            if !std::mem::take(&mut is_first) {
+                text.push('\n');
+            }
+            let end = self.pos + line.strip_suffix('\r').unwrap_or(line).len();
+            if line.starts_with(indent) {
+                self.pos += indent.len();
+            } else if line.trim().is_empty() {
+                self.pos = end;
+            } else if !std::mem::replace(&mut complained, true) {
+                let at = self.pos;
+                self.pos = end;
+                self.error(at, "this line is indented less than the closing `\"\"\"`", Some("the closing `\"\"\"` sets how much indentation is left out"));
+                self.pos = at;
+            }
+            while self.pos < end {
+                match self.peek() {
+                    Some('"') if self.rest().starts_with(LONG) => {
+                        let at = self.pos;
+                        self.pos += LONG.len();
+                        self.error(at, "the closing `\"\"\"` goes on a line of its own", None);
+                        return Tok::Str(parts);
+                    }
+                    Some('\\') if !raw => {
+                        let at = self.pos;
+                        self.bump();
+                        if self.pos == end {
+                            self.error(at, "nothing follows this `\\`", Some("write `\\\\` for a backslash"));
+                        } else {
+                            text.extend(self.escape(at));
+                        }
+                    }
+                    Some('{') if !raw => {
+                        if !self.code(&mut text, &mut parts) {
+                            self.pos = self.pos.max(end);
+                        }
+                    }
+                    Some(c) => {
+                        self.bump();
+                        text.push(c);
+                    }
+                    None => break,
+                }
+            }
+            self.pos += self.rest().find('\n').unwrap_or(self.rest().len());
+        }
+        if !text.is_empty() {
+            parts.push(StrTok::Text(text));
+        }
+        Tok::Str(parts)
+    }
+
+    /// Reads a string. In a raw one, `\` and `{` mean nothing special.
+    fn string(&mut self, raw: bool) -> Tok {
         let start = self.pos;
+        if self.rest().starts_with(LONG) {
+            self.pos += LONG.len();
+            return self.long_string(start, raw);
+        }
         self.bump();
         let mut parts = Vec::new();
         let mut text = String::new();
@@ -257,31 +379,15 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     break;
                 }
-                Some('\\') => {
+                Some('\\') if !raw => {
                     let at = self.pos;
                     self.bump();
                     text.extend(self.escape(at));
                 }
-                Some('{') => {
-                    let open = self.pos;
-                    self.bump();
-                    if self.nesting >= MAX_NESTED_STRINGS {
-                        self.error(open, "strings are nested too deeply", None);
-                        self.pos = self.source.len();
+                Some('{') if !raw => {
+                    if !self.code(&mut text, &mut parts) {
                         break;
                     }
-                    self.nesting += 1;
-                    let code = self.tokens(true);
-                    self.nesting -= 1;
-                    if self.peek() != Some('}') {
-                        self.error(open, "this `{` has no closing `}`", Some("write `\\{` for a literal brace"));
-                        break;
-                    }
-                    self.bump();
-                    if !text.is_empty() {
-                        parts.push(StrTok::Text(std::mem::take(&mut text)));
-                    }
-                    parts.push(StrTok::Code(code));
                 }
                 Some(c) => {
                     self.bump();

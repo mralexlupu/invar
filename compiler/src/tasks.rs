@@ -38,6 +38,8 @@ pub(crate) enum Parcel<'a> {
     Enum(usize, usize, Vec<Parcel<'a>>),
     Distinct(usize, Box<Parcel<'a>>),
     Id(usize, u64),
+    /// First number, count and step.
+    Range(i128, i128, i128),
     Sender(Arc<SenderEnd<'a>>),
     Receiver(Arc<ReceiverEnd<'a>>),
     Mutex(Arc<Lock<'a>>),
@@ -91,6 +93,7 @@ impl<'a> Parcel<'a> {
             Value::Bytes(bytes) => Parcel::Bytes(Arc::from(&**bytes)),
             Value::Char(c) => Parcel::Char(*c),
             Value::List(items) => Parcel::List(all(items)?),
+            Value::Range(range) => Parcel::Range(range.first, range.count, range.step),
             Value::Map(map) => Parcel::Map(map.entries.iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
             Value::Set(items) => Parcel::Set(items.keys().map(Parcel::pack).collect::<Option<_>>()?),
             Value::Tuple(items) => Parcel::Tuple(all(items)?),
@@ -127,6 +130,7 @@ impl<'a> Parcel<'a> {
             Parcel::Bytes(bytes) => Value::Bytes(Rc::from(&**bytes)),
             Parcel::Char(c) => Value::Char(*c),
             Parcel::List(items) => Value::List(all(items)),
+            Parcel::Range(first, count, step) => Value::Range(Rc::new(crate::value::Range { first: *first, count: *count, step: *step })),
             Parcel::Map(entries) => {
                 let mut map = Table::default();
                 for (key, value) in entries {

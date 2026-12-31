@@ -82,6 +82,12 @@ impl<'a> Machine<'a, '_> {
                 ("days_until", Value::Date(other)) => Ok(Value::Int(other - days)),
                 _ => missing(name),
             },
+            (_, Value::Range(range)) => match (name, first) {
+                ("step", Value::Int(by)) if by < 1 => crash(span, format!("`step` needs a number of 1 or more, and this is {by}")),
+                ("step", Value::Int(by)) => Ok(Value::Range(Rc::new(range.every(by)))),
+                ("reverse", _) => Ok(Value::Range(Rc::new(range.reverse()))),
+                _ => missing(name),
+            },
             (_, Value::Map(map)) => Ok(match name {
                 "length" => Value::Int(map.entries.len() as i64),
                 "is_empty" => Value::Bool(map.entries.is_empty()),
