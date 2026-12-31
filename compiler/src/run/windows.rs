@@ -459,9 +459,12 @@ impl<'a> Machine<'a, '_> {
 
     fn view_expr(&mut self, expr: &'a Expr, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
         match &expr.kind {
-            ExprKind::If { condition, then, otherwise } => {
-                if self.expr(condition, env)?.is_true() {
-                    self.view_block(then, env, level)
+            ExprKind::If { name, condition, then, otherwise } => {
+                let size = env.vars.len();
+                if self.holds(name, condition, env)? {
+                    let result = self.view_block(then, env, level);
+                    env.vars.truncate(size);
+                    result
                 } else if let Some(otherwise) = otherwise {
                     self.view_expr(otherwise, env, level)
                 } else {

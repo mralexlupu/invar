@@ -225,7 +225,8 @@ pub enum StmtKind {
     Use { name: Name, value: Expr, close: Body },
     Assign { place: Expr, op: AssignOp, value: Expr },
     For { variable: bool, pattern: Pattern, items: Expr, body: Block },
-    While { condition: Expr, body: Block },
+    /// With `name`, `while var! name = condition`: it runs as long as the value is not `none`.
+    While { name: Option<Name>, condition: Expr, body: Block },
     Scope { name: Name, body: Block },
     Defer(Body),
     Assert { value: Expr, fails: Option<Type> },
@@ -277,8 +278,10 @@ pub enum ExprKind {
     Catch { value: Box<Expr>, fallback: Box<Expr> },
     /// `value catch e { ... }`
     CatchBlock { value: Box<Expr>, error: Name, body: Block },
-    Closure { params: Vec<Name>, body: Box<Body> },
-    If { condition: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
+    /// `types` is empty if the context gives the types of the parameters.
+    Closure { params: Vec<Name>, types: Vec<Type>, body: Box<Body> },
+    /// With `name`, `if var! name = condition`: `then` runs if the value is not `none`.
+    If { name: Option<Name>, condition: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
     Match { value: Box<Expr>, arms: Vec<Arm> },
     Block(Block),
     Unsafe(Block),

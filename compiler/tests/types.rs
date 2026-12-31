@@ -184,6 +184,74 @@ fn a_missing_value_must_be_handled() {
     ]);
 }
 
+#[test]
+fn a_condition_can_name_a_value() {
+    accepts(&[
+        "Int f(Int[] a) => if var! x = a.first { x + 1 } else { 0 }",
+        "Int f(Int[] a, Int[] b) => if var! x = a.first { x } else if var! x = b.first { x } else { 0 }",
+        "entity E(Int? n) {\n Int f() {\n if var! x = n { return x }\n return 0\n }\n}",
+        "func f(String path) {\n use file = try fs.open(path)\n while var! line = try file.read_line() { print(line) }\n}",
+        // The block may never run, so the code after it does.
+        "Int f(Int[] a) {\n while var! x = a.first { return x }\n return 0\n}",
+        "Int f(Int[] a) {\n if var! x = a.first { return x } else { return 0 }\n}",
+    ]);
+    rejects(&[
+        ("if var! x = 5 { print(\"{x}\") }", "this `Int` is never `none`"),
+        ("if var! x = none { print(\"{x}\") }", "always `none`"),
+        ("void f(Int? a) { if var! x = a { } }", "`x` is never used"),
+        ("void f(Int? a) {\n if var! x = a { print(\"{x}\") } else { print(\"{x}\") }\n}", "`x`"),
+        ("void f(Int? a) {\n if var! x = a { print(\"{x}\") }\n print(\"{x}\")\n}", "3: "),
+        ("void f(Int? a) { if var! a = a { print(\"{a}\") } }", "already exists"),
+        ("void f(Int? a) {\n if var! x = a {\n x = x + 1\n }\n}", "constant"),
+        ("Int f(Int[] a) {\n while var! x = a.first { return x }\n}", "not every path returns"),
+        ("void f(File g) { while var! x = g.read_line() { print(x) } }", "can fail"),
+    ]);
+}
+
+#[test]
+fn closures_can_state_their_types() {
+    accepts(&[
+        "var! double = (Int x) => x * 2\nprint(\"{double(2)}\")",
+        "(Int, Int) => Int f() => (Int a, Int b) => a + b",
+        "Int[] f(String[] a) => a.map((String s) => s.length)",
+        "Decimal f(Int[] a) => a.fold(0, (Decimal sum, Int x) => sum + x.to_decimal())",
+        "T[] f<T>(T[] a) {\n var! same_one = (T x) => x\n return a.map(same_one)\n}",
+        "var! f = (Int? x, Map<String, Int> m) => (x ?? 0) + m.length\nprint(\"{f(none, [:])}\")",
+    ]);
+    rejects(&[
+        ("Int[] f(Int[] a) => a.map((String x) => x.length)", "this parameter is `Int` here, not `String`"),
+        ("var! f = (Int x) => x\nprint(\"{f(\"a\")}\")", "expected `Int`"),
+        ("var! f = (Oops _x) => 1\nprint(\"{f(1)}\")", "no type named `Oops`"),
+        ("var! f = x => x\nprint(\"{f(1)}\")", "as in `(Int x) => ...`"),
+        ("Int[] f(Int[] a) => a.map((Int x, Int y) => x + y)", "takes 2 values, but 1 is expected"),
+    ]);
+}
+
+#[test]
+fn list_methods_have_types() {
+    accepts(&[
+        "Int[] f(Int[][] a) => a.flat_map(x => x)",
+        "(Int, String)[] f(Int[] a, String[] b) => a.zip(b)",
+        "String? f(String[] a) => a.min_by(s => s.length) ?? a.max_by(s => s)",
+        "Int f(Int[] a) => a.count(x => x > 1)",
+        // A literal takes its type from the result.
+        "Decimal f(Int[] a) => a.fold(0, (sum, x) => sum + x.to_decimal())",
+        "Int[] f(Int[] a) => a.fold([], (all, x) => [x] + all)",
+        "T f<T>(T a) => a\nFloat! x = f(1)\nprint(\"{x} {f(2) + 1}\")",
+        "Int f(String[] a) => a.fold(0, (sum, s) => sum + s.length)",
+        "Int[] f(Int[] a) => a.fold<Int[]>([], (all, x) => [x] + all)",
+        "func f(String[] a) => try a.flat_map(p => [try fs.read_text(p)])",
+    ]);
+    rejects(&[
+        ("Int[] f(Int[] a) => a.flat_map(x => x)", "expected `(Int) => Int[]`, found `(Int) => Int`"),
+        ("data P(Int x)\nP? f(P[] a) => a.min_by(p => p)", "has no order"),
+        ("Int f(Int[] a) => a.count(x => x)", "Bool"),
+        ("T f<T>(T a) => a\nString! x = f(1)\nprint(x)", "expected `String`, found `Int`"),
+        ("String f(Int[] a) => a.fold(\"\", (_s, x) => x)", "String"),
+        ("Int? f(Int[] a) => a.max_by(x => x) + 1", "may be `none`"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {
@@ -629,6 +697,7 @@ fn views() {
         "for var item in items { Checkbox(item.name, bind: item.done) }\nfor (i, item) in items.enumerate() { Text(\"{i}{item.name}\") }",
         "part(1)\npart(a: 1, b: n)\nfor item in items { small(item) }",
         "Item! item = chosen ?? return\nText(item.name)",
+        "if var! item = chosen { Checkbox(item.name, bind: on) } else { Text(\"none\") }",
         "Item?! item = chosen\nif item != none { small(item) } else { Text(\"none\") }",
         "for item in items {\n    if item.done { continue }\n    small(item)\n}",
         "Text(\"{ui.today}\")\nText(\"{items.filter(i => i.done).length}\")",

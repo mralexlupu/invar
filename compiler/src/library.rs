@@ -112,12 +112,12 @@ impl<'a> Machine<'a, '_> {
                 ("is_subset_of", Value::Set(other)) => Value::Bool(items.keys().all(|item| other.get(item).is_some())),
                 _ => return missing(name),
             }),
-            (_, Value::List(items)) => self.list_method(items, name, first, ty, span)?.map_or_else(|| missing(name), Ok),
+            (_, Value::List(items)) => self.list_method(items, name, first, second, ty, span)?.map_or_else(|| missing(name), Ok),
             _ => missing(name),
         }
     }
 
-    fn list_method(&mut self, mut items: Rc<Parts<'a>>, name: &str, arg: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    fn list_method(&mut self, mut items: Rc<Parts<'a>>, name: &str, arg: Value<'a>, second: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
         let mut call = |item: &Value<'a>| self.call_value(&arg, vec![item.clone()], span);
         let mut chosen = Vec::new();
         Ok(Some(match name {
@@ -160,6 +160,43 @@ impl<'a> Machine<'a, '_> {
                     chosen.push(call(item)?);
                 }
                 Value::list(chosen)
+            }
+            "flat_map" => {
+                for item in items.iter() {
+                    let Value::List(more) = call(item)? else { return Ok(None) };
+                    chosen.extend(more.iter().cloned());
+                }
+                Value::list(chosen)
+            }
+            "zip" => {
+                let Value::List(other) = &arg else { return Ok(None) };
+                let pair = |(a, b): (&Value<'a>, &Value<'a>)| Value::Tuple(parts(vec![a.clone(), b.clone()]));
+                Value::list(items.iter().zip(other.iter()).map(pair).collect())
+            }
+            "min_by" | "max_by" => {
+                let better = if name == "min_by" { Ordering::Less } else { Ordering::Greater };
+                let mut best: Option<(Value<'a>, &Value<'a>)> = None;
+                for item in items.iter() {
+                    let key = call(item)?;
+                    if best.as_ref().is_none_or(|(k, _)| total_order(&key, k) == better) {
+                        best = Some((key, item));
+                    }
+                }
+                best.map_or(Value::None, |(_, item)| item.clone())
+            }
+            "count" => {
+                let mut count = 0;
+                for item in items.iter() {
+                    count += i64::from(call(item)?.is_true());
+                }
+                Value::Int(count)
+            }
+            "fold" => {
+                let mut result = arg;
+                for item in items.iter() {
+                    result = self.call_value(&second, vec![result, item.clone()], span)?;
+                }
+                result
             }
             "filter" => {
                 for item in items.iter() {

@@ -2072,19 +2072,19 @@ impl<'a> Checker<'a> {
             StmtKind::Use { name, value, close } => self.use_resource(name, value, close),
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value),
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body),
-            StmtKind::While { condition, body } => {
+            StmtKind::While { name, condition, body } => {
                 self.forget_assigned(body);
-                self.check(condition, &Ty::Bool);
+                let ty = self.condition(name, condition);
                 let (yes, no) = self.learn(condition);
                 self.body.loops.push(false);
                 self.maybe(|c| {
                     c.body.present.extend(yes);
-                    c.block(body);
+                    c.with_present(name, ty, |c| c.block(body));
                 });
                 let has_break = self.body.loops.pop() == Some(true);
                 if !has_break {
                     self.body.present.extend(no);
-                    self.body.left |= matches!(condition.kind, ExprKind::Bool(true));
+                    self.body.left |= name.is_none() && matches!(condition.kind, ExprKind::Bool(true));
                 }
             }
             StmtKind::Scope { name, body } => self.scope(name, body),
@@ -2454,8 +2454,8 @@ impl<'a> Checker<'a> {
 
     fn expr_stmt(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::If { condition, then, otherwise } => {
-                self.branches(condition, |c| c.block(then), |c| {
+            ExprKind::If { name, condition, then, otherwise } => {
+                self.branches(name, condition, |c| c.block(then), |c| {
                     if let Some(otherwise) = otherwise {
                         c.expr_stmt(otherwise);
                     }
@@ -2491,14 +2491,53 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Checks what follows `if` or `while`. The result is the type of the constant that it makes, if it has a name.
+    fn condition(&mut self, name: &Option<Name>, value: &Expr) -> Ty {
+        let Some(name) = name else {
+            self.check(value, &Ty::Bool);
+            return Ty::Bool;
+        };
+        match self.expr(value, None) {
+            Ty::Optional(inner) => *inner,
+            Ty::Unknown => Ty::Unknown,
+            Ty::None => {
+                self.error(value.span, "this is always `none`");
+                Ty::Unknown
+            }
+            Ty::Void => {
+                self.error(value.span, "this call returns nothing");
+                Ty::Unknown
+            }
+            Ty::Never => {
+                self.error(value.span, "this never produces a value");
+                Ty::Unknown
+            }
+            ty => {
+                let message = format!("this `{}` is never `none`", self.show(&ty));
+                self.error_help(value.span, message, format!("write `var! {} = ...` on a line of its own", name.text));
+                ty
+            }
+        }
+    }
+
+    /// Checks code that has the constant of an `if var!` or `while var!`.
+    fn with_present<T>(&mut self, name: &Option<Name>, ty: Ty, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.scoped(|c| {
+            if let Some(name) = name {
+                c.declare(name, ty, Kind::Constant);
+            }
+            run(c)
+        })
+    }
+
     /// Checks both sides of a condition, and keeps what is true after either.
-    fn branches<T>(&mut self, condition: &Expr, yes: impl FnOnce(&mut Self) -> T, no: impl FnOnce(&mut Self) -> T) -> (T, T) {
-        self.check(condition, &Ty::Bool);
+    fn branches<T>(&mut self, name: &Option<Name>, condition: &Expr, yes: impl FnOnce(&mut Self) -> T, no: impl FnOnce(&mut Self) -> T) -> (T, T) {
+        let ty = self.condition(name, condition);
         let (when_true, when_false) = self.learn(condition);
         let (left, present) = (self.body.left, self.body.present.clone());
         self.body.left = false;
         self.body.present.extend(when_true);
-        let first = yes(self);
+        let first = self.with_present(name, ty, yes);
         let (first_left, first_present) = (self.body.left, std::mem::replace(&mut self.body.present, present));
         self.body.left = false;
         self.body.present.extend(when_false);
@@ -2972,8 +3011,8 @@ impl<'a> Checker<'a> {
                 });
                 self.join(&ty, &result).unwrap_or(ty)
             }
-            ExprKind::Closure { params, body } => self.closure(params, body, expected, span),
-            ExprKind::If { condition, then, otherwise } => {
+            ExprKind::Closure { params, types, body } => self.closure(params, types, body, expected, span),
+            ExprKind::If { name, condition, then, otherwise } => {
                 let Some(otherwise) = otherwise else {
                     let count = self.errors.len();
                     self.expr_stmt(expr);
@@ -2982,6 +3021,7 @@ impl<'a> Checker<'a> {
                     return Ty::Unknown;
                 };
                 let (a, b) = self.branches(
+                    name,
                     condition,
                     |c| c.value_block(then, expected),
                     |c| c.branch(otherwise, expected),
@@ -3402,7 +3442,8 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn closure(&mut self, params: &[Name], body: &Body_, expected: Option<&Ty>, span: Span) -> Ty {
+    fn closure(&mut self, params: &[Name], written: &[Type], body: &Body_, expected: Option<&Ty>, span: Span) -> Ty {
+        let stated: Vec<Ty> = written.iter().map(|t| self.resolve(t)).collect();
         let (types, result) = match expected.map(Ty::present) {
             Some(Ty::Func { params: types, result, .. }) => {
                 if types.len() != params.len() {
@@ -3411,16 +3452,25 @@ impl<'a> Checker<'a> {
                 }
                 let result = (!is_open(result)).then(|| (**result).clone());
                 let mut types = types.clone();
+                for ((ty, stated), written) in types.iter_mut().zip(&stated).zip(written) {
+                    if is_open(ty) {
+                        *ty = stated.clone();
+                    } else if ty != stated && !ty.is_unknown() && !stated.is_unknown() {
+                        let message = format!("this parameter is `{}` here, not `{}`", self.show(ty), self.show(stated));
+                        self.error_help(written.span, message, "leave out the types, or change this one");
+                    }
+                }
                 if types.iter().any(is_open) {
                     self.error_help(span, "the types of this closure's parameters are not clear", "state the type parameters, as in `name<Int>(...)`");
                     types.fill(Ty::Unknown);
                 }
                 (types, result)
             }
+            _ if !stated.is_empty() => (stated.clone(), None),
             other => {
                 if !params.is_empty() && other != Some(&Ty::Unknown) {
                     let message = "the types of this closure's parameters are not clear";
-                    self.error_help(span, message, "pass it directly to the function that uses it");
+                    self.error_help(span, message, "state them, as in `(Int x) => ...`, or pass it directly to the function that uses it");
                 }
                 (Vec::new(), None)
             }
@@ -3441,7 +3491,8 @@ impl<'a> Checker<'a> {
         let (result, fails) = self.separate(|c| {
             c.scoped(|c| {
                 for (i, name) in params.iter().enumerate() {
-                    let ty = types.get(i).cloned().unwrap_or(Ty::Unknown);
+                    // A wrong type was reported above; the body is read as it was meant.
+                    let ty = stated.get(i).or(types.get(i)).cloned().unwrap_or(Ty::Unknown);
                     c.declare(name, ty, Kind::Parameter);
                 }
                 c.function_body(body, span)
@@ -4302,8 +4353,11 @@ impl<'a> Checker<'a> {
         if !missing.is_empty() {
             self.error(span, format!("`{}` still needs {}", signature.name, missing.join(", ")));
         }
+        self.settle_literals(&signature, &chosen, &mut known, expected);
         // Closures come last, because the other arguments may settle their parameter types.
         let mut fails: Vec<Ty> = Vec::new();
+        // Arguments that could not be compared yet, because a type parameter was still open.
+        let mut later: Vec<(Ty, &Ty, Span)> = Vec::new();
         for closures in [false, true] {
             for (param, value) in signature.params.iter().zip(&chosen) {
                 let Some(value) = value else { continue };
@@ -4312,6 +4366,9 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let ty = self.argument(value, &param.ty, &mut known, &signature);
+                if has_open_params(&param.ty.fill(&known), &signature, &known) {
+                    later.push((ty.clone(), &param.ty, value.span));
+                }
                 if signature.passes_errors
                     && let Ty::Func { fails: more, .. } = ty
                 {
@@ -4352,9 +4409,44 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        for (ty, wanted, at) in later {
+            let wanted = wanted.fill(&known);
+            if !self.fits_argument(&ty, &wanted, signature.passes_errors) {
+                self.mismatch(&ty, &wanted, at);
+            }
+        }
         fails.extend(signature.fails.iter().map(|f| f.fill(&known)));
         self.raise(&fails, span);
         signature.result.fill(&known)
+    }
+
+    /// Literals take their type from the context, so a type parameter that only a literal would settle is looked up
+    /// first in the closures that state their types, and then in what the call should give: `Decimal d = items.fold(0, ...)`.
+    fn settle_literals(&mut self, signature: &Signature, chosen: &[Option<&Expr>], known: &mut Known, expected: Option<&Ty>) {
+        for (param, value) in signature.params.iter().zip(chosen) {
+            let (Ty::Param(name), Some(value)) = (&param.ty, value) else { continue };
+            if known.contains_key(name) || !is_flexible(value) || !signature.generics.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            for (param, value) in signature.params.iter().zip(chosen) {
+                if let (Ty::Func { params, .. }, Some(Expr { kind: ExprKind::Closure { types, .. }, .. })) = (&param.ty, value) {
+                    // Mistakes in these types are reported when the closure is checked.
+                    let count = self.errors.len();
+                    for (wanted, written) in params.iter().zip(types) {
+                        let ty = self.resolve(written);
+                        unify(wanted, &ty, known, name);
+                    }
+                    self.errors.truncate(count);
+                }
+            }
+            if let Some(expected) = expected.map(Ty::present)
+                && !is_open(expected)
+                && !expected.is_unknown()
+                && !matches!(expected, Ty::Void | Ty::None)
+            {
+                unify(&signature.result, expected, known, name);
+            }
+        }
     }
 
     fn show_bound(&self, bound: &Bound) -> String {
@@ -4654,7 +4746,7 @@ fn assigned_in_stmt(stmt: &Stmt, inside: bool, closures: bool, out: &mut HashSet
             expr(items);
             assigned_in_block(body, inside, closures, out);
         }
-        StmtKind::While { condition, body } => {
+        StmtKind::While { condition, body, .. } => {
             expr(condition);
             assigned_in_block(body, inside, closures, out);
         }
@@ -4676,7 +4768,7 @@ fn assigned_in_expr(e: &Expr, inside: bool, closures: bool, out: &mut HashSet<St
             Body_::Expr(value) => assigned_in_expr(value, inside || closures, closures, out),
         },
         ExprKind::Block(block) | ExprKind::Unsafe(block) => assigned_in_block(block, inside, closures, out),
-        ExprKind::If { condition, then, otherwise } => {
+        ExprKind::If { condition, then, otherwise, .. } => {
             expr(condition);
             otherwise.iter().for_each(|e| expr(e));
             assigned_in_block(then, inside, closures, out);

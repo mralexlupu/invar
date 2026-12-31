@@ -33,7 +33,7 @@ fn show(e: &Expr) -> String {
         ExprKind::Fail(value) => format!("fail {}", show(value)),
         ExprKind::Continue => "continue".into(),
         ExprKind::With { object, fields } => format!("({} with {})", show(object), fields.len()),
-        ExprKind::Closure { params, body } => match &**body {
+        ExprKind::Closure { params, body, .. } => match &**body {
             Body::Expr(body) => format!("({} => {})", params.len(), show(body)),
             Body::Block(_) => format!("({} => block)", params.len()),
         },
@@ -157,6 +157,10 @@ fn mistakes_are_explained() {
         ("entity Staff(Person! p) {\n expose name\n}", 2, 9, "related entity", "name.name"),
         ("f(a: 1, 2)", 1, 9, "needs a label", "labelled"),
         ("a = \"x{}\"", 1, 7, "no value", "literal brace"),
+        ("if var x = a { }", 1, 4, "always constant", "`var!`"),
+        ("while var! x = a = b { }", 1, 18, "assigns", "`==`"),
+        ("a = (Int x, y) => x", 1, 5, "only some", "all of them"),
+        ("a = (Int! x) => x", 1, 9, "always constant", "remove"),
         ("func f() fails Oops { }", 1, 10, "already infers", "`func`"),
     ] {
         let (_, errors) = invar::parse(source);

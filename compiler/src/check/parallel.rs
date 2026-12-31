@@ -175,9 +175,9 @@ impl Checker<'_> {
             return Ty::Unknown;
         };
         let ty = match &value.kind {
-            ExprKind::Closure { params, body } if params.is_empty() => {
+            ExprKind::Closure { params, body, .. } if params.is_empty() => {
                 self.open_border(true);
-                let ty = self.separate(|c| c.closure(params, body, None, value.span));
+                let ty = self.separate(|c| c.closure(params, &[], body, None, value.span));
                 let border = self.body.borders.pop().expect("added above");
                 self.close_border(border, value.span);
                 ty

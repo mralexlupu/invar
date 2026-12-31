@@ -1048,8 +1048,8 @@ impl Parser {
             }
             Some("while") => {
                 self.advance();
-                let condition = self.expr()?;
-                return Ok(StmtKind::While { condition, body: self.block()? });
+                let (name, condition) = self.condition()?;
+                return Ok(StmtKind::While { name, condition, body: self.block()? });
             }
             Some("defer") => {
                 self.advance();
@@ -1178,34 +1178,57 @@ impl Parser {
 
     fn expr(&mut self) -> Parsed<Expr> {
         self.deeper(|p| match p.closure_params() {
-            Some(params) => p.closure(params),
+            Some((params, types)) => p.closure(params, types),
             None => p.fallback(),
         })
     }
 
-    /// Reads `x =>` or `(a, b) =>` if a closure starts here.
-    fn closure_params(&mut self) -> Option<Vec<Name>> {
+    /// Reads `x =>`, `(a, b) =>` or `(Int a, Int b) =>` if a closure starts here.
+    fn closure_params(&mut self) -> Option<(Vec<Name>, Vec<Type>)> {
         if self.context.in_guard {
             return None;
         }
         self.attempt(|p| {
-            let params = if p.eat("(") {
-                p.list(")", |p| p.name("a parameter")).ok()?
-            } else {
-                vec![p.name("a parameter").ok()?]
-            };
-            p.eat("=>").then_some(params)
+            let start = p.span();
+            if !p.eat("(") {
+                let name = p.name("a parameter").ok()?;
+                return p.eat("=>").then(|| (vec![name], Vec::new()));
+            }
+            let mut types = Vec::new();
+            let params = p
+                .list(")", |p| match p.typed_name("a parameter") {
+                    Some(typed) => {
+                        let (ty, constant, name) = typed?;
+                        if constant {
+                            let mark = Span::new(ty.span.end, ty.span.end + 1);
+                            p.diags.push(Diag::new(mark, "parameters are always constant").help("remove the `!`"));
+                        }
+                        types.push(ty);
+                        Ok(name)
+                    }
+                    None => p.name("a parameter"),
+                })
+                .ok()?;
+            let end = p.since(start);
+            if !p.eat("=>") {
+                return None;
+            }
+            if !types.is_empty() && types.len() != params.len() {
+                p.diags.push(Diag::new(end, "only some of these parameters have a type").help("state the types of all of them, or of none"));
+                types.clear();
+            }
+            Some((params, types))
         })
     }
 
-    fn closure(&mut self, params: Vec<Name>) -> Parsed<Expr> {
-        let start = params.first().map_or(self.span(), |p| p.span);
+    fn closure(&mut self, params: Vec<Name>, types: Vec<Type>) -> Parsed<Expr> {
+        let start = types.first().map(|t| t.span).or(params.first().map(|p| p.span)).unwrap_or(self.span());
         let body = if self.is("{") {
             Body::Block(self.within(Context::default(), Self::block)?)
         } else {
             Body::Expr(Box::new(self.expr()?))
         };
-        Ok(self.make(start, ExprKind::Closure { params, body: Box::new(body) }))
+        Ok(self.make(start, ExprKind::Closure { params, types, body: Box::new(body) }))
     }
 
     fn is_jump(&self) -> bool {
@@ -1584,18 +1607,36 @@ impl Parser {
     fn if_expr(&mut self) -> Parsed<Expr> {
         self.deeper(|p| {
             let start = p.expect_word("if")?;
-            let condition = Box::new(p.expr()?);
-            if p.is("=") {
-                return Err(Diag::new(p.span(), "`=` assigns a value").help("write `==` to compare"));
-            }
+            let (name, condition) = p.condition()?;
+            let condition = Box::new(condition);
             let then = p.block()?;
             let otherwise = if p.eat_word("else") {
                 Some(Box::new(if p.is_word("if") { p.if_expr()? } else { p.block_expr()? }))
             } else {
                 None
             };
-            Ok(p.make(start, ExprKind::If { condition, then, otherwise }))
+            Ok(p.make(start, ExprKind::If { name, condition, then, otherwise }))
         })
+    }
+
+    /// What follows `if` or `while`: a condition, or `var! name = value`.
+    fn condition(&mut self) -> Parsed<(Option<Name>, Expr)> {
+        let start = self.span();
+        let name = if self.eat_word("var") {
+            if !self.eat("!") {
+                return Err(Diag::new(start, "a name made in a condition is always constant").help("write `var!`"));
+            }
+            let name = self.name("a constant")?;
+            self.expect("=")?;
+            Some(name)
+        } else {
+            None
+        };
+        let value = self.expr()?;
+        if self.is("=") {
+            return Err(Diag::new(self.span(), "`=` assigns a value").help("write `==` to compare"));
+        }
+        Ok((name, value))
     }
 
     fn match_expr(&mut self) -> Parsed<Expr> {

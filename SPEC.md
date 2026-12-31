@@ -119,8 +119,10 @@ The name is a working name until a trademark check is done. So far a parser, mos
 ### Optionals
 - `T?` holds a `T` or `none`. A `T` is accepted wherever a `T?` is expected.
 - After a check against `none`, including one earlier in the same `and` or `or`, a constant or an uncaptured local is
-  treated as a `T`. An entity's variable fields are not, because another task may change them; copy the field to a
-  constant first.
+  treated as a `T`. An entity's variable fields are not, because another task may change them; name the value with
+  `if var!` instead.
+- `if var! member = book.borrower { ... }` runs the block if the value is not `none`. The constant exists only inside the
+  block, not in the `else`. `while var! line = try file.read_line() { ... }` reads the value again each time.
 - `a?.b` continues only if `a` is present. `a ?? b` supplies a fallback, which may be `return`, `fail`,
   `continue` or `break`.
 - Nested optionals (`T??`) do not exist. A type parameter never stands for an optional, so a map cannot hold
@@ -144,6 +146,10 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - `for var item in items` allows assignment to `item`, which replaces that element of `items`.
 - Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
   and `partition` (matching and not matching).
+  - `count` says how many match. `flat_map` joins the lists that a function gives. `a.zip(b)` pairs up two lists and is as
+    long as the shorter one.
+  - `min_by` and `max_by` give the first element with the smallest or largest key, or `none` for an empty list.
+  - `items.fold(0, (sum, x) => sum + x)` combines all elements, from the first to the last.
 - `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
   `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
   - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)` and `clear` change it too. `get(i)` gives an optional.
@@ -159,7 +165,9 @@ The name is a working name until a trademark check is done. So far a parser, mos
   `pub` and recursive functions must state them.
 - Function bodies use `return`. A single expression can be written `Int double(Int x) => x * 2`.
 - `x => expr` and `(a, b) => { ... }` are closures. Their type is written `(Int, Int) => Int`. A function's name
-  without parentheses is a function value. `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
+  without parentheses is a function value. A closure may state the types of its parameters, all or none:
+  `var! double = (Int x) => x * 2`. This is needed only where the context does not give them.
+- `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
 - Arguments are positional or labelled. After the first labelled argument, all must be labelled.
 - `if` and `match` can be used as values; each branch's value is its last expression.
 - `for item in items { ... }` and `while condition { ... }` are the loops.
@@ -626,22 +634,10 @@ data Vec(Float x, Float y): Add {
 - `items[1..<4]` is part of a list. `items[1..]` runs to the end and `items[..<3]` starts at the beginning. It panics if a
   bound lies outside the list. Text has no such form, because finding the nth character means counting from the start.
 
-### Lambdas
-- A closure may state the types of its parameters, all or none: `var! double = (Int x) => x * 2`. This is needed only where
-  the context does not give them.
-
 ### Patterns
 - `Point(x, _)` opens a `data` value. It lists every field, in order.
 - `[]`, `[a, b]` and `[first, ..]` open a list. `..rest` names the remaining elements. A pattern has at most one `..`.
 - `match` must still cover every case, which for lists includes every length.
-
-### Optionals
-```
-if var! member = book.borrower { print(member.name) }
-while var! line = try file.read_line() { print(line) }
-```
-- `if var! name = value` runs the block if the value is not `none`. The constant exists only inside the block, so this also
-  works for an entity's variable field. `while` reads the value again each time.
 
 ### Text
 - `"""` starts text of several lines, and the first line follows on the next line. The indentation of the closing `"""` is
@@ -696,9 +692,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - When clocks change, a time that occurs twice means the first one, and a time that is skipped moves on by the gap.
 - `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
 - `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
-
-### Lists
-- `flat_map`, `zip`, `min_by`, `max_by`, `count` and `fold` join the list methods.
 
 ### Constants
 - The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.

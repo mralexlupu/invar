@@ -146,6 +146,14 @@ trait List {
     T[] sort_by<U: Ord>((T) => U key)
     Map<U, T[]> group_by<U: Hash>((T) => U key)
     (T[], T[]) partition((T) => Bool test)
+    U[] flat_map<U>((T) => U[] change)
+    // As long as the shorter list.
+    (T, U)[] zip<U>(U[] other)
+    // The first one, if several have the same key.
+    T? min_by<U: Ord>((T) => U key)
+    T? max_by<U: Ord>((T) => U key)
+    Int count((T) => Bool test)
+    U fold<U>(U start, (U, T) => U step)
     @hash Set<T> to_set()
     @number T sum()
     @strings String join(String separator)

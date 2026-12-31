@@ -224,6 +224,41 @@ fn functions_closures_and_loops() {
 }
 
 #[test]
+fn conditions_that_name_a_value() {
+    prints(&[
+        ("Int[] a = [1, 2, 3]\nwhile var! x = a.first {\n    a = a.drop(1)\n    if x == 2 { continue }\n    print(\"{x}\")\n}\nprint(\"{a}\")", "1\n3\n[]"),
+        ("Int[] a = [1, 2, 3]\nwhile var! x = a.first {\n    if x == 2 { break }\n    a = a.drop(1)\n}\nvar! x = 9\nprint(\"{a} {x}\")", "[2, 3] 9"),
+        ("Bool?! b = false\nif var! x = b { print(\"{x}\") } else { print(\"none\") }", "false"),
+        ("Int f(Int? a, Int? b) => if var! x = a { x } else if var! y = b { y * 10 } else { 0 }\nprint(\"{f(1, 2)} {f(none, 2)} {f(none, none)}\")", "1 20 0"),
+        // Each round has a constant of its own.
+        ("(() => Int)[] all\nInt[] a = [1, 2]\nwhile var! x = a.first {\n    a = a.drop(1)\n    all += [() => x]\n}\nprint(\"{all.map(f => f())}\")", "[1, 2]"),
+        ("entity E {\n    Int? n = 4\n    Int f() {\n        if var! x = n {\n            n = none\n            return x\n        }\n        return 0\n    }\n}\nvar! e = E()\nprint(\"{e.f()} {e.f()}\")", "4 0"),
+    ]);
+}
+
+#[test]
+fn closures_with_types() {
+    prints(&[
+        ("var! double = (Int x) => x * 2\nprint(\"{[1, 2].map(double)} {double(4)}\")", "[2, 4] 8"),
+        ("var! f = (\n    Int a,\n    String b,\n) => {\n    return \"{a}{b}\"\n}\nprint(f(1, \"x\"))", "1x"),
+        ("var! f = (Int x) => x + 1\nscope s {\n    var! t = s.spawn(() => f(1))\n    print(\"{t.join()}\")\n}", "2"),
+    ]);
+}
+
+#[test]
+fn more_list_methods() {
+    prints(&[
+        ("print(\"{[1, 2, 3].flat_map(x => [x, x * 10].take(x - 1))}\")", "[2, 3, 30]"),
+        ("print(\"{[1, 2, 3].zip([\"a\", \"b\"])}\")", "[(1, \"a\"), (2, \"b\")]"),
+        ("var! w = [\"bb\", \"a\", \"cc\", \"d\"]\nprint(\"{w.min_by(s => s.length)} {w.max_by(s => s.length)} {w.count(s => s.length > 1)}\")", "a bb 2"),
+        ("Int[] a\nprint(\"{a.min_by(x => x)} {a.max_by(x => x)} {a.count(x => x > 0)} {a.fold(7, (s, x) => s + x)}\")", "none none 0 7"),
+        ("print(\"{[1, 2, 3].fold(\"\", (s, x) => \"{s}{x}\")} {[1, 2].fold<Int[]>([], (all, x) => [x] + all)}\")", "123 [2, 1]"),
+        ("Decimal! total = [1, 2].fold<Decimal>(0.5, (sum, x) => sum + x.to_decimal())\nprint(\"{total}\")", "3.5"),
+        ("data Bad(Int n)\nInt f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{[1, 2, 3].fold(0, (s, x) => s + try f(x)) catch 9}\")", "9"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

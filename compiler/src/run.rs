@@ -414,10 +414,13 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value, stmt.span, env)?,
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body, env)?,
-            StmtKind::While { condition, body } => {
-                while self.expr(condition, env)?.is_true() {
+            StmtKind::While { name, condition, body } => {
+                let size = env.vars.len();
+                while self.holds(name, condition, env)? {
                     self.go_on()?;
-                    match self.block(body, env) {
+                    let result = self.block(body, env);
+                    env.vars.truncate(size);
+                    match result {
                         Ok(_) | Err(Stop::Continue) => {}
                         Err(Stop::Break) => break,
                         Err(stop) => return Err(stop),
@@ -450,6 +453,17 @@ impl<'a, 'o> Machine<'a, 'o> {
             StmtKind::Widget { .. } => return unsupported(stmt.span, "a widget here"),
         }
         Ok(Value::Void)
+    }
+
+    /// Whether the block after a condition runs. With a name, that is when there is a value, which then gets the name.
+    fn holds(&mut self, name: &'a Option<Name>, condition: &'a Expr, env: &mut Env<'a>) -> Eval<'a, bool> {
+        let value = self.expr(condition, env)?;
+        let Some(name) = name else { return Ok(value.is_true()) };
+        let is_present = !matches!(value, Value::None);
+        if is_present {
+            bind(env, &name.text, value);
+        }
+        Ok(is_present)
     }
 
     fn type_name(&self, ty: &Ty) -> String {
@@ -751,10 +765,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 result => result?,
             },
-            ExprKind::Closure { params, body } => self.closure(params, body, self.program.captures.get(&span), env.clone()),
-            ExprKind::If { condition, then, otherwise } => {
-                if self.expr(condition, env)?.is_true() {
-                    self.block(then, env)?
+            ExprKind::Closure { params, body, .. } => self.closure(params, body, self.program.captures.get(&span), env.clone()),
+            ExprKind::If { name, condition, then, otherwise } => {
+                let size = env.vars.len();
+                if self.holds(name, condition, env)? {
+                    let result = self.block(then, env);
+                    env.vars.truncate(size);
+                    result?
                 } else if let Some(otherwise) = otherwise {
                     self.expr(otherwise, env)?
                 } else {

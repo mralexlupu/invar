@@ -398,6 +398,18 @@ try ui.run("MODE", Screen(Mode.Off))
 }
 
 #[test]
+fn a_view_names_a_value_that_may_be_missing() {
+    let source = "entity Screen {\n    String? chosen\n    String last\n    view {\n        if var! name = chosen {\n            \
+                  Button(\"drop {name}\", () => {\n                last = name\n                chosen = none\n            })\n        } else {\n            \
+                  Button(\"pick\", () => { chosen = \"a\" })\n        }\n        Text(\"last {last}\")\n    }\n}\ntry ui.run(\"T\", Screen())";
+    with(source, |user| {
+        user.click("pick");
+        user.click("drop a");
+        user.sees(r#"Column (Button "pick", Text "last a")"#);
+    });
+}
+
+#[test]
 fn actions_are_offered_only_when_allowed() {
     let source = r#"
 entity Door(String name) {
