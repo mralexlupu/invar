@@ -1,6 +1,6 @@
 # Invar
 
-A strict, type-safe language for desktop apps, modelled on real-world things and their rules.
+A strict, type-safe language for desktop, web, cloud and mobile apps, modelled on real-world things and their rules.
 
 ```
 entity Book(String title) {
@@ -16,7 +16,8 @@ entity Book(String title) {
 }
 ```
 
-**Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the samples.
+**Status:** early design. Only desktop apps work so far; web, cloud and mobile are goals, with
+[open questions](SPEC.md#15-open-questions). The specification is a draft, and Invar is a working name. The parser reads all the samples.
 The type checker says so when a file uses something that it does not support yet. An interpreter
 runs programs, their windows and their tests, with the same exceptions. Tasks and channels work, and a window responds
 while its code waits and can be used without a mouse. Text can be written with input methods, but no one has tried a real one yet, and

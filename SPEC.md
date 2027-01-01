@@ -3,9 +3,10 @@
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
 The name is a working name until a trademark check is done. So far a parser, most of the type checker and an interpreter exist.
 
-**Purpose:** describe your business, and get a safe desktop app.
+**Purpose:** describe your business, and get a safe app for desktop, web, cloud and mobile.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
-**First target:** desktop apps on Windows, macOS and Linux, shipped as one native executable.
+**Targets:** desktop apps on Windows, macOS and Linux, web apps, cloud services, and mobile apps on Android and iOS.
+**Built so far:** desktop only, shipped as one native executable. Section 15 has the open questions about the others.
 **Not a target:** kernels, hard real-time, embedded devices.
 
 **Rules for the design itself**
@@ -994,7 +995,7 @@ Decimal<EUR> pay = rate * worked
 ### Web requests
 - `try http.get(url)` gives a reply with `status`, `text` and `bytes`; `http.post(url, body)` sends data. Both suspend. They
   fail with `HttpError` if no reply comes. A reply such as 404 is not an error, so check `status`.
-- Connections to `https` addresses are always verified. There is no server.
+- Connections to `https` addresses are always verified. Serving requests is an open question (section 15).
 
 ### Random numbers
 - `Random()` is unpredictable, and `Random(seed: 42)` gives the same numbers each time. `random.pick(1..=6)` picks from a range
@@ -1048,4 +1049,48 @@ sign = "signtool sign /fd SHA256 /a {file}"
 6. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
-None at the moment.
+Desktop, web, cloud and mobile are all targets. How the last three work is not decided. Each question has a proposal.
+
+### Where does a web app run?
+- **Proposal:** on the server. The browser shows the screen and sends back what the user does. The interpreter already
+  passes screens and events to the window as plain data, so a browser can become another way to show them.
+- Rules and actions then run where a visitor cannot change them, and web and cloud are one piece of work.
+- The cost: it needs a connection, and every click travels to the server. Running in the browser itself would work offline,
+  but the interpreter needs threads and switches stacks, and both would have to be replaced there.
+- The browser shows real HTML widgets, not a drawing, so that its screen readers and input methods work.
+
+### How do several users share a store?
+- **Proposal:** every visitor gets an own window entity, in the domain of the store: `web.serve(user => Screen(books, user))`.
+  Views and actions keep working as they are, and actions of different users never run at the same time.
+- The cost: one process, and mostly one processor core, serves each store. Together with the size limit in section 6, this
+  suits the app of a business, not a service for millions of people.
+- Today an action can be lost in a power cut after the user saw it succeed. A server should show success only once the
+  action is on disk.
+
+### Who is the user?
+- A server needs to know who is asking, and which data and actions they may use. `when` can refuse an action if the user is
+  passed in, but nothing limits what a view shows, and there is no way to sign in. There is no proposal yet.
+
+### How do other programs call a cloud service?
+- **Proposal:** `http.serve` takes a function from a request to a reply, with `data` types as JSON. Each request is a task in
+  the domain that serves it, so it can use the store.
+
+### Where does a mobile app keep its data?
+- **Proposal:** the program runs on the phone, with its own store, and works offline. To share data, it calls a cloud service.
+- Merging changes made offline on several devices is left out at first: each device can obey every rule while the merged
+  result breaks one.
+- A phone can end an app in the background without warning, so everything queued must be saved when the app leaves the
+  screen.
+
+### How does one view fit every screen?
+- **Proposal:** the same widgets everywhere, and a view can read the width of its window, as it reads `ui.today`.
+- Widgets need sizes that suit touch. Shortcuts do nothing without a keyboard. The dialogs for files need a counterpart
+  on the web, where files are uploaded and downloaded, and on phones.
+
+### What if a target lacks something?
+- **Proposal:** `invar build --target` names the target, and using something that it lacks, such as a C library that is not
+  there, is a compile error and not a failure while running.
+
+### In what order?
+- **Proposal:** web and cloud together, then Android, then iOS. Building for iOS needs a Mac, and macOS itself is not supported
+  yet (section 12).
