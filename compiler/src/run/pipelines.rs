@@ -205,9 +205,8 @@ impl<'a> Machine<'a, '_> {
             "parallel_filter" => Value::list(self.in_parallel(list, StepKind::Keep, next(), at_once, span)?),
             "parallel_sort_by" => {
                 let keys = self.in_parallel(list, StepKind::One, next(), at_once, span)?;
-                let mut keyed: Vec<_> = keys.into_iter().zip(items.iter().cloned()).collect();
-                keyed.sort_by(|(a, _), (b, _)| crate::library::total_order(a, b));
-                Value::list(keyed.into_iter().map(|(_, item)| item).collect())
+                let keyed: Vec<_> = keys.into_iter().zip(items.iter().cloned()).collect();
+                Value::list(self.sort_keyed(keyed, false, span)?)
             }
             "parallel_fold" => {
                 let (start, step, combine) = (next(), next(), next());

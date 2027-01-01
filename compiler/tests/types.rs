@@ -545,6 +545,39 @@ fn list_functions_need_fitting_elements() {
     ]);
 }
 
+#[test]
+fn types_get_an_order() {
+    accepts(&[
+        "data V(Int a, String b): Ord\nBool f(V x, V y) => x < y\nV? g(V[] all) => all.sort().first ?? all.max()",
+        "enum S: Ord {\n Low\n High(Int n)\n}\nS f(S a) => max(a, .Low)",
+        "data P(Int a, Bool b): Ord {\n Order compare(P other) => compare(a, other.a)\n}",
+        "data Pair<A: Ord, B: Ord>(A a, B b): Ord\nBool f(Pair<Int, String> x, Pair<Int, String> y) => x <= y",
+        "enum Tree<T: Ord>: Ord {\n Leaf\n Node(Tree<T> left, T value)\n}\nBool f(Tree<Tree<Int>> a) => a > .Leaf",
+        "String[] f((String, Int)[] a) => a.sort_by(p => match p { (s, n) => (n, s) }).map(_p => \"\")",
+        "Bool f((Int, String) a, (Int, String) b) => a < b",
+        "type Level = distinct Int\nextend Level: Ord { }\nBool f(Level a, Level b) => a < b",
+        "Int[] f(Int[] a) => a.sort_with((x, y) => compare(y % 2, x % 2).then(compare(x, y)).reverse())",
+        "Order f() => .Less\nInt g(Order o) => match o {\n .Less => 1\n .Equal => 2\n .Greater => 3\n}",
+        // A program can have its own `Order`, and the library still means the built-in one.
+        "entity Order(Int n)\nInt[] f(Int[] a) => a.sort_with((x, y) => compare(x, y))\nOrder g() => Order(1)",
+        "data M(Int n): Combine {\n M combine(M other) => M(n + other.n)\n}\nM? f(M[] a) => a.combine_all()\nT join<T: Combine>(T a, T b) => a.combine(b)\nM g() => join(M(1), M(2))",
+        "data Box<T: Combine>(T item): Combine {\n Box<T> combine(Box<T> other) => Box(item.combine(other.item))\n}",
+    ]);
+    rejects(&[
+        ("data V(Int a)\nBool f(V x, V y) => x < y", "give it one with `: Ord`"),
+        ("data V(Int a, Bool b): Ord", "because `Bool` in it has none"),
+        ("data V(Int a, () => Int b): Ord {\n Order compare(V other) => compare(a, other.a)\n}", "cannot be compared"),
+        ("data V(Int a): Ord {\n Int compare(V other) => a - other.a\n}", "write `Order compare(V other)`"),
+        ("data V(Int a): Ord {\n Order compare(V _other) {\n print(\"\")\n return .Less\n }\n}", "`compare` must be pure"),
+        ("entity E(Int a): Ord", "cannot be given an order"),
+        ("extend Int[]: Ord { }", "cannot be given an order"),
+        ("data Pair<A>(A a): Ord", "because `A` in it has none"),
+        ("data M(Int n): Combine", "add `M combine(M other)`"),
+        ("data M(Int n)\nM? f(M[] a) => a.combine_all()", "`combine_all` does not work on `M[]`"),
+        ("Int[] f(Int[] a) => a.sort_with((x, y) => x < y)", "Order"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

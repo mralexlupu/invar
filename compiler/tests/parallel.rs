@@ -877,3 +877,12 @@ fn parallel_loops_and_folds_work() {
         rejects(&format!("{WORK}{source}"), expected);
     }
 }
+
+#[test]
+fn parallel_sorting_uses_the_order_of_a_type() {
+    prints(
+        "data K(Int n, String s): Ord {\n    Order compare(K other) => compare(other.n, n)\n}\n\
+         print(\"{[1, 3, 2].parallel_sort_by(n => K(n, \"\"))} {[2, 1].parallel_sort_by(n => (0, n))}\")",
+        "[3, 2, 1] [1, 2]",
+    );
+}
