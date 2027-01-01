@@ -573,8 +573,9 @@ A single file outside a package needs no declaration.
   sign it after building.
 - `invar build --native app.invar` makes machine code instead, with LLVM. It works on Linux and needs `clang`. The executable
   has no interpreter, and of the source only the lines that its messages show.
-  - So far it covers whole numbers, `Float`, `Bool`, `Char` and `String`, constants, functions that cannot fail and have no
-    type parameters, `if`, `match` on plain values, `while`, `for` over a range, and `print`.
+  - So far it covers whole numbers, `Float`, `Bool`, `Char`, `String`, `data`, enums, distinct types, optionals, errors,
+    constants, functions without type parameters, `if`, `match`, `while`, `for` over a range, `print`, `fs.read_text` and
+    `fs.write_text`.
   - Anything else that the program uses is an error while building. What is compiled does the same as in the interpreter,
     including the messages of bugs.
 - macOS is not supported yet, because every change to an executable there needs a new signature.

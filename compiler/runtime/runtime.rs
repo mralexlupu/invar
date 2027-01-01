@@ -4,7 +4,8 @@
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 /// As much as the interpreter allows, and some more for this runtime's own needs.
 const MAX_STACK: usize = 192 * 1024 * 1024;
@@ -103,13 +104,117 @@ pub unsafe extern "C" fn invar_print(text: *const Text, problem: *const Text) {
     }
 }
 
+/// Ends the program because of an error that nothing caught. `problem` has `\u{1}` where the error goes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_fail(error: *const Text, problem: *const Text) -> ! {
+    let (error, problem) = unsafe { (read(error), read(problem)) };
+    stop(&problem.replacen('\u{1}', error, 1))
+}
+
 // ---------------------------------------------------------------- References
 
+/// A value of `data` or an enum: this, and then its fields.
+#[repr(C)]
+pub struct Object {
+    /// As that of `Text`, and in the same place. Once it has no references left, this is the next object to free.
+    counter: i64,
+    kind: &'static Kind,
+}
+
+/// What compiled code says about a `data` type or a variant.
+#[repr(C)]
+pub struct Kind {
+    drop_fields: unsafe extern "C" fn(*mut Object),
+    show: unsafe extern "C" fn(*const Object) -> *mut Text,
+    /// For two objects of this kind.
+    equal: unsafe extern "C" fn(*const Object, *const Object) -> bool,
+    size: usize,
+    /// The number of the type, which is the same for all variants of an enum.
+    id: i64,
+}
+
+fn object_layout(size: usize) -> Layout {
+    Layout::from_size_align(size, align_of::<Object>()).expect("the object is too large")
+}
+
+/// The fields have no values yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn invar_keep(text: *mut Text) {
+pub extern "C" fn invar_make_object(kind: &'static Kind) -> *mut Object {
+    let layout = object_layout(kind.size);
+    // SAFETY: the size includes the header.
     unsafe {
-        if (*text).counter >= 0 {
-            (*text).counter += 1;
+        let object = alloc(layout).cast::<Object>();
+        if object.is_null() {
+            handle_alloc_error(layout);
+        }
+        object.write(Object { counter: 1, kind });
+        object
+    }
+}
+
+/// Objects without references, each of which leads to the next.
+static UNUSED: AtomicPtr<Object> = AtomicPtr::new(null_mut());
+static IS_FREEING: AtomicBool = AtomicBool::new(false);
+
+/// Does nothing for `none`. Objects are freed one after another and not within each other, so a long chain of them needs
+/// no more stack than a short one. Compiled programs have only one thread so far.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_drop_object(object: *mut Object) {
+    unsafe {
+        if object.is_null() || (*object).counter < 0 {
+            return;
+        }
+        (*object).counter -= 1;
+        if (*object).counter > 0 {
+            return;
+        }
+        (*object).counter = UNUSED.load(Ordering::Relaxed) as i64;
+        UNUSED.store(object, Ordering::Relaxed);
+        if IS_FREEING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        loop {
+            let next = UNUSED.load(Ordering::Relaxed);
+            if next.is_null() {
+                break;
+            }
+            UNUSED.store((*next).counter as *mut Object, Ordering::Relaxed);
+            let kind = (*next).kind;
+            (kind.drop_fields)(next);
+            dealloc(next.cast(), object_layout(kind.size));
+        }
+        IS_FREEING.store(false, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_show_object(object: *const Object) -> *mut Text {
+    unsafe { ((*object).kind.show)(object) }
+}
+
+/// Either may be `none`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_same_object(a: *const Object, b: *const Object) -> bool {
+    unsafe {
+        if a.is_null() || b.is_null() {
+            return a == b;
+        }
+        std::ptr::eq((*a).kind, (*b).kind) && ((*a).kind.equal)(a, b)
+    }
+}
+
+/// Either may be `none`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_same_text(a: *const Text, b: *const Text) -> bool {
+    unsafe { if a.is_null() || b.is_null() { a == b } else { read(a) == read(b) } }
+}
+
+/// For text and objects, which both start with their counter, and for `none`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_keep(counter: *mut i64) {
+    unsafe {
+        if !counter.is_null() && *counter >= 0 {
+            *counter += 1;
         }
     }
 }
@@ -117,7 +222,7 @@ pub unsafe extern "C" fn invar_keep(text: *mut Text) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_drop(text: *mut Text) {
     unsafe {
-        if (*text).counter < 0 {
+        if text.is_null() || (*text).counter < 0 {
             return;
         }
         (*text).counter -= 1;
@@ -148,6 +253,62 @@ pub extern "C" fn invar_show_bool(b: bool) -> *mut Text {
 #[unsafe(no_mangle)]
 pub extern "C" fn invar_show_char(c: u32) -> *mut Text {
     make(&[char::from_u32(c).unwrap_or_default().encode_utf8(&mut [0; 4])])
+}
+
+/// As it is written inside other values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_quote_text(text: *const Text) -> *mut Text {
+    make(&[&format!("{:?}", unsafe { read(text) })])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn invar_quote_char(c: u32) -> *mut Text {
+    make(&[&format!("{:?}", char::from_u32(c).unwrap_or_default())])
+}
+
+// ---------------------------------------------------------------- Reading numbers
+
+/// Whether the text is a whole number in this range, which is then put in `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_parse_whole(text: *const Text, low: i64, high: u64, out: *mut i64) -> bool {
+    let number = unsafe { read(text) }.parse::<i128>().ok().filter(|n| (i128::from(low)..=i128::from(high)).contains(n));
+    unsafe { *out = number.unwrap_or(0) as i64 };
+    number.is_some()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_parse_float(text: *const Text, out: *mut f64) -> bool {
+    let text = unsafe { read(text) };
+    // Rust also reads words such as `inf`.
+    let plain = text.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+    let number = text.parse::<f64>().ok().filter(|n| plain && n.is_finite());
+    unsafe { *out = number.unwrap_or(0.0) };
+    number.is_some()
+}
+
+// ---------------------------------------------------------------- Files
+
+/// Puts the text in `out`, or what went wrong.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_read_text(path: *const Text, out: *mut *mut Text) -> bool {
+    let path = unsafe { read(path) };
+    let result = std::fs::read_to_string(path);
+    let text = match &result {
+        Ok(text) => make(&[text]),
+        Err(error) => make(&[&format!("cannot read {path}: {error}")]),
+    };
+    unsafe { *out = text };
+    result.is_ok()
+}
+/// Puts what went wrong in `out`, if anything did.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_write_text(path: *const Text, text: *const Text, out: *mut *mut Text) -> bool {
+    let (path, text) = unsafe { (read(path), read(text)) };
+    match std::fs::write(path, text) {
+        Ok(()) => true,
+        Err(error) => {
+            unsafe { *out = make(&[&format!("cannot write {path}: {error}")]) };
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Text

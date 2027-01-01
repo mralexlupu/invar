@@ -193,6 +193,205 @@ match greet("a", "b", 1) {
 }
 
 #[test]
+fn data_and_enums() {
+    prints(
+        "data",
+        r#"
+data Point(Int x, Int y = START) {
+    Int sum => x + y
+    Point moved(Int by = sum) => Point(x + by, y)
+    Bool is_far() { return self.sum > 10 }
+}
+const Int START = 2
+const Point ORIGIN = Point(0, 0)
+data Line(Point from, Point to, String? name, Char end = 'e', Float width = 1)
+data Empty
+type UserId = distinct Int
+type Title = distinct String
+data User(UserId id, Title title)
+enum Shape {
+    Circle(Float radius)
+    Rect(Float width, Float height)
+    Named(String name, Shape inner)
+    Nothing
+
+    Float area => match self {
+        .Circle(r) => 3.0 * r * r
+        .Rect(w, h) => w * h
+        .Named(_, inner) => inner.area
+        .Nothing => 0.0
+    }
+}
+extend Int { Int doubled() => self * 2 }
+
+Int depth(Shape s) => match s {
+    .Named("stop", _) => -1
+    .Named(name, .Named(other, _)) if name == other => 100
+    .Named(_, inner) => depth(inner) + 1
+    _ => 0
+}
+
+var! p = Point(y: 5, x: 1)
+print("{p} {Point(1)} {p.sum} {p.moved()} {p.moved(100).is_far()} {p with { x: p.y }} {ORIGIN}")
+print("{p == Point(1, 5)} {p != ORIGIN} {Empty()} {Empty() == Empty()} {4.doubled()}")
+Line line = Line(p, ORIGIN, "a\"b")
+print("{line} {line with { name: none, from: line.to }}")
+line = line with { name: "c" }
+print("{line.from.x} {line.name ?? "?"} {line == line} {line == (line with { width: 2 })}")
+User! user = User(UserId(7), Title("Dr"))
+print("{user} {user.id.value + 1} {user.title.value.length} {user.id == UserId(7)}")
+Shape s = .Named("a", .Named("b", Shape.Rect(2, 3.5)))
+print("{s} {s.area} {depth(s)} {s == .Nothing} {Shape.Nothing}")
+print("{depth(.Named("a", .Named("a", s)))} {depth(.Named("x", .Named("stop", s)))}")
+s = .Circle(1)
+print("{s.area}")
+"#,
+        "Point(x: 1, y: 5) Point(x: 1, y: 2) 6 Point(x: 7, y: 5) true Point(x: 5, y: 5) Point(x: 0, y: 0)\n\
+        true true Empty true 8\n\
+        Line(from: Point(x: 1, y: 5), to: Point(x: 0, y: 0), name: \"a\\\"b\", end: 'e', width: 1.0) \
+        Line(from: Point(x: 0, y: 0), to: Point(x: 0, y: 0), name: none, end: 'e', width: 1.0)\n\
+        1 c true false\nUser(id: 7, title: \"Dr\") 8 2 true\n\
+        Named(\"a\", Named(\"b\", Rect(2.0, 3.5))) 7.0 2 false Nothing\n100 0\n3.0",
+    );
+}
+
+#[test]
+fn optionals() {
+    prints(
+        "optionals",
+        r#"
+data Node(Int n, Node? next, String? label, Bool? flag) {
+    Int? after => next?.n
+    Int known => if next != none { next.n } else { -1 }
+}
+Int classify(Int? n) => match n {
+    none => 0
+    1 => 10
+    2..=4 => 15
+    x if x > 10 => x + 1
+    x => x
+}
+Int? half(Int n) => if n % 2 == 0 { n / 2 } else { none }
+String first(String? a, String? b) => a ?? b ?? "neither"
+func checked(String? s) {
+    String! text = s ?? return "missing"
+    return text.uppercase()
+}
+
+Node! last = Node(1, none, "end", false)
+Node! list = Node(2, last, none, none)
+print("{list} {list.after} {last.after} {list.known} {last.known}")
+print("{list.next?.label?.length} {last.next?.label?.length} {last.next?.next?.n ?? 9} {list.next?.label?.replace("e", "E").uppercase()}")
+print("{classify(none)} {classify(1)} {classify(3)} {classify(50)} {classify(7)}")
+print("{half(4)} {half(3)} {half(8) == 4} {half(3) == none} {half(4) != half(3)} {half(3) == half(5)} {list.flag == last.flag}")
+print("{first("a", none)} {first(none, "b")} {first(none, none)} {checked("x")} {checked(none)}")
+Int? n
+print("{n}")
+n = half(10)
+if n != none { n += 1 }
+print("{n}")
+if var! x = n { print("x {x}") } else { print("no") }
+if var! x = half(1) { print("x {x}") } else { print("no") }
+Node? at = list
+while var! node = at {
+    at = node.next
+    if node.n == 2 { continue }
+    print("node {node.n} {node.label ?? "-"}")
+}
+Int? count = 16
+while var! c = count {
+    if c == 2 { break }
+    count = half(c)
+}
+print("{count} {at == none}")
+String? text = "t"
+if text == none or text.is_empty() { print("empty") } else { print(text) }
+print("{Int.parse("12")} {Int.parse("1x")} {Int.parse("9223372036854775808")} {Float.parse("1.5")} {Float.parse("inf")} {Int8.from(200)} {UInt64.from(-1)} {UInt8.from(255)} {UInt64.parse("18446744073709551615")} {Int8.parse("-128")}")
+Int? picked = if list.n == 2 { none } else { 3 }
+Float? wide = match list.n { 2 => 4, _ => none }
+print("{picked} {wide}")
+"#,
+        "Node(n: 2, next: Node(n: 1, next: none, label: \"end\", flag: false), label: none, flag: none) 1 none 1 -1\n\
+        3 none 9 END\n0 10 15 51 7\n2 none true true true true false\na b neither X missing\nnone\n6\nx 6\nno\nnode 1 end\n2 true\nt\n\
+        12 none none 1.5 none none none 255 18446744073709551615 -128\nnone 4.0",
+    );
+}
+
+#[test]
+fn errors() {
+    let start = r#"
+data TooBig(Int n)
+data Odd(String why)
+enum Trouble { Small, Other(String text) }
+Int check(Int n) fails TooBig | Odd | Trouble {
+    String! held = "held {n}"
+    if n > 100 { fail TooBig(n) }
+    if n % 2 == 1 { fail Odd("{n} in {held}") }
+    if n == 0 { fail Trouble.Small }
+    if n == 2 { fail Trouble.Other(held) }
+    return n / 2
+}
+"#;
+    let code = r#"
+void quiet(Int n) fails TooBig | Odd | Trouble { _ = try check(n) }
+func twice(Int n) => try check(try check(n))
+Int always() fails Odd { fail Odd("always") }
+data Box(Int size) {
+    Int inside() fails TooBig | Odd | Trouble => try check(size)
+}
+String name(Int n) {
+    Int! found = check(n) catch e {
+        return match e {
+            TooBig(1000) => "thousand"
+            TooBig(size) => "big {size}"
+            Odd o => o.why
+            Trouble t => "trouble {t}"
+        }
+    }
+    return "ok {found}"
+}
+print("{check(8) catch -1} {check(3) catch -1} {twice(8) catch -1} {twice(6) catch -2}")
+print("{name(8)}, {name(1000)}, {name(101)}, {name(5)}, {name(0)}, {name(2)}")
+quiet(5) catch e { print("{e}") }
+quiet(4) catch e { print("{e}") }
+for i in 0..=3 {
+    Int! n = check(i) catch -i
+    print("{n}")
+}
+print("{Box(3).inside() catch 7} {Box(4).inside() catch 7} {always() catch 1}")
+print("a{check(4) catch 0}{"b{check(1) catch 5}"}c")
+String! text = fs.read_text("missing.txt") catch e { e.message }
+print(text)
+try fs.write_text("made.txt", "héllo")
+print(try fs.read_text("made.txt"))
+for i in 1..=3 {
+    Int! n = check(i * 2) catch continue
+    print("round {n}")
+}
+"#;
+    prints(
+        "errors",
+        &format!("{start}{code}"),
+        "4 -1 2 -2\nok 4, thousand, big 101, 5 in held 5, trouble Small, trouble Other(\"held 2\")\nOdd(why: \"5 in held 5\")\n\
+        0\n-1\n-2\n-3\n7 2 1\na2b5c\ncannot read missing.txt: No such file or directory (os error 2)\nhéllo\nround 2\nround 3",
+    );
+    stops("uncaught", &[
+        (&format!("{start}print(\"start\")\n_ = try check(3)"), "the program failed with Odd(why: \"3 in held 3\")"),
+        (&format!("{start}fail Trouble.Other(\"x\")"), "the program failed with Other(\"x\")"),
+        ("data A(Int n) { Int f => f }\nprint(\"{A(1).f}\")", "functions call each other too deeply"),
+    ]);
+}
+
+#[test]
+fn long_chains_are_freed() {
+    prints(
+        "chain",
+        "data Node(Int n, Node? next)\nNode? list\nfor i in 1..=3000000 { list = Node(i, list) }\nlist = none\nprint(\"done\")",
+        "done",
+    );
+}
+
+#[test]
 fn bugs_stop_the_program_with_the_same_message() {
     stops("bugs", &[
         ("print(\"first\")\nInt a = Int.max\na += 1\nprint(\"{a}\")", "the result is too large for its type"),
@@ -210,7 +409,7 @@ fn endless_recursion_is_stopped() {
     stops("deep", &[("Int f(Int n) => f(n)\nprint(\"{f(1)}\")", "functions call each other too deeply")]);
 }
 
-/// Text that is left behind in a loop would fill the memory that this allows.
+/// Text or objects that are left behind in a loop would fill the memory that this allows.
 #[test]
 fn text_is_freed() {
     let folder = Folder::new("memory");
@@ -224,9 +423,32 @@ String grow(String s, Int i) {
     }
     return long
 }
+data Bad(String why)
+data Pair(String a, Pair? next, Int? n)
+enum Tree { Leaf(Pair pair), Node(Tree left, Tree right) }
+func half(Pair p, Int i) {
+    if i % 2 == 1 { fail Bad("odd {p.a}") }
+    return p with { a: "{p.a}{i}", next: p }
+}
+Int size(Tree t) => match t {
+    .Leaf(Pair(a, next, n)) if next != none => a.length + next.a.length + (n ?? 1)
+    .Leaf(p) => p.a.length
+    .Node(l, .Node(_, r)) if size(r) < 0 => size(l)
+    .Node(l, r) => size(l) + size(r)
+}
+Int work(String text, Int i) {
+    Pair! first = Pair(text, none, none)
+    Pair! second = half(first, i) catch e { Pair(e.why, first, i) }
+    Pair! third = half(half(second, i) catch first, i + 1) catch second
+    Pair! found = half(third, i) catch return size(.Node(.Leaf(third), .Leaf(first)))
+    while var! p = found.next {
+        if p.a.length > 0 { break }
+    }
+    return size(.Node(.Leaf(found), .Node(.Leaf(second), .Leaf(third)))) + (found.next?.next?.a.length ?? 0)
+}
 String! text = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
 Int total
-for i in 1..=1000000 { total += grow(text, i).length }
+for i in 1..=1000000 { total += grow(text, i).length + work(text, i) }
 print("{total}")
 "#;
     folder.write("app.invar", source);
@@ -263,12 +485,13 @@ fn what_cannot_be_compiled_is_refused() {
     let folder = Folder::new("refused");
     for (source, expected) in [
         ("Int[] a = [1]\nprint(\"{a}\")", "a list or set cannot be compiled"),
-        ("Int? a = 1\nprint(\"{a}\")", "a value of this type cannot be compiled"),
+        ("Date? a\nprint(\"{a}\")", "a value of this type cannot be compiled"),
+        ("trait T { Int f() }\ndata A(): T { Int f() => 1 }\nT! a = A()\nprint(\"{a.f()}\")", "a value of this type cannot be compiled"),
         ("Decimal a = 1.5\nprint(\"{a}\")", "a `Decimal` cannot be compiled"),
         ("defer print(\"a\")", "`defer` cannot be compiled"),
         ("entity A(Int n) { }\nA! a = A(1)\nprint(\"{a.n}\")", "a value of this type cannot be compiled"),
         ("T same<T>(T a) => a\nprint(\"{same(1)}\")", "a generic function cannot be compiled"),
-        ("print(try fs.read_text(\"a\"))", "code that can fail cannot be compiled"),
+        ("var! f = () => 1\nprint(\"{f()}\")", "a closure cannot be compiled"),
     ] {
         folder.write("app.invar", source);
         let (code, out, error) = folder.invar(&["build", "--native", "app.invar"]);

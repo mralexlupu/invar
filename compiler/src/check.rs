@@ -44,6 +44,9 @@ pub(crate) struct Program<'a> {
     pub views: Vec<ViewInfo<'a>>,
     /// The type of each literal, shortened variant, written type and library call, by its place in the source.
     pub notes: HashMap<Span, Ty>,
+    /// The type of each name that is used or made by a pattern or `catch`, and of each `if`, `match`, `??` and `catch`, by
+    /// its place. A name that was checked against `none` has its type without the `?`.
+    pub values: HashMap<Span, Ty>,
     /// What each name found on a type's own list of functions, by the place of the name.
     pub targets: HashMap<Span, Target<'a>>,
     /// What each name declared outside types stands for, by its place. The same name can mean something else in another
@@ -117,8 +120,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, constant_types, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, constant_types, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
+    let Checker { types, names, constants, constant_types, functions, attached, views, notes, values, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, constant_types, functions, attached, views, notes, values, targets, globals, upgrades, captures, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -383,6 +386,7 @@ struct Checker<'a> {
     /// Names declared by the entry file's statements, to explain why functions cannot see them.
     top_names: HashSet<String>,
     notes: HashMap<Span, Ty>,
+    values: HashMap<Span, Ty>,
     targets: HashMap<Span, Target<'a>>,
     globals: HashMap<Span, Global>,
     upgrades: HashMap<usize, Upgrades<'a>>,
@@ -428,6 +432,7 @@ impl<'a> Checker<'a> {
             must_be_undoable: Vec::new(),
             top_names: HashSet::new(),
             notes: HashMap::new(),
+            values: HashMap::new(),
             targets: HashMap::new(),
             globals: HashMap::new(),
             upgrades: HashMap::new(),
@@ -2635,6 +2640,7 @@ impl<'a> Checker<'a> {
         match &pattern.kind {
             PatternKind::Any => Pat::Any,
             PatternKind::Name(name) => {
+                self.values.insert(pattern.span, ty.clone());
                 self.declare(&Name { text: name.clone(), span: pattern.span }, ty.clone(), kind);
                 Pat::Any
             }
@@ -2967,6 +2973,9 @@ impl<'a> Checker<'a> {
         if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
+        if matches!(expr.kind, ExprKind::Name(_) | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Fallback { .. } | ExprKind::Catch { .. } | ExprKind::CatchBlock { .. }) {
+            self.values.insert(expr.span, ty.clone());
+        }
         ty
     }
 
@@ -3100,6 +3109,7 @@ impl<'a> Checker<'a> {
                 let result = self.maybe(|c| {
                     c.body.left = false;
                     c.scoped(|c| {
+                        c.values.insert(error.span, error_type.clone());
                         c.declare(error, error_type, Kind::Constant);
                         // A call that always fails has no value either, but the block may supply one.
                         let gives_value = matches!(body.stmts.last(), Some(Stmt { kind: StmtKind::Expr(_), .. }));
