@@ -33,7 +33,7 @@ impl<'a> Machine<'a, '_> {
                 let items = match this {
                     Value::Ordered(kind, items) => Value::list(in_order(kind, &items)),
                     Value::Set(set) => Value::list(set.keys().cloned().collect()),
-                    Value::Map(map) => Value::list(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
+                    Value::Map(map) => Value::list(map.entries().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                     items => items,
                 };
                 Ok(self.sequence(Sequence::Items, vec![items, Value::Int(0)]))
@@ -154,12 +154,12 @@ impl<'a> Machine<'a, '_> {
             },
             (_, Value::Map(map)) if ["map_values", "filter", "merge", "update"].contains(&name) => self.map_method(map, name, first, second, span),
             (_, Value::Map(map)) => Ok(match name {
-                "length" => Value::Int(map.entries().len() as i64),
-                "is_empty" => Value::Bool(map.entries().is_empty()),
+                "length" => Value::Int(map.len() as i64),
+                "is_empty" => Value::Bool(map.is_empty()),
                 "contains_key" => Value::Bool(map.get(&first).is_some()),
-                "keys" => Value::list(map.entries().iter().map(|(k, _)| k.clone()).collect()),
-                "values" => Value::list(map.entries().iter().map(|(_, v)| v.clone()).collect()),
-                "entries" => Value::list(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
+                "keys" => Value::list(map.entries().map(|(k, _)| k.clone()).collect()),
+                "values" => Value::list(map.entries().map(|(_, v)| v.clone()).collect()),
+                "entries" => Value::list(map.entries().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                 "remove" => {
                     let mut map = map;
                     Arc::make_mut(&mut map).remove(&first);
@@ -175,8 +175,8 @@ impl<'a> Machine<'a, '_> {
                 }
             }
             (_, Value::Set(mut items)) => Ok(match (name, first) {
-                ("length", _) => Value::Int(items.entries().len() as i64),
-                ("is_empty", _) => Value::Bool(items.entries().is_empty()),
+                ("length", _) => Value::Int(items.len() as i64),
+                ("is_empty", _) => Value::Bool(items.is_empty()),
                 ("contains", item) => Value::Bool(items.get(&item).is_some()),
                 ("to_list", _) => Value::list(items.keys().cloned().collect()),
                 ("remove", item) => {

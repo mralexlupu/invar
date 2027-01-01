@@ -71,7 +71,7 @@ impl<'a> Parcel<'a> {
         let all = |items: &[Value<'a>]| items.iter().map(Parcel::pack).collect::<Option<Vec<_>>>();
         Some(match value {
             Value::List(items) => Parcel::List(all(items)?),
-            Value::Map(map) => Parcel::Map(map.entries().iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
+            Value::Map(map) => Parcel::Map(map.entries().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
             Value::Tuple(items) => Parcel::Tuple(all(items)?),
             Value::Ordered(kind, items) => Parcel::Ordered(*kind, all(items)?),
             Value::Entry(entry) => Parcel::Entry(Box::new((Parcel::pack(&entry.0)?, Parcel::pack(&entry.1)?))),

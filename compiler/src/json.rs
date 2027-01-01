@@ -76,7 +76,7 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Str(text) => quote(text),
         Value::Char(c) => quote(&c.to_string()),
         Value::List(items) | Value::Tuple(items) => format!("[{}]", all(items)?),
-        Value::Map(map) if map.entries().iter().all(|(k, _)| matches!(k, Value::Str(_))) => {
+        Value::Map(map) if map.entries().all(|(k, _)| matches!(k, Value::Str(_))) => {
             let mut written = Vec::new();
             for (key, value) in map.entries() {
                 written.push(format!("{}:{}", write(program, key, stored)?, write(program, value, stored)?));
@@ -222,7 +222,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         }
         (Ty::Generic(id @ (HASH_MAP | SORTED_MAP | BI_MAP), args), _) => {
             match (*id, build(program, json, &Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())), links, defaults)?) {
-                (kind @ (SORTED_MAP | BI_MAP), Value::Map(map)) => crate::value::stored_as(kind, map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
+                (kind @ (SORTED_MAP | BI_MAP), Value::Map(map)) => crate::value::stored_as(kind, map.entries().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                 (_, map) => map,
             }
         }

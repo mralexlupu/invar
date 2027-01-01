@@ -594,6 +594,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             self.expr(value, env)?;
             return Ok(());
         }
+        if op == AssignOp::Set && self.changes_itself(place, value, env)? {
+            return Ok(());
+        }
         let place = self.place(place, env)?;
         // The value comes first, so that `total += f()` sees what `f` did to `total`.
         let new = self.expr(value, env)?;
@@ -625,6 +628,40 @@ impl<'a, 'o> Machine<'a, 'o> {
             *current = arithmetic(op, old, &new, span)?;
             Ok(())
         })
+    }
+
+    /// Does `m = m.remove(key)` and the like without copying `m`, by taking it out of the variable first. Returns whether it
+    /// did. Only for what cannot fail or run other code, because the variable holds nothing meanwhile.
+    fn changes_itself(&mut self, place: &'a Expr, value: &'a Expr, env: &mut Env<'a>) -> Eval<'a, bool> {
+        let (ExprKind::Name(own), ExprKind::Call { function, args, .. }) = (&place.kind, &value.kind) else { return Ok(false) };
+        let ExprKind::Member { object, name, optional: false } = &function.kind else { return Ok(false) };
+        if name.text != "remove"
+            || !matches!(&object.kind, ExprKind::Name(n) if n == own)
+            || self.program.targets.contains_key(&name.span)
+            || !args.iter().all(|arg| arg.label.is_none() && is_calm(&arg.value))
+        {
+            return Ok(false);
+        }
+        let place = self.place(place, env)?;
+        let fits = matches!(self.read(&place)?, Value::Map(_) | Value::Set(_));
+        if !fits {
+            return Ok(false);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.expr(&arg.value, env)?);
+        }
+        let mut held = Value::Void;
+        self.update(&place, &mut |current| {
+            held = std::mem::replace(current, Value::Void);
+            Ok(())
+        })?;
+        let mut new = self.call_library(group_of(&held), &name.text, held, values, None, value.span)?;
+        self.update(&place, &mut |current| {
+            *current = std::mem::replace(&mut new, Value::Void);
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     fn place(&mut self, expr: &'a Expr, env: &mut Env<'a>) -> Eval<'a, Place<'a>> {
@@ -2163,7 +2200,7 @@ fn any_inside<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Value<'a>) -> bool) -
         Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) | Value::Ordered(_, items) => {
             items.iter().any(|v| any_inside(v, test))
         }
-        Value::Map(map) => map.entries().iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
+        Value::Map(map) => map.entries().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
         Value::Set(items) => items.keys().any(|v| any_inside(v, test)),
         Value::Entry(entry) => any_inside(&entry.0, test) || any_inside(&entry.1, test),
         Value::Distinct(_, inner) => any_inside(inner, test),
@@ -2237,6 +2274,19 @@ fn walk<'a>(machine: &mut Machine<'a, '_>, value: &mut Value<'a>, steps: &[Step<
         }
         (_, Step::Field(_)) => Ok(()),
         (_, Step::Index(_, span)) => unsupported(*span, "this assignment"),
+    }
+}
+
+/// Whether an expression only reads, so that it does not matter when that happens.
+fn is_calm(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Char(_) | ExprKind::Bool(_) | ExprKind::Name(_) | ExprKind::SelfValue => true,
+        ExprKind::Str(parts) => parts.iter().all(|p| if let StrPart::Expr(e) = p { is_calm(e) } else { true }),
+        ExprKind::Member { object, .. } => is_calm(object),
+        ExprKind::Tuple(items) => items.iter().all(is_calm),
+        ExprKind::Unary { value, .. } => is_calm(value),
+        ExprKind::Binary { left, right, .. } => is_calm(left) && is_calm(right),
+        _ => false,
     }
 }
 

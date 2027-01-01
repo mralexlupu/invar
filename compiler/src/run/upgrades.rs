@@ -142,7 +142,7 @@ impl<'a> Machine<'a, '_> {
                         Err(problem) => return Ok(Err(problem)),
                     }
                 }
-                if out.entries().len() < map.entries().len() {
+                if out.len() < map.len() {
                     return Ok(Err("two keys of a map become the same".into()));
                 }
                 Ok(Value::Map(Arc::new(out)))

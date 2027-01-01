@@ -338,9 +338,9 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
                 Arc::make_mut(&mut rest).remove(key);
                 Value::Map(rest)
             };
-            map.entries().iter().map(without).collect()
+            map.entries().map(without).collect()
         }
-        Value::Set(items) if !items.entries().is_empty() => {
+        Value::Set(items) if !items.is_empty() => {
             let all: Vec<Value<'a>> = items.keys().cloned().collect();
             let mut out = vec![Value::set([])];
             for i in 0..all.len() {
@@ -351,7 +351,7 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
             for changed in within(&parts(all)) {
                 let changed = Value::set(changed.iter().cloned());
                 // An element that became like another one is gone, which was tried above.
-                if matches!(&changed, Value::Set(set) if set.entries().len() == items.entries().len()) {
+                if matches!(&changed, Value::Set(set) if set.len() == items.len()) {
                     out.push(changed);
                 }
             }

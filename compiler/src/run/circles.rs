@@ -237,7 +237,7 @@ impl<'a> Node<'a> {
             Node::Slot(slot) => look(&*slot.peek()?),
             Node::Parts(parts) => parts[piece(parts.len())].iter().for_each(look),
             // Keys come twice, because a map or set keeps them in two places.
-            Node::Map(map) => map.entries()[piece(map.entries().len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
+            Node::Map(map) => map.slots()[piece(map.slots().len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
             Node::Buffer(buffer) => look(&Value::List(buffer.items.peek()?.clone())),
@@ -923,7 +923,7 @@ impl<'a> Circles<'a> {
                 Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) | Value::Ordered(_, inner) => Arc::into_inner(inner),
                 Value::Entity(entity) => Rc::into_inner(entity).map(|e| e.fields.into_inner()),
                 Value::Buffer(buffer) | Value::Sequence(_, buffer) => Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into()),
-                Value::Map(map) | Value::Set(map) => return map.entries().len(),
+                Value::Map(map) | Value::Set(map) => return map.len(),
                 _ => None,
             };
             if let Some(inner) = inner {

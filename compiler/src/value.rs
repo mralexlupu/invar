@@ -342,7 +342,7 @@ pub(crate) const MOST_BITS: i64 = (1 << 30) - 1;
 
 /// The entries of a `MultiMap` that is given as a map to lists.
 pub(crate) fn entries_of_lists<'a>(map: &Table<'a>) -> Vec<Value<'a>> {
-    let all = map.entries().iter().filter_map(|(k, list)| if let Value::List(list) = list { Some((k, list)) } else { None });
+    let all = map.entries().filter_map(|(k, list)| if let Value::List(list) = list { Some((k, list)) } else { None });
     all.flat_map(|(k, list)| list.iter().map(|v| Value::Entry(Arc::new((k.clone(), v.clone()))))).collect()
 }
 
@@ -375,12 +375,12 @@ pub(crate) fn in_order<'a>(kind: usize, items: &Parts<'a>) -> Vec<Value<'a>> {
     let entry = |k: &Value<'a>, v: &Value<'a>| Value::Entry(Arc::new((k.clone(), v.clone())));
     match kind {
         MULTI_MAP => {
-            let lists = inner_map(held, 0).entries().iter();
+            let lists = inner_map(held, 0).entries();
             return lists.flat_map(|(k, all)| if let Value::List(all) = all { all.iter().map(|v| entry(k, v)).collect() } else { Vec::new() }).collect();
         }
-        BI_MAP => return inner_map(held, 0).entries().iter().map(|(k, v)| entry(k, v)).collect(),
+        BI_MAP => return inner_map(held, 0).entries().map(|(k, v)| entry(k, v)).collect(),
         BAG => {
-            let counts = inner_map(held, 0).entries().iter();
+            let counts = inner_map(held, 0).entries();
             return counts.flat_map(|(item, n)| std::iter::repeat_n(item.clone(), if let Value::Int(n) = n { *n as usize } else { 0 })).collect();
         }
         BIT_SET => {
@@ -445,7 +445,7 @@ fn is_plain(value: &Value) -> bool {
             Value::Map(table) | Value::Set(table) => {
                 if !table.plainness.is_known() {
                     seen.push(&table.plainness);
-                    waiting.extend(table.entries.iter().flat_map(|(k, v)| [k, v]).filter(|v| !is_simple(v)));
+                    waiting.extend(table.entries().flat_map(|(k, v)| [k, v]).filter(|v| !is_simple(v)));
                 }
             }
             Value::Entry(entry) => waiting.extend([&entry.0, &entry.1]),
@@ -517,9 +517,14 @@ pub(crate) struct Env<'a> {
 /// A map that remembers the order in which keys were added.
 #[derive(Clone, Default)]
 pub(crate) struct Table<'a> {
+    /// A removed entry leaves `Void` behind, which is never a key. So the others keep their places.
     entries: Vec<(Value<'a>, Value<'a>)>,
     places: HashMap<Value<'a>, usize>,
     plainness: Plainness,
+}
+
+fn is_entry(entry: &(Value, Value)) -> bool {
+    !matches!(entry.0, Value::Void)
 }
 
 impl<'a> Table<'a> {
@@ -529,8 +534,18 @@ impl<'a> Table<'a> {
         table
     }
     /// In the order in which the keys were added.
-    pub fn entries(&self) -> &[(Value<'a>, Value<'a>)] {
+    pub fn entries(&self) -> impl Iterator<Item = &(Value<'a>, Value<'a>)> + Clone {
+        self.entries.iter().filter(|e| is_entry(e))
+    }
+    /// The same with gaps, for going through it in pieces.
+    pub fn slots(&self) -> &[(Value<'a>, Value<'a>)] {
         &self.entries
+    }
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
     }
     pub fn get(&self, key: &Value<'a>) -> Option<&Value<'a>> {
         self.places.get(key).map(|&i| &self.entries[i].1)
@@ -552,16 +567,23 @@ impl<'a> Table<'a> {
     /// Keeps only the entries whose key passes the test.
     pub fn retain(&mut self, mut test: impl FnMut(&Value<'a>) -> bool) {
         self.plainness.forget();
-        self.entries.retain(|(key, _)| test(key));
+        self.entries.retain(|entry| is_entry(entry) && test(&entry.0));
         self.places = self.entries.iter().enumerate().map(|(i, (key, _))| (key.clone(), i)).collect();
     }
     pub fn keys(&self) -> impl Iterator<Item = &Value<'a>> {
-        self.entries.iter().map(|(key, _)| key)
+        self.entries().map(|(key, _)| key)
     }
     pub fn remove(&mut self, key: &Value<'a>) {
-        if let Some(i) = self.places.remove(key) {
-            self.entries.remove(i);
-            self.places.values_mut().filter(|p| **p > i).for_each(|p| *p -= 1);
+        let Some(i) = self.places.remove(key) else { return };
+        self.entries[i] = (Value::Void, Value::Void);
+        // Tidying up takes as long as the removals since the last time, so each costs little.
+        if self.entries.len() > 2 * self.places.len() {
+            self.entries.retain(is_entry);
+            for (i, (key, _)) in self.entries.iter().enumerate() {
+                if let Some(place) = self.places.get_mut(key) {
+                    *place = i;
+                }
+            }
         }
     }
 }
@@ -581,7 +603,7 @@ impl PartialEq for Value<'_> {
             (Char(a), Char(b)) => a == b,
             (List(a), List(b)) | (Tuple(a), Tuple(b)) => a == b,
             (Map(a), Map(b)) | (Set(a), Set(b)) => {
-                a.entries.len() == b.entries.len() && a.entries.iter().all(|(k, v)| b.get(k) == Some(v))
+                a.len() == b.len() && a.entries().all(|(k, v)| b.get(k) == Some(v))
             }
             (Ordered(s, a), Ordered(t, b)) => s == t && held(*s, a) == held(*t, b),
             (Range(a), Range(b)) => a == b,
@@ -627,7 +649,7 @@ impl Hash for Value<'_> {
             List(a) | Tuple(a) | Data(_, a) => a.hash(state),
             Ordered(kind, a) => held(*kind, a).hash(state),
             // Equal maps and sets may differ in order.
-            Map(a) | Set(a) => a.entries.len().hash(state),
+            Map(a) | Set(a) => a.len().hash(state),
             Entry(a) => a.hash(state),
             Enum(_, i, a) => (i, a).hash(state),
             Distinct(_, a) => a.hash(state),
@@ -682,7 +704,7 @@ impl<'a> Value<'a> {
             (Value::None, Ty::Optional(_)) => true,
             (value, Ty::Optional(inner)) => value.has_type(inner),
             (Value::List(items), Ty::List(ty)) => items.iter().all(|v| v.has_type(ty)),
-            (Value::Map(map), Ty::Map(k, v)) => map.entries.iter().all(|(a, b)| a.has_type(k) && b.has_type(v)),
+            (Value::Map(map), Ty::Map(k, v)) => map.entries().all(|(a, b)| a.has_type(k) && b.has_type(v)),
             (Value::Set(items), Ty::Set(ty)) => items.keys().all(|v| v.has_type(ty)),
             (Value::Tuple(items), Ty::Tuple(types)) => {
                 items.len() == types.len() && items.iter().zip(types).all(|(v, t)| v.has_type(t))
@@ -751,10 +773,10 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),
-        Value::Map(map) if map.entries.is_empty() => "[:]".into(),
+        Value::Map(map) if map.is_empty() => "[:]".into(),
         Value::Map(map) => {
             let entry = |(k, v): &(Value, Value)| format!("{}: {}", show(program, k, true), show(program, v, true));
-            format!("[{}]", map.entries.iter().map(entry).collect::<Vec<_>>().join(", "))
+            format!("[{}]", map.entries().map(entry).collect::<Vec<_>>().join(", "))
         }
         Value::Ordered(SORTED_MAP | BI_MAP | MULTI_MAP, items) if in_order(if let Value::Ordered(kind, _) = value { *kind } else { SORTED_MAP }, items).is_empty() => "[:]".into(),
         Value::Ordered(GRID, items) => format!("[{}]", grid_rows(items).iter().map(|row| format!("[{}]", all(row))).collect::<Vec<_>>().join(", ")),
@@ -885,4 +907,36 @@ fn local_date() -> Option<(i64, i64, i64)> {
 
 pub(crate) fn sized_range(name: &str) -> (i128, i128) {
     SIZED.iter().find(|(n, ..)| *n == name).map_or((0, 0), |&(_, low, high)| (low, high))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_keeps_its_order_while_entries_go() {
+        let (mut table, mut plain) = (Table::default(), Vec::<(i64, i64)>::new());
+        let mut random: u64 = 3;
+        for step in 0..20_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let n = (random >> 40) as i64 % 400;
+            if (random >> 20).is_multiple_of(if step % 4000 < 2000 { 4 } else { 2 }) {
+                table.remove(&Value::Int(n));
+                plain.retain(|(k, _)| *k != n);
+            } else {
+                table.set(Value::Int(n), Value::Int(step));
+                match plain.iter_mut().find(|(k, _)| *k == n) {
+                    Some(entry) => entry.1 = step,
+                    None => plain.push((n, step)),
+                }
+            }
+            assert_eq!(table.len(), plain.len());
+            assert!(table.slots().len() <= 2 * table.len() + 1);
+            if step % 100 == 0 {
+                let same = |(a, b): (&(Value, Value), &(i64, i64))| a.0 == Value::Int(b.0) && a.1 == Value::Int(b.1);
+                assert!(table.entries().zip(&plain).all(same) && table.entries().count() == plain.len());
+                assert!(plain.iter().all(|(k, v)| table.get(&Value::Int(*k)) == Some(&Value::Int(*v))));
+            }
+        }
+    }
 }

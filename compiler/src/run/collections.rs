@@ -76,7 +76,7 @@ impl<'a> Machine<'a, '_> {
         let items = match (kind, from) {
             (HASH_MAP, from @ Value::Map(_)) | (HASH_SET, from @ Value::Set(_)) => return Ok(from),
             (MULTI_MAP, Value::Map(map)) => entries_of_lists(&map),
-            (_, Value::Map(map)) => map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect(),
+            (_, Value::Map(map)) => map.entries().map(|e| Value::Entry(Arc::new(e.clone()))).collect(),
             (_, Value::Set(set)) => set.keys().cloned().collect(),
             (_, Value::List(items)) => items.to_vec(),
             _ => return unsupported(span, "this collection"),
@@ -261,7 +261,7 @@ impl<'a> Machine<'a, '_> {
 
     fn compound_method(&mut self, kind: usize, mut items: Arc<Parts<'a>>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
         let map = inner_map(&items, 0);
-        let count = if kind == BI_MAP { map.entries().len() as i64 } else { inner_number(&items, 1) };
+        let count = if kind == BI_MAP { map.len() as i64 } else { inner_number(&items, 1) };
         Ok(match name {
             "length" => Value::Int(count),
             "is_empty" => Value::Bool(count == 0),
@@ -281,7 +281,7 @@ impl<'a> Machine<'a, '_> {
                     return crash(span, format!("`most_common` needs a count of 0 or more, and this is {most}"));
                 };
                 let number = |v: &Value| if let Value::Int(n) = v { *n } else { 0 };
-                let mut all = map.entries().to_vec();
+                let mut all = map.entries().cloned().collect::<Vec<_>>();
                 all.sort_by_key(|(_, n)| std::cmp::Reverse(number(n)));
                 Value::list(all.into_iter().take(most).map(|(item, n)| Value::Tuple(parts(vec![item, n]))).collect())
             }
