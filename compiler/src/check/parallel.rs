@@ -95,6 +95,7 @@ impl Checker<'_> {
                 Ty::Buffer(_) => problem = Some("a `Buffer` can change; `freeze` it and send the list".into()),
                 Ty::File => problem = Some("a `File` belongs to the task that opened it; open it in the other task".into()),
                 Ty::Pointer => problem = Some("only C knows what a `Pointer` leads to".into()),
+                Ty::Pipeline(..) => problem = Some("a pipeline runs in the task that made it".into()),
                 Ty::Task(..) | Ty::Scope => problem = Some("a task belongs to the scope that started it".into()),
                 _ => {}
             }
@@ -217,8 +218,99 @@ impl Checker<'_> {
         self.spawned(ty, value.span, scope_name, form)
     }
 
+    /// Adds a stage to a pipeline, or starts one, or does the same work on every element of a list.
+    pub(super) fn pipeline_call(&mut self, function: &'static Function, known: Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        if has_attribute(function, "parallel")
+            && let Some(item) = known.get("T").cloned()
+        {
+            self.must_be_sendable(&item, &format!("`{}` cannot give these to parallel tasks", function.name.text), span);
+        }
+        let signature = self.bare_signature(function, true);
+        let (ty, sink) = self.collect(|c| c.call(signature, known, types, args, span, expected));
+        for fail in &sink.fails {
+            self.must_be_sendable(fail, "an error of this work cannot leave its task", span);
+        }
+        match ty {
+            Ty::Pipeline(item, _) | Ty::List(item) if *item == Ty::Void => {
+                self.raise(&sink.fails, span);
+                self.error_help(span, "this work gives no value, so nothing would come out", "give a value, or end the pipeline with `.each(...)`");
+                Ty::Unknown
+            }
+            Ty::Pipeline(item, mut fails) => {
+                // Nothing runs yet, so the errors come later.
+                sink.fails.iter().for_each(|f| if !fails.contains(f) { fails.push(f.clone()) });
+                Ty::Pipeline(item, fails)
+            }
+            ty => {
+                self.raise(&sink.fails, span);
+                if sink.unknown {
+                    self.raise(&[Ty::Unknown], span);
+                }
+                ty
+            }
+        }
+    }
+
+    /// What a `for` goes over. The errors of a pipeline come out there.
+    pub(super) fn looped(&mut self, items: &Expr) -> Ty {
+        self.in_loop_head = matches!(items.kind, ExprKind::Try(_));
+        let is_tried = self.in_loop_head;
+        let ty = self.expr(items, None);
+        self.in_loop_head = false;
+        if let (false, Ty::Pipeline(_, fails)) = (is_tried, &ty)
+            && !fails.is_empty()
+        {
+            let message = format!("this can fail with `{}`", self.show_all(fails));
+            self.error_help(items.span, message, "write `try` before it, as in `for x in try ...`");
+        }
+        ty
+    }
+
+    /// `parallel (a, b)`. Each of `works` is a closure around what was written.
+    pub(super) fn parallel_values(&mut self, works: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
+        self.impure(span, "starts parallel tasks".into());
+        if works.len() < 2 {
+            self.error_help(span, "`parallel` needs at least two values", "write something like `parallel (load(a), load(b))`");
+        }
+        let expected = match expected.map(Ty::present) {
+            Some(Ty::Tuple(types)) if types.len() == works.len() => types.iter().map(Some).collect(),
+            _ => vec![None; works.len()],
+        };
+        let (mut results, mut fails) = (Vec::new(), Vec::new());
+        for (work, expected) in works.iter().zip(expected) {
+            let ExprKind::Closure { params, body, .. } = &work.kind else { continue };
+            let place = if let Body_::Expr(value) = &**body { value.span } else { work.span };
+            let wanted = expected.map(|ty| Ty::Func { sendable: false, params: Vec::new(), result: Box::new(ty.clone()), fails: Vec::new() });
+            self.open_border(true);
+            let ty = self.separate(|c| c.closure(params, &[], body, wanted.as_ref(), work.span));
+            let border = self.body.borders.pop().expect("added above");
+            self.close_border(border, work.span);
+            if let Ty::Task(result, more) = self.task_of(ty, place, "") {
+                results.push(*result);
+                fails.extend(more);
+            }
+        }
+        self.leave_with(fails, span);
+        match results.iter().filter(|r| **r == Ty::Void).count() {
+            n if n == results.len() => Ty::Void,
+            0 => Ty::Tuple(results),
+            _ => {
+                self.error_help(span, "some of these give a value, and others do not", "use `parallel` once for each kind");
+                Ty::Unknown
+            }
+        }
+    }
+
     /// The task that runs a function of this type.
     fn spawned(&mut self, ty: Ty, span: Span, scope_name: &str, form: &str) -> Ty {
+        let task = self.task_of(ty, span, form);
+        if let Ty::Task(_, fails) = &task {
+            self.scope_fails(scope_name, fails, span);
+        }
+        task
+    }
+
+    fn task_of(&mut self, ty: Ty, span: Span, form: &str) -> Ty {
         let Ty::Func { params, result, fails, .. } = ty else { return Ty::Unknown };
         if !params.is_empty() {
             self.error_help(span, "`spawn` takes one closure without parameters", form);
@@ -229,7 +321,6 @@ impl Checker<'_> {
         for fail in &fails {
             self.must_be_sendable(fail, "an error of this task cannot leave it", span);
         }
-        self.scope_fails(scope_name, &fails, span);
         Ty::Task(Box::new(result), fails)
     }
 

@@ -32,7 +32,7 @@ pub fn parse_at(source: &str, base: usize) -> (File, Vec<Diag>) {
     (file, diags)
 }
 
-/// Also returns the names of imported modules that the file gives to something else. `taken` has them from an earlier try.
+/// Also returns the names of imported modules, and `parallel`, that the file gives to something else. `taken` has them from an earlier try.
 fn parse_once(source: &str, base: usize, taken: Vec<String>) -> (File, Vec<Diag>, Vec<String>) {
     let (mut tokens, mut diags) = lex(source);
     shift(&mut tokens, base);
@@ -44,7 +44,7 @@ fn parse_once(source: &str, base: usize, taken: Vec<String>) -> (File, Vec<Diag>
     let mut diags = parser.diags;
     diags.sort_by_key(|d| d.span.start);
     diags.dedup_by_key(|d| d.span.start);
-    let taken = parser.imports.into_iter().filter(|name| parser.declared.contains(name)).collect();
+    let taken = parser.imports.into_iter().chain(["parallel".into()]).filter(|name| parser.declared.contains(name)).collect();
     (file, diags, taken)
 }
 
@@ -1544,6 +1544,18 @@ impl Parser {
                 "unsafe" => {
                     self.advance();
                     ExprKind::Unsafe(self.block()?)
+                }
+                "parallel" if matches!(self.ahead(1).tok, Tok::Sym("(")) && !self.taken.contains(&word) => {
+                    self.advance();
+                    let works = self.args()?.into_iter().map(|arg| match arg.label {
+                        Some(label) => Err(Diag::new(label.span, "`parallel` takes no labels").help("leave it out")),
+                        None => {
+                            // The closure gets the empty place before the value, so that it is not confused with one written there.
+                            let span = Span::new(arg.value.span.start, arg.value.span.start);
+                            Ok(Expr { kind: ExprKind::Closure { params: Vec::new(), types: Vec::new(), body: Box::new(Body::Expr(Box::new(arg.value))) }, span })
+                        }
+                    });
+                    ExprKind::Parallel(works.collect::<Parsed<_>>()?)
                 }
                 "null" | "nil" => {
                     return Err(Diag::new(start, format!("there is no `{word}`")).help("write `none`"));

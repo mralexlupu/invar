@@ -18,6 +18,8 @@ pub enum Ty {
     Scope,
     /// A parallel task: its result and the errors it can fail with.
     Task(Box<Ty>, Vec<Ty>),
+    /// Stages that work at the same time: what comes out, and the errors it can end with. Programs cannot write this type.
+    Pipeline(Box<Ty>, Vec<Ty>),
     /// The ends of a channel.
     Sender(Box<Ty>),
     Receiver(Box<Ty>),
@@ -117,7 +119,7 @@ impl Ty {
         }
         match self {
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => a.any(test),
-            Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
+            Ty::Task(a, fails) | Ty::Pipeline(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => all.iter().any(|t| t.any(test)),
             Ty::Func { params, result, fails, .. } => {
@@ -153,6 +155,7 @@ impl Ty {
             Ty::Receiver(a) => Ty::Receiver(go(a)),
             Ty::Mutex(a) => Ty::Mutex(go(a)),
             Ty::Task(a, errors) => Ty::Task(go(a), fails(errors)),
+            Ty::Pipeline(a, errors) => Ty::Pipeline(go(a), fails(errors)),
             Ty::Optional(a) => a.fill(known).optional(),
             Ty::Map(a, b) => Ty::Map(go(a), go(b)),
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),

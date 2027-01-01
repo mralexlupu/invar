@@ -4,10 +4,13 @@
 
 mod circles;
 mod parallel;
+mod pipelines;
 mod stores;
 mod turns;
 mod upgrades;
 mod windows;
+
+pub(crate) use pipelines::Pipeline;
 
 use crate::ast::*;
 use crate::check::{Captures, Global, Program, Target, TypeKindInfo, library};
@@ -502,6 +505,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             // Changes to it during the loop do not matter to the loop.
             Value::Buffer(buffer) => Items::List(buffer.items.borrow().clone()),
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
+            Value::Pipeline(pipeline) => return self.for_pipeline(&pipeline, pattern, body, items.span, env),
             other => return self.for_received(&other, pattern, body, items.span, env),
         };
         let mut next = 0;
@@ -800,6 +804,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 return crash(span, "no case matches; this is a bug in Invar");
             }
+            ExprKind::Parallel(works) => self.parallel(works, span, env)?,
             ExprKind::Block(block) | ExprKind::Unsafe(block) => self.block(block, env)?,
             ExprKind::Return(value) => {
                 let value = match value {
@@ -1266,8 +1271,20 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(out)
     }
 
+    /// The arguments for a library function. Its defaults are plain literals.
     fn present_args(&mut self, args: &'a [Arg], params: &[Param], env: &mut Env<'a>) -> Eval<'a, Vec<Value<'a>>> {
-        Ok(self.args(args, params, env)?.into_iter().flatten().collect())
+        let mut values = self.args(args, params, env)?;
+        for (value, param) in values.iter_mut().zip(params) {
+            if let (None, Some(default)) = (&value, &param.default) {
+                // Not by `expr`, because places in the prelude mean nothing in the program.
+                *value = Some(match &default.kind {
+                    ExprKind::Int(digits) => Value::Int(digits.parse().unwrap_or_default()),
+                    ExprKind::Bool(b) => Value::Bool(*b),
+                    _ => Value::None,
+                });
+            }
+        }
+        Ok(values.into_iter().flatten().collect())
     }
 
     /// The arguments for a type that was not declared in the source, and so has no defaults.
@@ -2096,6 +2113,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Task(_) => "Task",
         Value::Sender(_) => "Sender",
         Value::Receiver(_) => "Receiver",
+        Value::Pipeline(_) => "Pipeline",
         Value::Mutex(_) => "Mutex",
         Value::Buffer(_) => "Buffer",
         Value::File(_) => "File",

@@ -48,6 +48,7 @@ pub(crate) enum Value<'a> {
     Pointer(usize),
     Scope(Arc<Scope<'a>>),
     Task(Rc<Started<'a>>),
+    Pipeline(Rc<crate::run::Pipeline<'a>>),
     Sender(Arc<SenderEnd<'a>>),
     Receiver(Arc<ReceiverEnd<'a>>),
     Mutex(Arc<Lock<'a>>),
@@ -254,7 +255,7 @@ fn is_simple(value: &Value) -> bool {
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
         Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
-        Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::File(_) => false,
+        Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
     }
 }
 
@@ -373,6 +374,7 @@ impl PartialEq for Value<'_> {
             (Bytes(a), Bytes(b)) => a == b,
             (Scope(a), Scope(b)) => Arc::ptr_eq(a, b),
             (Task(a), Task(b)) => Rc::ptr_eq(a, b),
+            (Pipeline(a), Pipeline(b)) => Rc::ptr_eq(a, b),
             (Sender(a), Sender(b)) => Arc::ptr_eq(a, b),
             (Receiver(a), Receiver(b)) => Arc::ptr_eq(a, b),
             (Mutex(a), Mutex(b)) => Arc::ptr_eq(a, b),
@@ -388,7 +390,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
+            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -507,6 +509,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Task(_) => "a task".into(),
         Value::Sender(_) => "a sender".into(),
         Value::Receiver(_) => "a receiver".into(),
+        Value::Pipeline(_) => "a pipeline".into(),
         Value::Mutex(_) => "a mutex".into(),
         Value::Buffer(_) => "a buffer".into(),
         Value::File(_) => "a file".into(),

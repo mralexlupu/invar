@@ -164,6 +164,8 @@ impl<'a> Node<'a> {
             // Listed in full, so that a new kind of value is not forgotten here.
             Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => return None,
             Value::Range(_) | Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Id(..) | Value::Pointer(_) => return None,
+            // It holds only what could go to a parallel task, and none of that leads back to an object of this one.
+            Value::Pipeline(_) => return None,
             // Threads share only copies, so these never lead back to an object of this one.
             Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) | Value::File(_) => return None,
         })

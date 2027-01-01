@@ -693,3 +693,132 @@ fn threads_are_used_again() {
         prints(source, expected);
     }
 }
+
+const WORK: &str = "data Bad(Int n)\ndata Worse(String why)\nInt load(Int n) fails Bad { if n == 3 { fail Bad(n) }\n return n }\nInt parse(Int n) fails Worse { if n == 20 { fail Worse(\"twenty\") }\n return n }\nvoid busy(Int n) { var i = 0\n while i < n * 1000 { i += 1 } }\n";
+
+#[test]
+fn pipelines_and_parallel_values_give_their_results() {
+    for (source, expected) in [
+        ("print(\"{[1, 2, 3].pipeline().run().length}\")", "3"),
+        ("Int[] e\nprint(\"{e.pipeline().stage(n => n + 1).stage(n => \"{n}\").batch(3).run()}\")", "[]"),
+        ("var! r = [8,7,6,5,4,3,2,1].pipeline().stage(n => { busy(n * 5)\n return n * 2 }, at_once: 4).run()\nprint(\"{r}\")", "[16, 14, 12, 10, 8, 6, 4, 2]"),
+        ("var! r = [8,7,6,5,4,3,2,1].pipeline().stage(n => { busy(n * 5)\n return n * 2 }, at_once: 4).run(ordered: false).sum()\nprint(\"{r}\")", "72"),
+        ("print(\"{[1,2,3,4,5].pipeline().stage(n => if n % 2 == 0 { n } else { none }, at_once: 2).stage(n => n).run()}\")", "[2, 4]"),
+        ("print(\"{[1,2,3].pipeline().stage_many(n => [n, n * 10], at_once: 3).stage(n => n + 1, waiting: 10).run()}\")", "[2, 11, 3, 21, 4, 31]"),
+        ("print(\"{[1,2,3].pipeline().stage_with(0, (sum, n) => (sum + n, sum + n)).run()}\")", "[1, 3, 6]"),
+        ("print(\"{[1,2,3,4,5].pipeline().batch(2).run()}\")", "[[1, 2], [3, 4], [5]]"),
+        ("var total = 0\n[1,2,3].pipeline().stage(n => n * 2).each(n => { total += n })\nprint(\"{total}\")", "12"),
+        ("for x in [1,2,3,4].pipeline().stage(n => n * 2) { if x == 2 { continue }\n if x == 6 { break }\n print(\"{x}\") }\nprint(\"end\")", "4\nend"),
+        ("var! r = [1,2,3,4].pipeline().stage(n => try load(n)).stage(n => n * 2).run() catch e { [e.n * 100] }\nprint(\"{r}\")", "[300]"),
+        ("var! r = [1,2,4].pipeline().stage(n => try load(n)).stage(n => try parse(n * 10)).run() catch e { match e { Bad b => [b.n]\n Worse w => [w.why.length] } }\nprint(\"{r}\")", "[6]"),
+        ("Int[] go(Int[] a) fails Bad => try a.pipeline().stage(n => try load(n)).run()\nprint(\"{(go([1, 3]) catch e { [e.n] })}\")", "[3]"),
+        ("[1,2,3].pipeline().each(n => { _ = try load(n) }) catch e { print(\"bad {e.n}\") }", "bad 3"),
+        ("var! b = Buffer<Int>()\nfor i in 1..=10000 { b.add(i) }\nvar! r = b.freeze().parallel_map(n => n * 2)\nprint(\"{r.length} {r.sum()} {r[0]} {r[9999]}\")", "10000 100010000 2 20000"),
+        ("print(\"{[1,2,3].parallel_map(n => try load(n), at_once: 2) catch [0]}\")", "[0]"),
+        ("print(\"{[1,2,3,4,5,6].parallel_filter(n => n > 3)}\")", "[4, 5, 6]"),
+        ("var! (a, b) = parallel (1 + 1, \"x\")\nprint(\"{a}{b}\")", "2x"),
+        ("(Int, Int) go() fails Bad => parallel (try load(1), try load(3))\nvar! r = go() catch e { (e.n, 0) }\nprint(\"{r}\")", "(3, 0)"),
+        ("parallel (print(\"x\"), print(\"x\"))", "x\nx"),
+        ("Int parallel(Int a, Int b) => a + b\nprint(\"{parallel(1, 2)}\")", "3"),
+        ("var! (s, r) = channel<Int>(capacity: 2)\nscope t { t.spawn(() => { for i in 1..=5 { s.send(i) }\n s.close() })\n print(\"{r.pipeline().stage(n => n * n, at_once: 3).run()}\") }", "[1, 4, 9, 16, 25]"),
+        ("var! p = [1,2].pipeline().stage(n => n + 1)\nprint(\"{p.run()} {p.stage(n => n * 2).run()}\")", "[2, 3] [4, 6]"),
+        ("entity C() { Int n\n action add(Int x) { n += x } }\nC! c = C()\n[1,2,3].pipeline().stage(n => n * 2).each(n => { c.add(n) catch return })\nprint(\"{c.n}\")", "12"),
+        ("print(\"{[[1,2],[3]].parallel_map(l => l.parallel_map(n => n + 1).sum())}\")", "[5, 4]"),
+        ("U[] both<T: Sendable, M: Sendable, U: Sendable, E: Sendable>(T[] items, sendable (T) => M fails E a, sendable (M) => U fails E b) fails E => try items.pipeline().stage(a).stage(b).run()\nprint(\"{both([1, 2], n => n + 1, n => \"<{n}>\")}\")\nprint(\"{(both([1, 3], load, n => n) catch e { [e.n * 7] })}\")", "[\"<2>\", \"<3>\"]\n[21]"),
+    ] {
+        prints(&format!("{WORK}{source}"), expected);
+    }
+    stops(&format!("{WORK}{}", "print(\"{[1,0].pipeline().stage(n => 10 / n).run()}\")"), "divides by zero");
+    stops(&format!("{WORK}{}", "print(\"{[1].pipeline().stage(n => n, at_once: 0).run()}\")"), "`at_once` is from 1 to 1000");
+}
+
+#[test]
+fn mistakes_in_pipelines_are_found() {
+    for (source, expected) in [
+        ("var t = 0\n_ = [1].pipeline().stage(n => { t += n\n return n }).run()", "because it changes `t`, which is outside it"),
+        ("entity C() { Int n }\nC! c = C()\nprint(\"{[1].pipeline().stage(n => n + c.n).run()}\")", "`C` is an entity"),
+        ("[1].pipeline().stage(n => print(\"{n}\")).each(x => print(\"a\"))", "this work gives no value"),
+        ("print(\"{[1].pipeline().stage(n => try load(n)).run()}\")", "write `try`"),
+        ("for x in [1].pipeline().stage(n => try load(n)) { print(\"{x}\") }", "for x in try"),
+        ("void f() { for x in try [1].pipeline().stage(n => n) { print(\"{x}\") } }", "nothing here can fail"),
+        ("[1].pipeline().stage(n => n)", "is not used"),
+        ("print(\"{parallel (1)}\")", "at least two values"),
+        ("entity C() { Int n }\nC! c = C()\nprint(\"{parallel (c.n, 1)}\")", "`C` is an entity"),
+        ("pure Int[] f(Int[] a) => a.parallel_map(n => n)", "must be pure"),
+        ("var! x = parallel (print(\"a\"), 1)", "some of these give a value"),
+        ("void f(Pipeline<Int> p) { }", "no type named `Pipeline`"),
+    ] {
+        rejects(&format!("{WORK}{source}"), expected);
+    }
+}
+
+#[test]
+fn stages_work_at_the_same_time() {
+    // The first stage ends its second item only once the second stage has begun the first one.
+    prints(
+        "var! (begun, wait_for) = channel<Int>(capacity: 10)
+        var! r = [1, 2, 3].pipeline().stage(n => {
+            if n > 1 { _ = wait_for.receive() }
+            return n
+        }).stage(n => {
+            begun.send(n)
+            return n * 10
+        }).run()
+        print(\"{r}\")",
+        "[10, 20, 30]",
+    );
+    // Both values wait for each other.
+    prints(
+        "var! (a, from_a) = channel<Int>(capacity: 1)
+        var! (b, from_b) = channel<Int>(capacity: 1)
+        Int swap(Sender<Int> to, Receiver<Int> from, Int n) {
+            to.send(n)
+            return from.receive() ?? 0
+        }
+        print(\"{parallel (swap(a, from_b, 1), swap(b, from_a, 2))}\")",
+        "(2, 1)",
+    );
+}
+
+#[test]
+fn a_fast_stage_waits_for_a_slow_one() {
+    // How far the first stage is ahead when the end gets an item: one that the last stage holds, and one on each belt
+    // and in each stage.
+    prints(
+        "var! begun = Atomic(0)
+        var b = Buffer<Int>()
+        for i in 1..=300 { b.add(i) }
+        var most = 0
+        var done = 0
+        b.freeze().pipeline().stage(n => {
+            begun.add(1)
+            return n
+        }).stage(n => n).each(_n => {
+            done += 1
+            if begun.get() - done > most { most = begun.get() - done }
+        })
+        print(\"{done} {most < 8}\")",
+        "300 true",
+    );
+}
+
+#[test]
+fn errors_and_breaks_end_all_stages() {
+    // Without that, these would never end.
+    let source = "data Bad(Int n)
+        var! (sender, receiver) = channel<Int>(capacity: 1)
+        scope s {
+            var! feeder = s.spawn(() => { while true { sender.send(1) } })
+            var n = 0
+            for x in receiver.pipeline().stage(x => x + 1, at_once: 3) {
+                n += x
+                if n >= 20 { break }
+            }
+            print(\"{n}\")
+            var! r = receiver.pipeline().stage_with(0, (seen, x) => (seen + x, seen)).stage(x => { if x == 5 { fail Bad(x) }
+ return x }).run() catch e { [e.n] }
+            print(\"{r}\")
+            feeder.cancel()
+        }";
+    prints(source, "20\n[5]");
+}

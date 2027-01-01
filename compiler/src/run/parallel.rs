@@ -10,7 +10,7 @@ use crate::tasks::{Halt, Lock, Outcome, Parcel, ReceiverEnd, STUCK, channel};
 const MAX_CAPACITY: i64 = 1_000_000;
 
 /// Waits for the tasks of a scope even if the interpreter itself crashes, because they use what it holds.
-struct Guard<'a>(Arc<Scope<'a>>);
+pub(super) struct Guard<'a>(pub Arc<Scope<'a>>);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.0.cancel();
@@ -72,6 +72,15 @@ impl<'a, 'o> Machine<'a, 'o> {
         let Some(work) = Parcel::pack(&function) else {
             return crash(arg.span, "this uses a value that belongs to one task; this is a bug in Invar");
         };
+        match self.start_work(scope, span, move |machine| machine.call_value(&work.unpack(), Vec::new(), span)) {
+            Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: Watched::default() }))),
+            None => crash(span, "this scope has ended, so it cannot start tasks"),
+        }
+    }
+
+    /// Does this in a parallel task, with an interpreter of its own. Gives `None` if the scope has ended.
+    /// Whoever calls this waits for the scope before it returns, whatever happens.
+    pub(super) fn start_work(&mut self, scope: &Arc<Scope<'a>>, span: Span, work: impl FnOnce(&mut Self) -> Eval<'a> + Send) -> Option<Arc<crate::tasks::Task<'a>>> {
         let (sources, program, args, out, hub, quiet) = (self.sources, self.program, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
         let ids = self.next_id.clone();
         let run = move |token: &Arc<crate::tasks::Token>| {
@@ -83,7 +92,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             machine.is_task = true;
             machine.max_stack = MAX_TASK_STACK;
             machine.quiet = quiet;
-            let result = machine.call_value(&work.unpack(), Vec::new(), span);
+            let result = work(&mut machine);
             let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Invar")));
             let outcome = match result {
                 Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
@@ -97,12 +106,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                 _ => outcome,
             }
         };
-        // SAFETY: `scope` above waits for every task before it returns, whatever happens. The program, its source and
+        // SAFETY: `scope` or whoever else made it waits for every task before it returns, whatever happens. The program, its source and
         // the output live longer than this machine.
-        match unsafe { scope.start(run) } {
-            Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: Watched::default() }))),
-            None => crash(span, "this scope has ended, so it cannot start tasks"),
-        }
+        unsafe { scope.start(run) }
     }
 
     pub fn call_task(&mut self, started: &Started<'a>, name: &str, span: Span) -> Eval<'a> {

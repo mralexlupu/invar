@@ -288,6 +288,8 @@ pub enum ExprKind {
     Match { value: Box<Expr>, arms: Vec<Arm> },
     Block(Block),
     Unsafe(Block),
+    /// `parallel (a, b)`. Each one is a closure around what was written.
+    Parallel(Vec<Expr>),
     Return(Option<Box<Expr>>),
     Fail(Box<Expr>),
     Break,

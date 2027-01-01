@@ -227,6 +227,11 @@ impl Hub {
         }
     }
 
+    /// How many tasks can compute at a time.
+    pub fn cores(&self) -> usize {
+        self.limit
+    }
+
     /// Waits a moment for another task, for a thread that ended one.
     fn next_job(&self) -> Option<Job> {
         let mut state = self.lock();

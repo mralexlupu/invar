@@ -98,6 +98,19 @@ trait Sender {
 trait Receiver {
     // `none` once the channel has closed and nothing is left in it.
     @io T? receive()
+    @called @parallel Pipeline<T> pipeline()
+}
+
+// T is the type of what comes out, and E stands for the errors of the stages before.
+// The checker adds the errors of each new stage.
+trait Pipeline {
+    // An item for which `change` gives `none` is left out.
+    @called @stage Pipeline<U, E> stage<U: Sendable>(sendable (T) => U? change, Int at_once = 1, Int waiting = 1)
+    @called @stage Pipeline<U, E> stage_many<U: Sendable>(sendable (T) => U[] change, Int at_once = 1, Int waiting = 1)
+    @called @stage Pipeline<U, E> stage_with<S: Sendable, U: Sendable>(S start, sendable (S, T) => (S, U?) change, Int waiting = 1)
+    @called Pipeline<T[], E> batch(Int size, Int waiting = 1)
+    @io @called T[] run(Bool ordered = true) fails E
+    @io @called void each((T) => void work, Bool ordered = true) fails E
 }
 
 // T is the type of the value. It is replaced, never changed in place, so reading it does not wait.
@@ -154,6 +167,10 @@ trait List {
     T? max_by<U: Ord>((T) => U key)
     Int count((T) => Bool test)
     U fold<U>(U start, (U, T) => U step)
+    // As many at a time as there are processor cores, unless `at_once` says otherwise.
+    @io @called @parallel U[] parallel_map<U: Sendable>(sendable (T) => U change, Int at_once = none)
+    @io @called @parallel T[] parallel_filter(sendable (T) => Bool keep, Int at_once = none)
+    @called @parallel Pipeline<T> pipeline()
     @hash Set<T> to_set()
     @number T sum()
     @strings String join(String separator)

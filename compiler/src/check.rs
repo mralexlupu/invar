@@ -428,6 +428,10 @@ struct Checker<'a> {
     carried: HashMap<Span, parallel::Carried>,
     /// Why a function that should be `sendable` is not.
     stuck: HashMap<Span, String>,
+    /// Reading a signature of the library, which can name types that programs cannot.
+    in_library: bool,
+    /// The next `try` is what a `for` goes over, so it also covers the errors of a pipeline.
+    in_loop_head: bool,
     has_window: bool,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
@@ -472,6 +476,8 @@ impl<'a> Checker<'a> {
             carried: HashMap::new(),
             stuck: HashMap::new(),
             has_window: false,
+            in_library: false,
+            in_loop_head: false,
             saved_names: HashMap::new(),
             body: Body::default(),
         };
@@ -1337,6 +1343,10 @@ impl<'a> Checker<'a> {
         if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
         }
+        if name == "Pipeline" && self.in_library {
+            let item = self.resolve(&args[0]);
+            return Ty::Pipeline(Box::new(item), args[1..].iter().map(|a| self.resolve(a)).collect());
+        }
         if name == "Id" {
             return match args.iter().map(|a| self.resolve(a)).collect::<Vec<_>>().as_slice() {
                 [Ty::Named(id)] if self.entity(*id).is_some() => Ty::Id(*id),
@@ -1500,7 +1510,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -1868,9 +1878,11 @@ impl<'a> Checker<'a> {
     /// The signature of a function that has no body, from a trait or the library.
     fn bare_signature(&mut self, function: &Function, library: bool) -> Signature {
         if library {
+            self.in_library = true;
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
             let signature = self.bare_signature_inner(function, true);
+            self.in_library = false;
             self.notes = notes;
             return signature;
         }
@@ -1883,6 +1895,7 @@ impl<'a> Checker<'a> {
             // The parameters of the receiving type, such as `T` of a list.
             self.body.generics.clear();
             self.body.generics.extend(["T", "K", "V"].map(|n| (n.to_string(), vec![Bound::Hash])));
+            self.body.generics.push(("E".into(), vec![Bound::Error]));
         }
         let generics = if library { self.generics(&function.generics, &HashSet::new()) } else { self.generics_of(function) };
         self.body.generics.extend(generics.clone());
@@ -2375,13 +2388,20 @@ impl<'a> Checker<'a> {
     }
 
     fn for_loop(&mut self, variable: bool, pattern: &Pattern, items: &Expr, body: &Block) {
-        let ty = self.keep_private(items, |c| c.expr(items, None));
+        let ty = self.keep_private(items, |c| c.looped(items));
         let element = match &ty {
             Ty::List(element) => (**element).clone(),
             Ty::Receiver(element) => {
                 self.impure(items.span, "waits for another task".into());
                 if variable {
                     self.error_help(pattern.span, "what comes out of a channel cannot be changed there", "remove the `var`");
+                }
+                (**element).clone()
+            }
+            Ty::Pipeline(element, _) => {
+                self.impure(items.span, "runs a pipeline".into());
+                if variable {
+                    self.error_help(pattern.span, "what comes out of a pipeline cannot be changed there", "remove the `var`");
                 }
                 (**element).clone()
             }
@@ -2416,7 +2436,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
+        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -3257,7 +3277,11 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Binary { op, left, right } => self.binary(*op, left, right, expected),
             ExprKind::Try(value) => {
-                let (ty, sink) = self.collect(|c| c.expr(value, expected));
+                let is_loop_head = std::mem::take(&mut self.in_loop_head);
+                let (ty, mut sink) = self.collect(|c| c.expr(value, expected));
+                if let (true, Ty::Pipeline(_, fails)) = (is_loop_head, &ty) {
+                    sink.fails.extend(fails.iter().cloned());
+                }
                 if sink.fails.is_empty() && !sink.unknown {
                     let start = Span::new(span.start, span.start + "try".len());
                     self.error_help(start, "nothing here can fail", "remove the `try`");
@@ -3327,6 +3351,7 @@ impl<'a> Checker<'a> {
                 self.merge(results, expected)
             }
             ExprKind::Block(block) => self.value_block(block, expected),
+            ExprKind::Parallel(works) => self.parallel_values(works, expected, span),
             ExprKind::Unsafe(block) => {
                 let outer = std::mem::replace(&mut self.body.in_unsafe, true);
                 let ty = self.value_block(block, expected);
@@ -4057,6 +4082,11 @@ impl<'a> Checker<'a> {
                 known.insert("T".into(), (**element).clone());
                 "Buffer"
             }
+            Ty::Pipeline(item, fails) => {
+                known.insert("T".into(), (**item).clone());
+                known.insert("E".into(), Ty::Errors(fails.clone()));
+                "Pipeline"
+            }
             Ty::Bytes => "Bytes",
             Ty::Atomic => "Atomic",
             Ty::File => "File",
@@ -4589,6 +4619,9 @@ impl<'a> Checker<'a> {
                 if has_attribute(function, "io") {
                     self.impure(span, format!("uses `{name}`"));
                 }
+                if has_attribute(function, "parallel") || has_attribute(function, "stage") {
+                    return self.pipeline_call(function, known, types, args, span, expected);
+                }
                 (self.bare_signature(function, true), known)
             }
             Found::Value { .. } | Found::Nothing => return Ty::Unknown,
@@ -5003,6 +5036,10 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
             format!("Task{result}{fails}")
         }
+        Ty::Pipeline(t, fails) => {
+            let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
+            format!("pipeline of {}{fails}", write_type(t, name))
+        }
         Ty::Id(id) => format!("Id<{}>", name(*id)),
         Ty::Void => "void".into(),
         Ty::List(t) if matches!(**t, Ty::Func { .. }) || matches!(&**t, Ty::Task(_, fails) if !fails.is_empty()) => format!("({})[]", write_type(t, name)),
@@ -5042,6 +5079,7 @@ fn library_group(ty: &Ty) -> &'static str {
         Ty::Date => "Day",
         Ty::Bytes => "Bytes",
         Ty::Task(..) => "Task",
+        Ty::Pipeline(..) => "Pipeline",
         Ty::Sender(_) => "Sender",
         Ty::Receiver(_) => "Receiver",
         Ty::Mutex(_) => "Mutex",
@@ -5287,6 +5325,7 @@ fn assigned_in_expr(e: &Expr, inside: bool, closures: bool, out: &mut HashSet<St
             Body_::Block(block) => assigned_in_block(block, inside || closures, closures, out),
             Body_::Expr(value) => assigned_in_expr(value, inside || closures, closures, out),
         },
+        ExprKind::Parallel(works) => works.iter().for_each(expr),
         ExprKind::Block(block) | ExprKind::Unsafe(block) => assigned_in_block(block, inside, closures, out),
         ExprKind::If { condition, then, otherwise, .. } => {
             expr(condition);

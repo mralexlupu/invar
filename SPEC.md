@@ -435,6 +435,58 @@ This rules out data races. It does not rule out waiting in a circle or logic rac
 across any call that suspends.
 The compiler warns when a field is assigned a value computed from what it held before such a call.
 
+### Parallel work on lists
+```
+FileHash[] hashes = try paths.parallel_map(path => try hash_file(path))
+var! (user, orders) = parallel (try load_user(id), try load_orders(id))
+```
+- `parallel_map` gives the results in the order of the list, and `parallel_filter` the same result as `filter`. They work on
+  one item per processor core at a time, or on as many as `at_once` says: `paths.parallel_map(f, at_once: 4)`.
+- `parallel (a, b)` runs each expression as a parallel task and gives a tuple. If none of them gives a value, it is a
+  statement. Errors leave through the `try` of each expression. A function that is named `parallel` takes its place.
+- The functions and expressions follow the rules of `s.spawn`.
+- The first error cancels the others. What finished items did is not undone.
+
+### Pipelines
+```
+Saved[] saved = try photos.pipeline()
+    .stage(path => try load(path))
+    .stage(image => resize(image), at_once: 4)
+    .stage(image => try save(image))
+    .run()
+```
+- Each item goes through the stages in order, and all stages work at the same time: while the first item is in the second
+  stage, the second item is in the first.
+- A stage works on one item at a time, or on as many as `at_once` says. Results keep the order of the source.
+  `.run(ordered: false)` gives them as they finish.
+- A stage that is ahead waits for the next one, so memory stays limited. One item may wait between two stages, or more with
+  `.stage(f, waiting: 10)`.
+- The type of a pipeline cannot be written, so it cannot be a field or a parameter. A local can hold one, and run it twice.
+- The source is a list or a `Receiver`. What goes from stage to stage must be sendable, and stages follow the
+  rules of `s.spawn`.
+
+| Step | Meaning |
+|---|---|
+| `.stage(f)` | Gives each item to `f`. If `f` gives `none`, the item is left out |
+| `.stage_many(f)` | `f` gives a list, and each element goes on by itself |
+| `.stage_with(start, f)` | `f` takes what it remembers and an item, and gives both anew as a pair. It has no `at_once` |
+| `.batch(100)` | Goes on with lists of 100 items. The last may be shorter |
+
+| End | Meaning |
+|---|---|
+| `.run()` | Gives a list of the results |
+| `.each(f)` | Calls `f` with each result in the caller's domain, so it can call actions, for example to show progress |
+| `for x in pipeline` | The same as a loop. Leaving the loop cancels the rest |
+
+- Nothing runs before the end is called. The end fails with the errors of all stages, so `try` covers the chain, and a loop
+  is written `for x in try pipeline`.
+- The first error cancels the other items. What finished stages did is not undone. To go on after an error, a stage
+  handles it itself.
+- A pipeline helps when stages have different limits, such as one disk and four cores. If every stage can run freely,
+  `parallel_map(x => b(a(x)))` is simpler.
+- Handing an item to the next stage costs more than a small calculation. For stages that do little, `.batch(...)` or a larger
+  `waiting` helps.
+
 ## 9. Desktop UI
 - `view` declares a pure function whose body lists widgets. It has no variables. An entity's unnamed `view { ... }` is what
   `ui.run(title, entity)` displays. A named one, `view row(Todo todo) { ... }`, is reusable.
@@ -703,65 +755,23 @@ T twice<T: Number>(T x) => x + x
 
 ### Parallel work on lists
 ```
-FileHash[] hashes = try paths.parallel_map(path => try hash_file(path))
-
 parallel for path in paths { try compress(path) }
 ```
-- `parallel_map` gives the results in the order of the list. `parallel for` is for work without results.
-- Both run one item per processor core at a time. `paths.parallel_map(f, at_once: 4)` and
-  `parallel(at_once: 4) for path in paths` choose another number.
-- The function and the body follow the rules of `s.spawn`: what they capture must be sendable and never reassigned. So the body
-  cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
-- The first error cancels the other items and leaves the call or loop. What finished items did is not undone.
+- `parallel for` is for work without results. `parallel(at_once: 4) for path in paths` chooses how many items it works on at
+  a time.
+- The body follows the rules of `s.spawn`, so it cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
+- The first error cancels the other items and leaves the loop. What finished items did is not undone.
 - `continue` works in the body. `break` and `return` do not, because other items are already running.
-- `parallel_filter` and `parallel_sort_by` give the same result as `filter` and `sort_by`.
+- `parallel_sort_by` gives the same result as `sort_by`.
 - `parallel_fold(start, step, combine)` folds parts of the list at the same time, each from `start`, and joins the results with
   `combine`. The result is the same each time only if the grouping does not matter to `combine` and `start` adds nothing,
   such as 0 for a sum.
-
-### Pipelines
-```
-Saved[] saved = try photos.pipeline()
-    .stage(path => try load(path))
-    .stage(image => resize(image), at_once: 4)
-    .stage(image => try save(image))
-    .run()
-```
-- Each item goes through the stages in order, and all stages work at the same time: while the first item is in the second
-  stage, the second item is in the first.
-- A stage works on one item at a time, or on as many as `at_once` says. Results keep the order of the source.
-  `.run(ordered: false)` gives them as they finish.
-- A stage that is ahead waits for the next one, so memory stays limited. One item may wait between two stages, or more with
-  `.stage(f, waiting: 10)`.
-- The source is a list, a `Receiver` or an `Iterate`. What goes from stage to stage must be sendable, and stages follow the
-  rules of `s.spawn`.
-
-| Step | Meaning |
-|---|---|
-| `.stage(f)` | Gives each item to `f`. If `f` gives `none`, the item is left out |
-| `.stage_many(f)` | `f` gives a list, and each element goes on by itself |
-| `.stage_with(start, f)` | `f` takes what it remembers and an item, and gives both anew as a pair. It has no `at_once` |
-| `.batch(100)` | Goes on with lists of 100 items. The last may be shorter |
-
-| End | Meaning |
-|---|---|
-| `.run()` | Gives a list of the results |
-| `.each(f)` | Calls `f` with each result in the caller's domain, so it can call actions, for example to show progress |
-| `for x in pipeline` | The same as a loop. Leaving the loop cancels the rest |
-
-- Nothing runs before the end is called. The end fails with the errors of all stages, so `try` covers the chain, and a loop
-  is written `for x in try pipeline`.
-- The first error cancels the other items. What finished stages did is not undone. To go on after an error, a stage
-  handles it, or gives a `Result`.
-- A pipeline helps when stages have different limits, such as one disk and four cores. If every stage can run freely,
-  `parallel_map(x => b(a(x)))` is simpler.
+- An `Iterate` can be the source of a pipeline.
 
 ### Different work at the same time
 ```
-var! (user, orders) = parallel (try load_user(id), try load_orders(id))
 Page page = try race([() => try load(near), () => try load(far)])
 ```
-- `parallel (a, b)` runs each expression as a parallel task and gives a tuple. The first error cancels the others.
 - `race(works)` gives the result or error of the first one to finish and cancels the others. `first_success(works)` passes over
   errors, and fails with the last one if all fail. Both panic if the list is empty.
 - `retry(times: 3, wait: Duration.seconds(1), work)` tries again after an error. The last error leaves the call.
@@ -1055,7 +1065,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 
 ### Order of work on the new generics and tasks
 1. Generic entities and traits, and saving generic `data`. Most of the rest needs them.
-2. `parallel_map`, `parallel (...)` and pipelines.
+2. `parallel for` and `parallel_fold`.
 3. List functions, `Result`, joining functions and lazy sequences.
 4. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
 5. Actors, `race`, `Limit`, `broadcast` and what is left.
