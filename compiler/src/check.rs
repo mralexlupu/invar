@@ -634,12 +634,12 @@ impl<'a> Checker<'a> {
         }
         for (name, _, params) in &COLLECTIONS {
             let generics = params.iter().map(|(n, bound)| (n.to_string(), if *bound == Bound::Any { Vec::new() } else { vec![bound.clone()] })).collect();
-            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, public: true, kind: TypeKindInfo::Collection, foreign: None });
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, visibility: Visibility::External, kind: TypeKindInfo::Collection, foreign: None });
         }
         for (name, _, _) in &LAWS[1..] {
             let generics = ["T", "B"][..if *name == "Multiply" { 2 } else { 1 }].iter().map(|n| (n.to_string(), Vec::new())).collect();
             let kind = TypeKindInfo::Trait(functions(name).expect("in the prelude"));
-            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, public: true, kind, foreign: None });
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, visibility: Visibility::External, kind, foreign: None });
         }
         checker.names.types.extend(common_names().into_iter().map(|(name, id)| (name.to_string(), Some(id))));
         checker
@@ -1411,7 +1411,7 @@ impl<'a> Checker<'a> {
                 let Some(id) = self.type_id(name) else { return };
                 // Each is checked once, for a value that is only known to have the trait.
                 for function in functions.iter().filter(|f| f.body.is_some()) {
-                    let added = self.add_function(function, item.public, Some(self.whole_type(id)), None);
+                    let added = self.add_function(function, item.visibility, Some(self.whole_type(id)), None);
                     self.functions[added].outer = self.types[id].generics.clone();
                     self.defaults.insert(function.name.span, added);
                 }
