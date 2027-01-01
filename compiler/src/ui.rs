@@ -2,11 +2,14 @@
 //!
 //! The program runs on its own thread and describes the window as plain data. The other side draws it and
 //! sends back what the user does. The program answers each event with a new screen, and sends more of them when its tasks
-//! change something in between.
+//! change something in between. The side that draws never depends on a quick answer: until one comes, it shows what the user
+//! wrote and ticked on top of the last screen.
 
 use crate::tasks::Hub;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -204,14 +207,11 @@ pub(crate) struct Link {
 
 impl Link {
     pub fn send(&self, message: Message) {
-        let is_expected = matches!(message, Message::Show(_, true) | Message::Open(..));
         if let Some(to) = &self.to {
             // If nobody listens, `from` has ended too.
             let _ = to.send(message);
         }
-        if !is_expected {
-            wake(&self.waker);
-        }
+        wake(&self.waker);
     }
 }
 
@@ -256,6 +256,8 @@ pub struct Session {
     from: Receiver<Message>,
     waker: Waker,
     ended: bool,
+    /// What the program has not answered yet, oldest first.
+    unanswered: VecDeque<Event>,
 }
 
 /// What happened since the last look.
@@ -270,29 +272,79 @@ pub enum News {
 type Asked<'a> = &'a mut dyn FnMut(Ask) -> Result<Option<String>, String>;
 
 impl Session {
-    /// Passes on an event and waits for the new screen. Returns false once the program is done with the window.
-    /// `ask` answers questions that come up on the way.
+    /// Passes on an event and waits for the new screen, however long it takes. Returns false once the program is done with
+    /// the window. `ask` answers questions that come up on the way.
     pub fn send(&mut self, event: Event, ask: Asked) -> bool {
-        self.ended |= event == Event::Close || !self.to.send(Reply::Event(event));
-        while !self.ended {
-            match self.from.recv() {
+        self.pass_on(event);
+        while !self.ended && self.is_behind() {
+            self.wait(ask);
+        }
+        !self.ended
+    }
+
+    /// As `send`, but waits only this long, and not at all while the program is still busy with earlier events. After that
+    /// `poll` gives the new screen.
+    pub fn post(&mut self, event: Event, patience: Duration, ask: Asked) -> bool {
+        let until = Instant::now() + patience;
+        let was_behind = self.is_behind();
+        self.pass_on(event);
+        while !self.ended && !was_behind && self.is_behind() {
+            match self.from.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(message) => {
-                    let is_answer = matches!(message, Message::Show(_, true));
                     self.take(message, ask);
-                    if is_answer {
-                        return true;
-                    }
                 }
-                Err(_) => self.ended = true,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => self.ended = true,
             }
         }
-        false
+        !self.ended
+    }
+
+    /// Whether the program has yet to answer an event.
+    pub fn is_behind(&self) -> bool {
+        !self.unanswered.is_empty()
+    }
+
+    fn pass_on(&mut self, event: Event) {
+        self.ended |= event == Event::Close || !self.to.send(Reply::Event(event.clone()));
+        self.unanswered.push_back(event);
+        self.show_unanswered();
+    }
+
+    /// Shows what the user did since the screen was made, as the program will most likely show it too.
+    fn show_unanswered(&mut self) {
+        fn find(node: &mut Node, id: u64) -> Option<&mut Node> {
+            if node.id == id { Some(node) } else { node.children.iter_mut().find_map(|c| find(c, id)) }
+        }
+        if self.is_behind() {
+            // Every event closes the message.
+            self.screen.error = None;
+        }
+        for event in &self.unanswered {
+            match event {
+                Event::Write(id, text) => {
+                    if let Some(node) = find(&mut self.screen.root, *id) {
+                        node.text.clone_from(text);
+                    }
+                }
+                Event::Tick(id, on) => {
+                    if let Some(node) = find(&mut self.screen.root, *id) {
+                        node.on = *on;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn take(&mut self, message: Message, ask: Asked) -> News {
         match message {
-            Message::Show(screen, _) => {
+            Message::Show(screen, is_answer) => {
+                if is_answer {
+                    self.unanswered.pop_front();
+                }
                 self.screen = screen;
+                self.show_unanswered();
                 return News::Screen;
             }
             Message::Ask(question) => {
@@ -304,7 +356,7 @@ impl Session {
         if self.ended { News::End } else { News::None }
     }
 
-    /// Takes what the program sent on its own, without waiting.
+    /// Takes what the program has sent, without waiting.
     pub fn poll(&mut self, ask: Asked) -> News {
         let mut news = News::None;
         while !self.ended {
@@ -321,7 +373,7 @@ impl Session {
         News::End
     }
 
-    /// Waits for the next thing that the program sends on its own.
+    /// Waits for the next thing that the program sends.
     pub fn wait(&mut self, ask: Asked) -> News {
         while !self.ended {
             match self.from.recv() {
@@ -362,7 +414,7 @@ pub(crate) fn serve(Ends { to, mut from, waker }: Ends, frontend: &mut dyn Front
     while let Ok(message) = from.recv() {
         let reply = match message {
             Message::Open(title, screen) => {
-                let mut session = Session { screen, to: to.clone(), from, waker: waker.clone(), ended: false };
+                let mut session = Session { screen, to: to.clone(), from, waker: waker.clone(), ended: false, unanswered: VecDeque::new() };
                 let result = frontend.window(&title, &mut session);
                 *waker.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 from = session.from;

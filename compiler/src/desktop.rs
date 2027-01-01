@@ -27,6 +27,9 @@ const HEADING_SIZE: f32 = 21.0;
 const REFRESH: Duration = Duration::from_secs(60);
 /// The first time comes soon after an event, because by then a save may have failed.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How long a frame waits for the program, so that what is quick shows its result at once. This is more than the program
+/// gives a handler that waits for something. A program that computes for longer does not hold up the window.
+const PATIENCE: Duration = Duration::from_millis(100);
 
 /// Shows why a program stopped.
 pub fn show_problem(problem: &str) {
@@ -107,6 +110,8 @@ struct App<'s> {
     refreshed: Instant,
     /// How long to wait before the next refresh.
     pause: Duration,
+    /// How long to wait for the program after an event.
+    patience: Duration,
 }
 
 impl eframe::App for App<'_> {
@@ -120,7 +125,7 @@ impl eframe::App for App<'_> {
 
 impl<'s> App<'s> {
     fn new(session: &'s mut Session, ask: fn(Ask) -> Answer) -> Self {
-        App { session, ask, layout: Layout::default(), keyboard: Default::default(), composing: None, laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH }
+        App { session, ask, layout: Layout::default(), keyboard: Default::default(), composing: None, laid_out: None, is_sized: false, refreshed: Instant::now(), pause: REFRESH, patience: PATIENCE }
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -178,12 +183,14 @@ impl<'s> App<'s> {
                     events.push(Event::Refresh);
                 }
             }
+            // The answer wakes the window.
+            None if self.session.is_behind() => {}
             None if self.refreshed.elapsed() >= self.pause => events.push(Event::Refresh),
             None => ctx.request_repaint_after(self.pause.saturating_sub(self.refreshed.elapsed())),
         }
         for event in events {
             self.pause = if event == Event::Refresh { REFRESH } else { SETTLE };
-            if !self.session.send(event, &mut |question| ask(question)) {
+            if !self.session.post(event, self.patience, &mut |question| ask(question)) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }

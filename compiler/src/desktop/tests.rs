@@ -25,7 +25,9 @@ impl<F: FnMut(&mut Robot)> Frontend for Lab<F> {
         let ctx = Context::default();
         ctx.enable_accesskit();
         set_style(&ctx);
-        let app = App::new(session, |_| Ok(None));
+        let mut app = App::new(session, |_| Ok(None));
+        // Slow computers must not change what the tests see.
+        app.patience = Duration::from_secs(60);
         let mut robot = Robot { ctx, app, size: vec2(900.0, 640.0), time: 0.0, spoken: Vec::new(), rest: Duration::ZERO, cursor: None, copied: None };
         robot.wait();
         (self.0)(&mut robot);
@@ -644,4 +646,62 @@ fn cut_copy_and_paste() {
         robot.wait();
         robot.node("[\"new\"]");
     });
+}
+
+/// Draws until the program has answered everything.
+fn catch_up(robot: &mut Robot) {
+    let begun = Instant::now();
+    while robot.app.session.is_behind() {
+        assert!(begun.elapsed() < Duration::from_secs(60), "the program never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        robot.frame(Vec::new());
+    }
+    robot.wait();
+}
+
+/// Output that holds up the whole program until the test lets it go on.
+struct Gate(std::sync::mpsc::Receiver<()>);
+
+impl std::io::Write for Gate {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // It also goes on if the test has failed.
+        let _ = self.0.recv();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_busy_program_does_not_hold_up_the_window() {
+    let source = "entity S {\n Int n\n String name\n Bool big\n func work() {\n print(\"working\")\n n += 1\n }\n view {\n Button(\"Work\", work)\n TextField(bind: name, hint: \"Name\")\n Checkbox(\"big\", bind: big)\n Text(\"{n}/{name}/{big}\")\n }\n}\ntry ui.run(\"S\", S())";
+    let (open, gate) = std::sync::mpsc::channel();
+    let mut open = Some(open);
+    let script = |robot: &mut Robot| {
+        let open = open.take().unwrap();
+        robot.app.patience = Duration::from_millis(1);
+        robot.click("Work");
+        assert!(robot.app.session.is_behind());
+        // There is nothing to draw until the program answers.
+        robot.time += 10.0;
+        robot.wait();
+        assert!(robot.rest > Duration::from_secs(1), "{:?}", robot.rest);
+        robot.click("Name");
+        robot.type_text("abc");
+        robot.key(egui::Key::Backspace);
+        robot.click("big");
+        // The window shows what the user did, and the program knows nothing of it yet.
+        assert_eq!(robot.node("Name").text, "ab");
+        assert!(robot.node("big").on);
+        robot.node("0//false");
+        drop(open);
+        catch_up(robot);
+        robot.node("1/ab/true");
+        assert_eq!(robot.node("Name").text, "ab");
+    };
+    match invar::run(source, vec!["test".into()], &mut Gate(gate), &mut Lab(script)) {
+        Ok(problem) => assert_eq!(problem, None),
+        Err(report) => panic!("did not run: {:?} {:?}", report.errors, report.skipped),
+    }
 }

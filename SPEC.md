@@ -836,8 +836,12 @@ Saved[] saved = try photos.pipeline()
 - `ui.today` is the current date as UI state; views re-run when it changes. Only a view may read it and still be pure.
 - `ui.run` returns when the window closes. One window can be open at a time. `ui.ask_save_path(name)` and
   `ui.ask_open_path()` show the system's dialogs and give `none` if the user cancels. All of these fail with `UiError`.
-- The UI is one domain. Handlers are tasks in it, so waiting on a file does not freeze the window. Heavy computation
-  does, and belongs in `spawn`. A user can click again while the handler of the first click still waits.
+- The window is drawn on a thread of its own, apart from the program, so no code of a program can freeze it. While the
+  program is busy, the window still scrolls, changes size and shows what the user types and ticks. The program gets all of
+  that in order once it can.
+- The UI's entities, views and handlers are one domain. Handlers are tasks in it, so others go on while one waits on a file.
+  Heavy computation holds up their results, though not the window, and belongs in `spawn`. A user can click again while the
+  handler of the first click still waits.
 - `ui.start(f)` starts a UI task that is cancelled when the window closes. It works only while a window is open. An error
   that leaves the task is shown in the window, like one from a handler.
 - `ui.run` returns once the handlers that still run are done, so closing the window does not cut off a save. If one of
