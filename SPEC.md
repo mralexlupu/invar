@@ -523,6 +523,31 @@ scope s {
   a variable outside its scope.
 - A type of your own that is named `Actor` takes the place of this one.
 
+### Limits, broadcasts and shared maps
+```
+var! limit = Limit(4)
+var! news = broadcast<String>(capacity: 16)
+var! visits = SharedMap<String, Int>()
+
+parallel for page in pages {
+    String text = try limit.run(() => try load(page))
+    visits.update(page, old => (old ?? 0) + 1)
+    news.send(text)
+}
+```
+- All three are sendable and can be fields and parameters, as `Limit`, `Broadcast<T>` and `SharedMap<K, V>`. They cannot be
+  saved. Types of your own with these names take their place.
+- `limit.run(work)` waits until fewer than that many others are inside, runs `work` in the same domain and gives its result.
+  Errors of `work` leave the call. A task that is inside and goes in again can wait for itself.
+- A broadcast gives every value to each receiver that was made before, with `news.receiver()`. All receivers get the values in
+  the same order.
+  - `send` waits while the slowest receiver has no room. A receiver that is gone does not count.
+  - It ends with `news.close()`, or when nothing refers to it any more. Receivers still get what is waiting for them.
+- In a shared map, `get`, `set`, `remove` and `update(key, change)` each happen as a whole.
+  - `change` gets the old value or `none`. Until it is done, others who want to change this key wait, and `get` gives the old
+    value. If it fails, the value stays as it was. Other keys can be changed meanwhile, also by `change`.
+  - `to_map()` gives a `Map` of one moment, and `length()` the number of keys.
+
 ### Pipelines
 ```
 Saved[] saved = try photos.pipeline()
@@ -816,18 +841,11 @@ T twice<T: Number>(T x) => x + x
 ### Different work at the same time
 - `retry(times: 3, wait: Duration.seconds(1), work)` tries again after an error. The last error leaves the call.
 - `every(Duration.minutes(5), work)` repeats until its task is cancelled or `work` fails. Runs never overlap.
-- `var! limit = Limit(4)` lets at most four tasks at a time into `limit.run(work)`; others wait. A `Limit` is sendable.
 - `s.spawn(work, priority: .Low)` runs only while no task of normal priority is waiting for a processor core.
 
 ### More channels
-- `var! news = broadcast<Int>(capacity: 16)` makes a channel where each receiver gets every value sent after it joined.
-  `news.receiver()` joins and `news.send(x)` sends. The sender waits for the slowest receiver.
 - `receiver.debounce(Duration.millis(300))` gives a receiver of only those values that are followed by a pause of that length.
   `receiver.throttle(d)` lets at most one value through in that time and drops the others.
-
-### Shared maps
-- `SharedMap<K, V>()` is a map that tasks change together. `get`, `set`, `remove` and `update(key, change)` each happen as a whole,
-  and tasks that use different keys rarely wait for each other. `to_map()` gives a `Map` of one moment.
 
 ### How tasks run
 - A task that waits still keeps a thread of the system. Later it gives its thread to others, so that a program can have
@@ -1060,7 +1078,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 ### Order of work on the new generics and tasks
 1. `Order`, `Result`, joining functions and lazy sequences.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-3. `Limit`, `broadcast`, `SharedMap` and what is left.
+3. `Duration`, and then `retry`, `every`, `within`, `debounce` and `throttle`.
 
 ## 15. Open questions
 None at the moment.

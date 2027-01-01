@@ -18,7 +18,7 @@ use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
 use crate::sources::Sources;
-use crate::types::{fill_errors, Known, SIZED, Ty};
+use crate::types::{fill_errors, Known, SIZED, SharedKind, Ty};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1402,6 +1402,11 @@ impl<'a> Checker<'a> {
         if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
         }
+        if let Some(kind) = SharedKind::named(name)
+            && !self.names.types.contains_key(name)
+        {
+            return self.shared_type(kind, args, span);
+        }
         // A program may have an `Actor` of its own, such as one in a film.
         if name == "Actor" && !self.names.types.contains_key(name) {
             return self.actor_type(args, span);
@@ -1585,7 +1590,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Actor(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Actor(_) | Ty::Shared(..) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -3334,7 +3339,7 @@ impl<'a> Checker<'a> {
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
                         if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_) | Ty::File | Ty::Range) {
                             self.error(value.span, message);
-                        } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Actor(_) | Ty::Atomic) {
+                        } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Actor(_) | Ty::Shared(..) | Ty::Atomic) {
                             self.error_help(value.span, message, "read its value with `.get()`");
                         } else if *ty.present() == Ty::Bytes {
                             self.error_help(value.span, message, "write `.hex()` or `.length`");
@@ -4228,6 +4233,11 @@ impl<'a> Checker<'a> {
                 known.insert("E".into(), Ty::Errors(fails.clone()));
                 "Pipeline"
             }
+            Ty::Shared(kind, types) => {
+                let names: &[&str] = if *kind == SharedKind::SharedMap { &["K", "V"] } else { &["T"] };
+                known.extend(names.iter().map(|n| n.to_string()).zip(types.iter().cloned()));
+                kind.name()
+            }
             Ty::Bytes => "Bytes",
             Ty::Atomic => "Atomic",
             Ty::File => "File",
@@ -4557,6 +4567,11 @@ impl<'a> Checker<'a> {
         match &function.kind {
             ExprKind::Name(name) if self.local(name).is_none() => {
                 let older = self.older_type(name, types, expected);
+                if let Some(kind @ (SharedKind::Limit | SharedKind::SharedMap)) = SharedKind::named(name)
+                    && !self.names.types.contains_key(name)
+                {
+                    return (self.make_shared_kind(kind, types, args, span, expected), false);
+                }
                 if older.is_some() || self.names.types.contains_key(name) || self.is_builtin_type(name) {
                     if name == "Buffer" {
                         return (self.make_buffer(types, args, span, expected), false);
@@ -5020,8 +5035,8 @@ impl<'a> Checker<'a> {
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
             };
-            // What an actor gives is only passed on.
-            let may_be_none = signature.passes_errors && signature.name == "ask";
+            // What the work for an actor or a limit gives is only passed on.
+            let may_be_none = signature.passes_errors && matches!(signature.name.as_str(), "ask" | "run");
             if ty.is_optional() && !may_be_none {
                 self.error_help(span, format!("`{name}` of `{}` would be `{}`, but type parameters cannot be optional", signature.name, self.show(&ty)), "remove missing values first, with `filter` or `??`");
                 known.insert(name.clone(), Ty::Unknown);
@@ -5251,6 +5266,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
         Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
         Ty::Actor(t) => format!("Actor<{}>", write_type(t, name)),
+        Ty::Shared(kind, ts) if ts.is_empty() => kind.name().into(),
+        Ty::Shared(kind, ts) => format!("{}<{}>", kind.name(), list(ts, ", ")),
         Ty::Atomic => "Atomic".into(),
         Ty::File => "File".into(),
         Ty::Range => "range".into(),
@@ -5308,6 +5325,7 @@ fn library_group(ty: &Ty) -> &'static str {
         Ty::Receiver(_) => "Receiver",
         Ty::Mutex(_) => "Mutex",
         Ty::Actor(_) => "Actor",
+        Ty::Shared(kind, _) => kind.name(),
         Ty::Atomic => "Atomic",
         Ty::File => "File",
         _ => "",
@@ -5356,6 +5374,7 @@ pub(crate) fn overlap(a: &Ty, b: &Ty) -> bool {
         (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Actor(a), Ty::Actor(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => overlap(a, b),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => overlap(a, c) && overlap(b, d),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
+        (Ty::Shared(i, a), Ty::Shared(j, b)) => i == j && all(a, b),
         (Ty::Generic(i, a), Ty::Generic(j, b)) | (Ty::Id(i, a), Ty::Id(j, b)) => i == j && all(a, b),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => all(a, b) && overlap(ra, rb),
         _ => a == b,
@@ -5451,6 +5470,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
             unify(a, c, known, name);
             unify(b, d, known, name);
         }
+        (Ty::Shared(a, x), Ty::Shared(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Generic(a, x), Ty::Generic(b, y)) | (Ty::Id(a, x), Ty::Id(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => {

@@ -941,3 +941,53 @@ fn mistakes_with_actors_and_races_are_found() {
         rejects(&format!("{WORK}{STOCK}{source}"), expected);
     }
 }
+
+#[test]
+fn limits_broadcasts_and_shared_maps_work() {
+    for (source, expected) in [
+        ("var! l = Limit(2)\nvar! now = Atomic(0)\nvar! most = Mutex(0)\nparallel(at_once: 8) for _i in 1..=40 { l.run(() => { var! n = now.next()\n most.update(m => if n > m { n } else { m })\n busy(2)\n now.add(-1) }) }\nprint(\"{most.get() <= 2} {now.get()}\")", "true 0"),
+        ("var! l = Limit(1)\nprint(\"{l.run(() => 5)} {l.run(() => [1].first) ?? 0}\")", "5 1"),
+        ("var! l = Limit(1)\nfor n in [3, 3, 1] { print(\"{l.run(() => try load(n)) catch e { -e.n }}\") }", "-3\n-3\n1"),
+        ("Int f(Limit l, Int n) => l.run(() => n)\nprint(\"{f(Limit(3), 4)}\")", "4"),
+        ("entity C() { Int n\n action add() { n += 1 } }\nC! c = C()\nLimit(1).run(() => { c.add() catch return })\nprint(\"{c.n}\")", "1"),
+        ("data Limit(Int a)\nprint(\"{Limit(4).a}\")", "4"),
+        ("var! news = broadcast<Int>(capacity: 4)\nscope s { var! tasks = [1, 2, 3].map(k => { var! r = news.receiver()\n return s.spawn(() => { var sum = 0\n for x in r { sum += x * k }\n return sum }) })\n for i in 1..=10 { news.send(i) }\n news.close()\n print(\"{tasks.map(t => t.join())}\") }", "[55, 110, 165]"),
+        ("var! news = broadcast<Int>(capacity: 4)\nvar! a = news.receiver()\nnews.send(1)\nvar! b = news.receiver()\nnews.send(2)\nnews.close()\nprint(\"{a.receive() ?? 0}{a.receive() ?? 0}{a.receive() ?? 0} {b.receive() ?? 0}{b.receive() ?? 0} {news.receiver().receive() ?? -1}\")", "120 20 -1"),
+        ("var! news = broadcast<Int>(capacity: 1)\nvoid once(Broadcast<Int> n) { var! r = n.receiver()\n n.send(1)\n print(\"{r.receive() ?? 0}\") }\nonce(news)\nfor i in 1..=5 { news.send(i) }\nprint(\"sent\")", "1\nsent"),
+        ("var! news = broadcast<Int>(capacity: 2)\nvar! a = news.receiver()\nvar! b = news.receiver()\nscope s { var! x = s.spawn(() => { Int[] l = []\n for v in a { l += [v] }\n return l })\n var! y = s.spawn(() => { Int[] l = []\n for v in b { l += [v] }\n return l })\n parallel for i in 1..=60 { news.send(i) }\n news.close()\n print(\"{x.join() == y.join()} {x.join().length}\") }", "true 60"),
+        ("Receiver<Int> go() { var! n = broadcast<Int>(capacity: 2)\n var! r = n.receiver()\n n.send(8)\n return r }\nfor x in go() { print(\"{x}\") }", "8"),
+        ("var! m = SharedMap<String, Int>()\nm.set(\"b\", 1)\nm.set(\"a\", 2)\nm.set(\"b\", 3)\nprint(\"{m.get(\"b\") ?? 0} {m.get(\"x\") ?? 0} {m.length()} {m.to_map()}\")\nm.remove(\"b\")\nm.remove(\"zz\")\nprint(\"{m.to_map()}\")", "3 0 2 [\"b\": 3, \"a\": 2]\n[\"a\": 2]"),
+        ("SharedMap<Int, Int> m = SharedMap()\nparallel(at_once: 8) for i in 0..<400 { m.update(i % 4, old => { busy(1)\n return (old ?? 0) + 1 }) }\nprint(\"{m.to_map().values()}\")", "[100, 100, 100, 100]"),
+        ("var! m = SharedMap<String, Int>()\nm.set(\"a\", 1)\nm.update(\"a\", o => try load((o ?? 0) + 2)) catch e { print(\"bad {e.n}\") }\nm.update(\"a\", o => try load((o ?? 0) + 1)) catch _e { print(\"no\") }\nprint(\"{m.get(\"a\") ?? 0}\")", "bad 3\n2"),
+        ("var! m = SharedMap<String, Int>()\nm.update(\"a\", _o => { m.set(\"b\", 5)\n return m.get(\"b\") ?? 0 })\nprint(\"{m.to_map()}\")", "[\"b\": 5, \"a\": 5]"),
+        ("Int f(SharedMap<String, Int[]> m) { m.update(\"a\", o => (o ?? []) + [1])\n return m.get(\"a\")?.length ?? 0 }\nvar! m = SharedMap<String, Int[]>()\nprint(\"{f(m)}{f(m)}\")", "12"),
+        ("var! m = SharedMap<Int, sendable () => Int>()\nfor i in [1, 2] { m.set(i, () => i * 10) }\nvar! f = m.get(2) ?? return\nprint(\"{f()} {m.to_map().length}\")", "20 2"),
+        ("data P(Int x, String n)\nvar! m = SharedMap<P, P[]>()\nm.set(P(1, \"a\"), [P(2, \"b\")])\nprint(\"{m.get(P(1, \"a\"))?.length ?? 0}\")", "1"),
+    ] {
+        prints(&format!("{WORK}{source}"), expected);
+    }
+    for (source, expected) in [
+        ("var! m = SharedMap<String, Int>()\nm.update(\"a\", _o => { m.set(\"a\", 5)\n return 1 })", "this key is already being changed"),
+        ("print(\"{Limit(0).run(() => 1)}\")", "a limit is at least 1"),
+        ("var! l = Limit(1)\nprint(\"{l.run(() => l.run(() => 1))}\")", "every task is waiting for another one"),
+        ("var! n = broadcast<Int>(capacity: 1)\nn.close()\nn.send(1)", "this broadcast is closed"),
+        ("var! n = broadcast<Int>(capacity: 1)\nvar! r = n.receiver()\nn.send(1)\nn.send(2)\nprint(\"{r.receive() ?? 0}\")", "every task is waiting for another one"),
+        ("var! n = broadcast<Int>(capacity: 0)\nn.send(1)", "the capacity of a broadcast"),
+    ] {
+        stops(&format!("{WORK}{source}"), expected);
+    }
+    for (source, expected) in [
+        ("var! m = SharedMap<Float, Int>()\nm.set(1.0, 1)", "`Float` cannot be a key"),
+        ("entity C() { Int n }\nvar! m = SharedMap<Int, C>()\nm.set(1, C())", "`C` cannot go to a parallel task"),
+        ("var! m = SharedMap()\nprint(\"{m.length()}\")", "the type `K` of `SharedMap` is not clear"),
+        ("void f(SharedMap<Int> _m) { }", "`SharedMap` takes 2 types"),
+        ("var! l = Limit()\nprint(\"{l.run(() => 1)}\")", "still needs `Int at_once`"),
+        ("print(\"{Limit(1).run(() => try load(1))}\")", "write `try`"),
+        ("entity C() { Int n }\nvar! b = broadcast<C>(capacity: 1)\nb.send(C())", "`C` is an entity"),
+        ("var! b = broadcast<Int>(capacity: 1)\nb.send(\"a\")", "expected `Int`"),
+        ("pure Int f(SharedMap<Int, Int> m) => m.get(1) ?? 0", "must be pure"),
+        ("store S { Limit l = Limit(1) }\n_ = S.open(\"x\") catch return", "cannot be saved"),
+    ] {
+        rejects(&format!("{WORK}{source}"), expected);
+    }
+}

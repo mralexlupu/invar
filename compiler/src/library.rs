@@ -44,6 +44,7 @@ impl<'a> Machine<'a, '_> {
                 ("walk", Value::Str(folder), _) => self.walk(&folder),
                 ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Arc::from(&sha2::Sha256::digest(&*bytes)[..]))),
                 ("race" | "first_success", Value::List(works), _) => self.race(&works, name == "race", span),
+                ("broadcast", Value::Int(capacity), _) => self.make_broadcast(capacity, span),
                 ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
                 ("write_text", Value::Str(path), Value::Str(text)) => match self.blocking({
                     let (path, text) = (path.to_string(), text.to_string());
@@ -80,6 +81,7 @@ impl<'a> Machine<'a, '_> {
                 Ok(Value::Void)
             }
             (_, Value::Buffer(buffer)) => call_buffer(&buffer, name, first, second, span),
+            (_, Value::Shared(shared)) => self.call_shared(&shared, name, first, second, span),
             (_, Value::Actor(actor)) => self.call_actor(&actor, name, first, span),
             (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),
             (_, Value::Atomic(number)) => call_atomic(&number, name, &first, &second, span),

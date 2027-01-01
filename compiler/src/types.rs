@@ -1,5 +1,26 @@
 //! What a type is once names have been looked up.
 
+/// The name of a kind of value that tasks share, which is also its group in the library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SharedKind {
+    Limit,
+    Broadcast,
+    SharedMap,
+}
+
+impl SharedKind {
+    pub fn named(name: &str) -> Option<Self> {
+        [SharedKind::Limit, SharedKind::Broadcast, SharedKind::SharedMap].into_iter().find(|k| k.name() == name)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            SharedKind::Limit => "Limit",
+            SharedKind::Broadcast => "Broadcast",
+            SharedKind::SharedMap => "SharedMap",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int,
@@ -27,6 +48,8 @@ pub enum Ty {
     Mutex(Box<Ty>),
     /// What tasks have of an entity that lives in a domain of its own.
     Actor(Box<Ty>),
+    /// `Limit`, `Broadcast<T>` or `SharedMap<K, V>`
+    Shared(SharedKind, Vec<Ty>),
     /// A shared `Int`.
     Atomic,
     /// An open file.
@@ -123,7 +146,7 @@ impl Ty {
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) | Ty::Actor(a) => a.any(test),
             Ty::Task(a, fails) | Ty::Pipeline(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
-            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => all.iter().any(|t| t.any(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) => all.iter().any(|t| t.any(test)),
             // It holds only a number, so the types in it do not matter unless they are still open.
             Ty::Id(_, all) => {
                 let mut open: &mut dyn FnMut(&Ty) -> bool = &mut |t| matches!(t, Ty::Param(_) | Ty::Unknown) && test(t);
@@ -142,7 +165,7 @@ impl Ty {
             Ty::Func { .. } | Ty::Actor(_) => test(self),
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => test(self) || a.any_held(test),
             Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
-            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
             _ => self.any(test),
         }
     }
@@ -163,6 +186,7 @@ impl Ty {
             Ty::Receiver(a) => Ty::Receiver(go(a)),
             Ty::Mutex(a) => Ty::Mutex(go(a)),
             Ty::Actor(a) => Ty::Actor(go(a)),
+            Ty::Shared(kind, ts) => Ty::Shared(*kind, all(ts)),
             Ty::Task(a, errors) => Ty::Task(go(a), fails(errors)),
             Ty::Pipeline(a, errors) => Ty::Pipeline(go(a), fails(errors)),
             Ty::Optional(a) => a.fill(known).optional(),

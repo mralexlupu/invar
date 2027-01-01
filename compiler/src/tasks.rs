@@ -580,6 +580,14 @@ impl<'a> SenderEnd<'a> {
         }
         Some(true)
     }
+    pub fn has_receivers(&self) -> bool {
+        locked(&self.0.inner).has_receivers
+    }
+    /// Whether a sender has to wait.
+    pub fn is_full(&self) -> bool {
+        let line = locked(&self.0.inner);
+        line.has_receivers && line.waiting.len() >= self.0.capacity
+    }
     pub fn close(&self) {
         self.0.hub.update(|| locked(&self.0.inner).closed = true);
     }

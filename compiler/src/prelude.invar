@@ -24,6 +24,7 @@ trait Global {
     // `make` gets the place of each element, from 0.
     X[] generate<X>(Int count, (Int) => X make)
     @io (Sender<X>, Receiver<X>) channel<X>(Int capacity)
+    @io Broadcast<X> broadcast<X>(Int capacity)
     // The result or error of the first one to finish. The checker works out its type and the errors.
     @io @called X race<X>((() => X)[] works)
     // The first result. If all fail, the error of the last one in the list.
@@ -139,6 +140,31 @@ trait Mutex {
     @io void update((T) => T change)
     // The same, and gives the second value of the pair.
     @io R update_with<R>((T) => (T, R) change)
+}
+
+trait Limit {
+    // Waits until there is room, and runs `work` in the same domain.
+    @io @called R run<R>(() => R work)
+}
+
+// T is the type of the values. Each receiver gets all that are sent after it was made.
+trait Broadcast {
+    @io Receiver<T> receiver()
+    // Waits while the slowest receiver has no room.
+    @io void send(T value)
+    @io void close()
+}
+
+// K is the key type and V the value type. While a key is being changed, others who want to change it wait.
+trait SharedMap {
+    @io Int length()
+    @io V? get(K key)
+    @io void set(K key, V value)
+    @io void remove(K key)
+    // `change` gets the old value or `none`. If it fails, the value stays as it was.
+    @io @called void update(K key, (V?) => V change)
+    // All entries of one moment, in the order in which the keys were added.
+    @io Map<K, V> to_map()
 }
 
 // T is the entity, which never leaves the domain of the actor.

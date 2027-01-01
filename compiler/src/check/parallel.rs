@@ -135,6 +135,51 @@ impl Checker<'_> {
         {
             self.must_be_sendable(item, "this cannot go through a channel", span);
         }
+        if let Ty::Shared(SharedKind::Broadcast, parts) = made {
+            self.must_be_sendable(&parts[0], "this cannot be sent to other tasks", span);
+        }
+    }
+
+    /// `Limit`, `Broadcast<T>` or `SharedMap<K, V>`
+    pub(super) fn shared_type(&mut self, kind: SharedKind, args: &[Type], span: Span) -> Ty {
+        let (count, example) = match kind {
+            SharedKind::Limit => (0, "Limit"),
+            SharedKind::Broadcast => (1, "Broadcast<Int>"),
+            SharedKind::SharedMap => (2, "SharedMap<String, Int>"),
+        };
+        if args.len() != count {
+            self.error_help(span, format!("`{}` takes {}", kind.name(), super::count(count, "type")), format!("write something like `{example}`"));
+            return Ty::Unknown;
+        }
+        let mut types = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            let ty = self.element(arg, &format!("a `{}`", kind.name()));
+            // Nobody can make one for a type parameter that may be anything, so there it does no harm.
+            if !matches!(ty, Ty::Param(_)) {
+                self.must_be_sendable(&ty, &format!("this cannot be in a `{}`", kind.name()), arg.span);
+            }
+            if i == 0 && kind == SharedKind::SharedMap && !self.satisfies(&ty, &Bound::Hash) {
+                let message = format!("`{}` cannot be the key of a map", self.show(&ty));
+                self.error(arg.span, message);
+            }
+            types.push(ty);
+        }
+        Ty::Shared(kind, types)
+    }
+
+    /// `Limit(4)` or `SharedMap<String, Int>()`
+    pub(super) fn make_shared_kind(&mut self, kind: SharedKind, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let is_limit = kind == SharedKind::Limit;
+        let param = |name: &str| Ty::Param(name.into());
+        let signature = Signature {
+            name: kind.name().into(),
+            generics: if is_limit { Vec::new() } else { vec![("K".into(), vec![Bound::Hash, Bound::Sendable]), ("V".into(), vec![Bound::Sendable])] },
+            params: if is_limit { vec![ParamInfo { name: "at_once".into(), ty: Ty::Int, has_default: false }] } else { Vec::new() },
+            result: Ty::Shared(kind, if is_limit { Vec::new() } else { vec![param("K"), param("V")] }),
+            fails: Vec::new(),
+            passes_errors: false,
+        };
+        self.call(signature, Known::new(), types, args, span, expected)
     }
 
     pub(super) fn scope(&mut self, name: &Name, body: &Block) {
