@@ -2,6 +2,7 @@
 
 use invar::diag::Diag;
 use invar::ui::{Ask, Event, Frontend, News, NoWindows, Node, Session};
+use std::time::Duration;
 
 /// Someone who uses the window by following a script.
 struct User<'s> {
@@ -745,4 +746,21 @@ fn a_cancelled_task_closes_its_window() {
     let (out, problem) = run(source, &mut Two(&mut script, &mut count));
     assert_eq!((out.as_str(), problem), ("after\n", None));
     assert!((1..=2).contains(&count));
+}
+
+#[test]
+fn later_answers_keep_what_was_typed_since() {
+    let source = "entity S {\n String name\n view {\n TextField(bind: name, hint: \"Name\")\n Text(\"[{name}]\")\n }\n}\ntry ui.run(\"S\", S())";
+    with(source, |user| {
+        let field = user.find("Name").id;
+        for text in ["a", "ab", "abc"] {
+            assert!(user.session.post(Event::Write(field, text.into()), Duration::ZERO, &mut |_| Ok(None)));
+            assert_eq!(user.find("Name").text, text);
+        }
+        while user.session.is_behind() {
+            assert_eq!(user.session.wait(&mut |_| Ok(None)), News::Screen);
+            assert_eq!(user.find("Name").text, "abc");
+        }
+        user.sees(r#"Column (TextField "abc", Text "[abc]")"#);
+    });
 }
