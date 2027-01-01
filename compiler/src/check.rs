@@ -33,8 +33,55 @@ const COMBINE: usize = ORDER + 1;
 pub(crate) const RESULT: usize = ORDER + 2;
 pub(crate) const ITERATE: usize = ORDER + 3;
 
+pub(crate) const HASH_MAP: usize = ORDER + 4;
+pub(crate) const HASH_SET: usize = ORDER + 5;
+pub(crate) const SORTED_MAP: usize = ORDER + 6;
+pub(crate) const SORTED_SET: usize = ORDER + 7;
+pub(crate) const DEQUE: usize = ORDER + 8;
+pub(crate) const PRIORITY_QUEUE: usize = ORDER + 9;
+
+/// The name of a collection, its place, and its type parameters.
+type CollectionInfo = (&'static str, usize, &'static [(&'static str, Bound)]);
+
+/// The library's collections, in the order of their places.
+pub(crate) const COLLECTIONS: [CollectionInfo; 6] = [
+    ("HashMap", HASH_MAP, &[("K", Bound::Hash), ("V", Bound::Any)]),
+    ("HashSet", HASH_SET, &[("T", Bound::Hash)]),
+    ("SortedMap", SORTED_MAP, &[("K", Bound::Ord), ("V", Bound::Any)]),
+    ("SortedSet", SORTED_SET, &[("T", Bound::Ord)]),
+    ("Deque", DEQUE, &[("T", Bound::Any)]),
+    ("PriorityQueue", PRIORITY_QUEUE, &[("T", Bound::Ord)]),
+];
+
+/// The name of a collection, which is also its group in the library.
+pub(crate) fn collection_name(id: usize) -> Option<&'static str> {
+    COLLECTIONS.iter().find(|(_, at, _)| *at == id).map(|(name, ..)| *name)
+}
+
+/// The types of the keys and values of something that maps one to the other.
+fn map_parts(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::Map(key, value) => Some(((**key).clone(), (**value).clone())),
+        Ty::Generic(HASH_MAP | SORTED_MAP, args) => Some((args[0].clone(), args[1].clone())),
+        _ => None,
+    }
+}
+
+/// The type of the elements of a set, or of another collection that a list literal can make.
+fn collected(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Set(element) => Some((**element).clone()),
+        Ty::Generic(HASH_SET | SORTED_SET | DEQUE | PRIORITY_QUEUE, args) => Some(args[0].clone()),
+        _ => None,
+    }
+}
+
 /// Built-in types whose names a program can use for its own.
-const COMMON_NAMES: [(&str, usize); 3] = [("Order", ORDER), ("Result", RESULT), ("Iterate", ITERATE)];
+fn common_names() -> Vec<(&'static str, usize)> {
+    let mut out = vec![("Order", ORDER), ("Result", RESULT), ("Iterate", ITERATE)];
+    out.extend(COLLECTIONS.iter().map(|(name, id, _)| (*name, *id)));
+    out
+}
 
 const ONE_TYPE: &str = "several errors with `|` go in a `Result`, or where a type parameter follows `fails`";
 
@@ -174,6 +221,8 @@ pub(crate) enum Bound {
     Sendable,
     /// Follows `fails`, so it stands for errors. Nobody writes this one.
     Error,
+    /// Everything. It only fills a place.
+    Any,
     /// A trait, and what its type parameters stand for.
     Trait(usize, Vec<Ty>),
 }
@@ -238,6 +287,8 @@ pub(crate) enum TypeKindInfo<'a> {
     Enum(Vec<(String, Vec<ParamInfo>)>),
     Distinct(Ty),
     Trait(&'a [Function]),
+    /// A collection of the library, which has no fields of its own.
+    Collection,
     Entity(EntityInfo),
 }
 
@@ -543,7 +594,11 @@ impl<'a> Checker<'a> {
         ] {
             checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, public: true, kind, foreign: None });
         }
-        checker.names.types.extend(COMMON_NAMES.map(|(name, id)| (name.to_string(), Some(id))));
+        for (name, _, params) in &COLLECTIONS {
+            let generics = params.iter().map(|(n, bound)| (n.to_string(), if *bound == Bound::Any { Vec::new() } else { vec![bound.clone()] })).collect();
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, public: true, kind: TypeKindInfo::Collection, foreign: None });
+        }
+        checker.names.types.extend(common_names().into_iter().map(|(name, id)| (name.to_string(), Some(id))));
         checker
     }
 
@@ -928,6 +983,7 @@ impl<'a> Checker<'a> {
             TypeKindInfo::Data(fields) => fields.iter().map(|f| &f.ty).collect(),
             TypeKindInfo::Enum(all) => all.iter().flat_map(|(_, fields)| fields.iter().map(|f| &f.ty)).collect(),
             TypeKindInfo::Distinct(base) => vec![base],
+            TypeKindInfo::Collection => return ty.args().to_vec(),
             TypeKindInfo::Trait(_) | TypeKindInfo::Entity(_) => Vec::new(),
         };
         let known = self.types[id].known(ty.args());
@@ -1192,6 +1248,10 @@ impl<'a> Checker<'a> {
                     self.error(written.span, message);
                 }
             }
+        }
+        if let (Some((_, span)), Some(HASH_MAP | HASH_SET)) = (attached.traits.first(), ty.id()) {
+            let other = if ty.id() == Some(HASH_MAP) { "Map" } else { "Set" };
+            self.errors.push(Diag::new(*span, format!("a running program does not tell `{}` from a `{other}`", self.show(&ty))).help(format!("give the trait to `{other}`")));
         }
         for (i, (added, span)) in attached.traits.iter().enumerate() {
             let same = |(t, _): &&(Ty, Span)| matches!(t, Ty::Generic(..)) && t.id() == added.id();
@@ -1659,6 +1719,7 @@ impl<'a> Checker<'a> {
         }
         match bound {
             Bound::Trait(id, args) => self.trait_of(ty, *id).is_some_and(|found| found == *args || found.iter().chain(args).any(Ty::is_unknown)),
+            Bound::Any => true,
             Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => match ty {
@@ -2103,7 +2164,7 @@ impl<'a> Checker<'a> {
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
             // The library means its own `Order`, even if the program has another.
-            let own = COMMON_NAMES.map(|(name, id)| (name, self.names.types.insert(name.into(), Some(id))));
+            let own: Vec<_> = common_names().into_iter().map(|(name, id)| (name, self.names.types.insert(name.into(), Some(id)))).collect();
             let written = self.written.len();
             let signature = self.bare_signature_inner(function, true);
             self.written.truncate(written);
@@ -2727,6 +2788,12 @@ impl<'a> Checker<'a> {
                 }
                 (**element).clone()
             }
+            Ty::Generic(HASH_SET | SORTED_SET | DEQUE | PRIORITY_QUEUE, args) => {
+                if variable {
+                    self.error_help(pattern.span, format!("the elements of `{}` cannot be changed in place", self.show(&ty)), "remove the `var`, and build a new one");
+                }
+                args[0].clone()
+            }
             Ty::Range => {
                 if variable {
                     self.error_help(pattern.span, "the numbers of a range cannot be changed", "remove the `var`");
@@ -2743,8 +2810,8 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
-                self.errors.push(match ty {
-                    Ty::Map(..) => diag.help("use `.entries()`, `.keys()` or `.values()`"),
+                self.errors.push(match &ty {
+                    _ if map_parts(&ty).is_some() => diag.help("use `.entries()`, `.keys()` or `.values()`"),
                     Ty::Optional(_) => diag.help("it may be `none`; add `?? []`"),
                     _ => diag.help("a list is needed"),
                 });
@@ -2752,7 +2819,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && self.iterated(&ty).is_none() && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
+        if variable && self.iterated(&ty).is_none() && collected(&ty).is_none() && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -2810,7 +2877,7 @@ impl<'a> Checker<'a> {
             };
             let current = match &place.kind {
                 ExprKind::Name(name) if self.body.present.contains(name) => ty.present().clone(),
-                ExprKind::Index { object, .. } if matches!(self.keep_private(object, |c| c.silent(object)), Ty::Map(..)) => ty.clone().optional(),
+                ExprKind::Index { object, .. } if map_parts(&self.keep_private(object, |c| c.silent(object))).is_some() => ty.clone().optional(),
                 _ => ty.clone(),
             };
             let right = self.expr(value, Some(current.present()));
@@ -2951,9 +3018,9 @@ impl<'a> Checker<'a> {
                 None
             }
             ExprKind::Index { object, index } => match self.place(object)? {
-                Ty::Map(key, value) => {
+                ty if let Some((key, value)) = map_parts(&ty) => {
                     self.check(index, &key);
-                    Some(*value)
+                    Some(value)
                 }
                 Ty::List(element) => {
                     self.check(index, &Ty::Int);
@@ -3497,7 +3564,7 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.expr_inner(expr, expected);
         let ty = self.as_sendable(expr, ty, expected);
-        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
+        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
         ty
@@ -4078,9 +4145,11 @@ impl<'a> Checker<'a> {
     }
 
     fn list_value(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
-        if let Some(Ty::Set(element)) = expected.map(Ty::present) {
-            self.common(items.iter(), Some(&**element), "a set");
-            return Ty::Set(element.clone());
+        if let Some(ty) = expected.map(Ty::present)
+            && let Some(element) = collected(ty)
+        {
+            self.common(items.iter(), Some(&element), "a collection");
+            return ty.clone();
         }
         let element = match expected.map(Ty::present) {
             Some(Ty::List(element)) => Some((**element).clone()),
@@ -4100,14 +4169,14 @@ impl<'a> Checker<'a> {
 
     fn map_value(&mut self, entries: &[(Expr, Expr)], expected: Option<&Ty>, span: Span) -> Ty {
         let (key, value) = match expected.map(Ty::present) {
-            Some(Ty::Map(key, value)) => (Some((**key).clone()), Some((**value).clone())),
+            Some(ty) if let Some((key, value)) = map_parts(ty) => (Some(key), Some(value)),
             Some(Ty::Unknown) => (Some(Ty::Unknown), Some(Ty::Unknown)),
             _ => (None, None),
         };
         let found_key = self.common(entries.iter().map(|(k, _)| k), key.as_ref(), "a map");
         let found_value = self.common(entries.iter().map(|(_, v)| v), value.as_ref(), "a map");
         if let (Some(key), Some(value)) = (key, value) {
-            return Ty::Map(Box::new(key), Box::new(value));
+            return expected.map(Ty::present).filter(|t| map_parts(t).is_some()).cloned().unwrap_or(Ty::Map(Box::new(key), Box::new(value)));
         }
         if entries.is_empty() {
             self.error_help(span, "the type of this empty map is not clear", "state it, as in `Map<String, Int> counts`");
@@ -4251,7 +4320,7 @@ impl<'a> Checker<'a> {
             return Ty::Bool;
         }
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
-        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_) | Ty::Set(_))) };
+        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_)) || collected(t).is_some()) };
         // A literal takes the type of the other side, so look at the other side first.
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
@@ -4349,7 +4418,7 @@ impl<'a> Checker<'a> {
         {
             return a.clone();
         }
-        if matches!(op, Add | Sub) && matches!(a, Ty::Set(_)) && a == b {
+        if matches!(op, Add | Sub) && matches!(a, Ty::Set(_) | Ty::Generic(HASH_SET | SORTED_SET, _)) && a == b {
             return a.clone();
         }
         let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
@@ -4433,6 +4502,10 @@ impl<'a> Checker<'a> {
         }
         let mut known = Known::new();
         let group = match ty {
+            Ty::Generic(id, args) if let Some(name) = collection_name(*id) => {
+                known.extend(self.types[*id].known(args));
+                name
+            }
             Ty::Generic(RESULT, args) => {
                 known.extend([("T".to_string(), args[0].clone()), ("E".to_string(), args[1].clone())]);
                 "Result"
@@ -4544,7 +4617,7 @@ impl<'a> Checker<'a> {
                     known.extend(entity.fields.iter().map(|f| f.name.clone()));
                     known.extend(entity.views.iter().map(|(n, _)| n.clone()));
                 }
-                TypeKindInfo::Enum(_) => {}
+                TypeKindInfo::Enum(_) | TypeKindInfo::Collection => {}
             }
         }
         for attached in self.attached.iter().filter(|a| self.belongs(a, ty).is_some()) {
@@ -4616,9 +4689,9 @@ impl<'a> Checker<'a> {
                         self.separate(|c| c.check(index, &Ty::Int));
                         (**element).clone()
                     }
-                    Ty::Map(key, value) => {
-                        self.separate(|c| c.check(index, key));
-                        (**value).clone().optional()
+                    ty if let Some((key, value)) = map_parts(ty) => {
+                        self.separate(|c| c.check(index, &key));
+                        value.optional()
                     }
                     Ty::Unknown => {
                         self.separate(|c| c.expr(index, None));
@@ -5218,7 +5291,7 @@ impl<'a> Checker<'a> {
             }
             return made;
         }
-        if !types.is_empty() {
+        if !types.is_empty() && !matches!(self.types[id].kind, TypeKindInfo::Collection) {
             self.error(at, format!("`{name}` does not take types in `< >`"));
         }
         let fields = match &self.types[id].kind {
@@ -5249,6 +5322,7 @@ impl<'a> Checker<'a> {
                 self.error_help(at, format!("`{name}` is an enum"), help);
                 return Ty::Named(id);
             }
+            TypeKindInfo::Collection => return self.make_collection(id, types, args, span, expected),
             TypeKindInfo::Trait(_) => {
                 self.quiet_args(args);
                 self.error(at, format!("`{name}` is a trait, so it has no values of its own"));
@@ -5257,6 +5331,31 @@ impl<'a> Checker<'a> {
         };
         self.separate(|c| c.build(name, fields, args, span));
         Ty::Named(id)
+    }
+
+    /// `SortedMap(map)`, `Deque(list)` and so on. Without a value, it is empty.
+    fn make_collection(&mut self, id: usize, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let info = &self.types[id];
+        let (name, generics) = (info.name.clone(), info.generics.clone());
+        let result = self.whole_type(id);
+        let mut known = Known::new();
+        if let Some(Ty::Generic(other, stands_for)) = expected.map(Ty::present)
+            && *other == id
+            && types.is_empty()
+        {
+            known = self.types[id].known(stands_for);
+            known.retain(|_, ty| !is_open(ty) && !ty.is_unknown());
+        }
+        let param = |n: &str| Box::new(Ty::Param(n.into()));
+        let from = match args {
+            _ if map_parts(&result).is_some() => Ty::Map(param("K"), param("V")),
+            // A set will do too. Names and calls mean the same wherever they are, so their type can be looked up first.
+            [arg] if matches!(arg.value.kind, ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Member { .. }) && matches!(self.peek(&arg.value), Ty::Set(_)) => Ty::Set(param("T")),
+            _ => Ty::List(param("T")),
+        };
+        let params = vec![ParamInfo { name: "items".into(), ty: from, has_default: true }];
+        let signature = Signature { name, generics, params, result, fails: Vec::new(), passes_errors: false };
+        self.call(signature, known, types, args, span, None)
     }
 
     /// In an upgrade step: the type of an older version that `Page<Int>`, or just `Page`, stands for.
@@ -5465,6 +5564,7 @@ impl<'a> Checker<'a> {
                     Bound::Hash => "cannot be a key",
                     Bound::Sendable => "cannot go to a parallel task",
                     Bound::Error => "cannot be an error",
+                    Bound::Any => "cannot be here",
                     Bound::Eq => "cannot be compared",
                     Bound::Trait(..) => &format!("is not `{}`", self.show_bound(bound)),
                 };
@@ -5482,6 +5582,7 @@ impl<'a> Checker<'a> {
             Bound::Ord => "Ord".into(),
             Bound::Sendable => "Sendable".into(),
             Bound::Error => "an error".into(),
+            Bound::Any => "anything".into(),
             Bound::Trait(id, args) if args.is_empty() => self.types[*id].name.clone(),
             Bound::Trait(id, args) => self.show(&Ty::Generic(*id, args.clone())),
         }
@@ -5678,6 +5779,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
 fn library_group(ty: &Ty) -> &'static str {
     match ty {
         Ty::Generic(RESULT, _) => "Result",
+        Ty::Generic(id, _) => collection_name(*id).unwrap_or(""),
         Ty::Named(ORDER) => "Order",
         Ty::Str => "Text",
         Ty::Int | Ty::Sized(_) => "Whole",
@@ -5729,7 +5831,7 @@ fn fill_signature(mut signature: Signature, known: &Known) -> Signature {
 }
 
 fn is_common(id: Option<usize>) -> bool {
-    COMMON_NAMES.iter().any(|(_, common)| id == Some(*common))
+    common_names().iter().any(|(_, common)| id == Some(*common))
 }
 
 /// `.Leaf` or `.Node(...)`, which need to be told their enum.

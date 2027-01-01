@@ -1,6 +1,6 @@
 //! `json.encode` and `json.decode`.
 
-use crate::check::{Program, TypeKindInfo};
+use crate::check::{HASH_MAP, HASH_SET, SORTED_MAP, Program, TypeKindInfo};
 use crate::types::Ty;
 use crate::decimal::Decimal;
 use crate::value::{Entity, Table, Value, parse_date, parts, show_date, sized_range};
@@ -90,6 +90,11 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
             }
             format!("[{}]", written.join(","))
         }
+        Value::Ordered(SORTED_MAP, items) => {
+            let map = Table::of(items.iter().filter_map(|v| if let Value::Entry(e) = v { Some((**e).clone()) } else { None }));
+            write(program, &Value::Map(Arc::new(map)), stored)?
+        }
+        Value::Ordered(kind, items) => format!("[{}]", all(&crate::value::in_order(*kind, items))?),
         Value::Set(items) => {
             let written: Result<Vec<_>, _> = items.keys().map(|v| write(program, v, stored)).collect();
             format!("[{}]", written?.join(","))
@@ -186,6 +191,20 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             }
             Value::set(out)
         }
+        // The machine puts the elements in order afterwards, because a type can have an order of its own.
+        (Ty::Generic(id @ (HASH_MAP | SORTED_MAP), args), _) => {
+            match (*id, build(program, json, &Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())), links, defaults)?) {
+                (SORTED_MAP, Value::Map(map)) => Value::Ordered(SORTED_MAP, parts(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect())),
+                (_, map) => map,
+            }
+        }
+        (Ty::Generic(id, args), _) if crate::check::collection_name(*id).is_some() => {
+            match (*id, build(program, json, &Ty::List(Box::new(args[0].clone())), links, defaults)?) {
+                (HASH_SET, Value::List(items)) => Value::set(items.iter().cloned()),
+                (id, Value::List(items)) => crate::value::stored_as(id, items.to_vec()),
+                (_, other) => other,
+            }
+        }
         (Ty::Tuple(types), Json::List(items)) if types.len() == items.len() => {
             let mut out = Vec::new();
             for (item, ty) in items.iter().zip(types) {
@@ -241,7 +260,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
                     None => return Err(format!("there is no `{}` with `id` {text}", program.types[*id].name)),
                 }
             }
-            (TypeKindInfo::Entity(_) | TypeKindInfo::Trait(_), _) => {
+            (TypeKindInfo::Entity(_) | TypeKindInfo::Trait(_) | TypeKindInfo::Collection, _) => {
                 return Err(format!("`{}` cannot be read from JSON", program.types[*id].name));
             }
             _ => return wrong(&format!("a `{}`", program.types[*id].name)),

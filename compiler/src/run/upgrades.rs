@@ -147,6 +147,10 @@ impl<'a> Machine<'a, '_> {
                 }
                 Ok(Value::Map(Arc::new(out)))
             }
+            Value::Ordered(kind, items) => match all(self, &in_order(*kind, items))? {
+                Ok(items) => Ok(self.collection(*kind, items, span)?),
+                Err(problem) => Err(problem),
+            },
             // Elements that become the same are one element.
             Value::Set(items) => {
                 let items: Vec<Value<'a>> = items.keys().cloned().collect();

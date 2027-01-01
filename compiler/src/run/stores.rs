@@ -189,7 +189,13 @@ impl<'a> Machine<'a, '_> {
         let result = json::build(program, json, ty, links, &mut |id, variant, field| {
             self.header_default(id, variant, field).map_err(|stop| stopped = Some(stop)).ok()
         });
-        stopped.map_or(Ok(result), Err)
+        if let Some(stop) = stopped {
+            return Err(stop);
+        }
+        match result {
+            Ok(value) => self.tidy(value, Span::default()).map(Ok),
+            Err(problem) => Ok(Err(problem)),
+        }
     }
 
     fn row(&self, entity: &Entity<'a>) -> Result<Vec<Cell>, String> {

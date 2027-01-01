@@ -434,3 +434,49 @@ print("{s.numbers.map(n => (n.what, n.page))} {s.pairs.map(p => p.what.b)} {s.tr
     // Without a version, a change that would lose data is refused and names the type in full.
     fails(&source.replace("Int count = 1", "Int amount = 1").replace("count", "amount"), &file, "`Pick<Book>.count`");
 }
+
+#[test]
+fn collections_are_saved() {
+    let file = Temp::new("collections");
+    let source = r#"
+data K(Int n): Ord {
+    Order compare(K other) => compare(other.n, n)
+}
+entity Book(String title)
+entity Box(Int n) {
+    SortedMap<Int, String> names = [2: "b", 1: "a"]
+    SortedSet<K> keys = [K(1), K(2)]
+    Deque<Int> waiting = [7, 8]
+    PriorityQueue<(Int, String)> tasks = [(2, "x"), (1, "y")]
+    HashMap<String, Int> ages = ["q": 1]
+    HashSet<Int> seen = [4]
+    Deque<Book> books = []
+    action go(Book b) {
+        names[0] = "z"
+        keys += [K(5)]
+        waiting = waiting.without_first().add_last(9)
+        tasks = tasks.without_first()
+        books = books.add_last(b)
+    }
+}
+store S {
+    table Box boxes
+    table Book all
+    action fill() {
+        var! b = boxes.add(Box(1))
+        try b.go(all.add(Book("one")))
+    }
+    action drop_book() { try all.remove(all.first ?? return) }
+}
+S! s = try S.open("FILE")
+if s.boxes.is_empty() { try s.fill() } else { try s.drop_book() }
+for b in s.boxes {
+    print("{b.names} {b.keys.to_list().map(k => k.n)} {b.waiting} {b.tasks} {b.ages["q"]} {b.seen} {b.books.to_list().map(x => x.title)}")
+}
+"#;
+    let start = "[0: \"z\", 1: \"a\", 2: \"b\"] [5, 2, 1] [8, 9] [(2, \"x\")] 1 [4]";
+    prints(source, &file, &format!("{start} [\"one\"]"));
+    // The link to the removed book goes from the queue, as from a list.
+    prints(source, &file, &format!("{start} []"));
+    prints(&source.replace("else { try s.drop_book() }", ""), &file, &format!("{start} []"));
+}

@@ -184,6 +184,26 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Sets have `map`, `filter`, `any` and `all`.
 - `min(a, b)`, `max(a, b)` and `clamp(x, low, high)` work on all types with an order, and `abs(x)` and `sign(x)` on numbers.
   `repeat(item, count)` and `generate(count, i => i * i)` make lists.
+- More collections, for when a list, map or set does not fit:
+
+| Type | Order | Use for |
+|---|---|---|
+| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory, once programs are compiled |
+| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
+| `Deque<T>` | By position | `add_first`, `add_last`, `without_first()`, `without_last()` |
+| `PriorityQueue<T>` | Smallest first | `add(item)`, `first` and `without_first()` |
+
+  - All are immutable values, compared by content, and sendable, savable or usable as a key when their parts are. Functions that
+    change one give a new one: `queue = queue.add(task)`. `Map` and `Set` stay the usual choice.
+  - A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `SortedMap(map)`, `Deque(list)` and the like
+    convert. `counts[word] = 1` works for both other kinds of map, and `+` and `-` for both other kinds of set.
+  - The functions of `Map` and `Set` are there too, except that `map` on a `SortedSet` needs `iterate()` first.
+  - `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
+  - Where a type writes its own `compare`, two keys that are `.Equal` count as the same key. Of equal elements in a
+    `PriorityQueue`, the one that was added first comes out first.
+  - `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
+    pure functions stay pure.
+  - A program can have its own types with these names, but cannot save those in a store's file.
 - `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
   `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
   - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)`, `sort_by`, `reverse`, `fill(item)` and `clear` change it too. `get(i)` gives an optional.
@@ -971,22 +991,13 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 ### More collections
 | Type | Order | Use for |
 |---|---|---|
-| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory |
-| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
 | `MultiMap<K, V>` | As added | Several values for a key |
 | `Bag<T>` | As added | Counting: `count_of(item)`, `most_common(n)` |
 | `BiMap<K, V>` | As added | Finding the key of a value: `key_of(value)` |
-| `Deque<T>` | By position | Adding and removing at both ends |
-| `PriorityQueue<T>` | Smallest first | `first` and `without_first()` |
 | `BitSet` | By number | Sets of small whole numbers |
 | `Grid<T>` | By row and column | Tables and games: `get(row, column)`, `set(row, column, item)` |
 
-- All are immutable values like `Map`, compared by content, and sendable, savable or usable as a key when their parts are.
-  Functions that change one give a new one. `Map` and `Set` stay the usual choice.
-- A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `HashMap(map)` and the like convert.
-- `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
-  pure functions stay pure.
-- `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
+- All are immutable values, like the collections that exist already.
 - In a `BiMap`, a value belongs to one key. Setting it for another key removes the first pair.
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
 
@@ -1122,7 +1133,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+1. The other collections: `MultiMap`, `Bag`, `BiMap`, `BitSet` and `Grid`.
 2. `Time`, `DateTime` and time zones.
 
 ## 15. Open questions

@@ -10,6 +10,7 @@ mod pipelines;
 mod shared;
 mod stores;
 mod turns;
+mod collections;
 mod sequences;
 mod upgrades;
 mod windows;
@@ -19,7 +20,7 @@ pub(crate) use pipelines::Pipeline;
 pub(crate) use shared::Shared;
 
 use crate::ast::*;
-use crate::check::{ORDER, RESULT, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{DEQUE, ORDER, RESULT, SORTED_MAP, collection_name, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -541,6 +542,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             // Changes to it during the loop do not matter to the loop.
             Value::Buffer(buffer) => Items::List(buffer.items.borrow().clone()),
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
+            Value::Ordered(kind, items) => Items::List(parts(in_order(kind, &items))),
             Value::Pipeline(pipeline) => return self.for_pipeline(&pipeline, pattern, body, items.span, env),
             other @ Value::Receiver(_) => return self.for_received(&other, pattern, body, items.span, env),
             other => return self.for_sequence(&other, pattern, body, items.span, env),
@@ -598,6 +600,14 @@ impl<'a, 'o> Machine<'a, 'o> {
             AssignOp::Mul => BinaryOp::Mul,
             AssignOp::Div => BinaryOp::Div,
         };
+        if matches!(new, Value::Ordered(..)) {
+            let old = self.read(&place)?;
+            let joined = self.join_sets(op, old, &new, span)?;
+            return self.update(&place, &mut |current| {
+                *current = joined.clone();
+                Ok(())
+            });
+        }
         self.update(&place, &mut |current| {
             let old = std::mem::replace(current, Value::Void);
             *current = arithmetic(op, old, &new, span)?;
@@ -677,14 +687,14 @@ impl<'a, 'o> Machine<'a, 'o> {
         match &place.root {
             Root::Slot(slot) => {
                 let mut value = slot.replace(Value::Void);
-                let result = walk(&mut value, &place.steps, change);
+                let result = walk(self, &mut value, &place.steps, change);
                 slot.replace(value);
                 result
             }
             Root::Field(entity, field) => {
                 self.save(entity, *field);
                 let mut value = std::mem::replace(&mut entity.fields.borrow_mut()[*field], Value::Void);
-                let result = walk(&mut value, &place.steps, change);
+                let result = walk(self, &mut value, &place.steps, change);
                 entity.fields.borrow_mut()[*field] = value;
                 result
             }
@@ -731,7 +741,11 @@ impl<'a, 'o> Machine<'a, 'o> {
                 for item in items {
                     out.push(self.expr(item, env)?);
                 }
-                if let Some(Ty::Set(_)) = self.program.notes.get(&span) { Value::set(out) } else { Value::list(out) }
+                match self.program.notes.get(&span).map(Ty::present) {
+                    Some(Ty::Set(_)) => Value::set(out),
+                    Some(Ty::Generic(id, _)) => self.collection(*id, out, span)?,
+                    _ => Value::list(out),
+                }
             }
             ExprKind::Range { start: Some(start), end: Some(end), inclusive } => {
                 let (Value::Int(start), Value::Int(end)) = (self.expr(start, env)?, self.expr(end, env)?) else {
@@ -746,7 +760,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                     let key = self.expr(key, env)?;
                     map.set(key, self.expr(value, env)?);
                 }
-                Value::Map(Arc::new(map))
+                match self.program.notes.get(&span).map(Ty::present) {
+                    Some(Ty::Generic(SORTED_MAP, _)) => self.converted(SORTED_MAP, Value::Map(Arc::new(map)), span)?,
+                    _ => Value::Map(Arc::new(map)),
+                }
             }
             ExprKind::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -788,7 +805,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                     _ => {
                         let b = self.expr(right, env)?;
-                        arithmetic(*op, a, &b, span)?
+                        match (&a, &b) {
+                            (Value::Ordered(..), Value::Ordered(..)) => self.join_sets(*op, a, &b, span)?,
+                            _ => arithmetic(*op, a, &b, span)?,
+                        }
                     }
                 }
             }
@@ -1188,7 +1208,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(Value::list(items.get(start..end).unwrap_or(&[]).to_vec()))
     }
 
-    fn index(&self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
+    fn index(&mut self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
         match (value, at) {
             (Value::List(items), Value::Int(i)) => match usize::try_from(*i).ok().and_then(|i| items.get(i)) {
                 Some(item) => Ok(item.clone()),
@@ -1202,6 +1222,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
             }
             (Value::Map(map), key) => Ok(map.get(key).cloned().unwrap_or(Value::None)),
+            (Value::Ordered(SORTED_MAP, items), key) => Ok(match self.find_in(items, key, span)? {
+                (i, true) => collections::entry_value(&items[i]),
+                _ => Value::None,
+            }),
             _ => unsupported(span, "this index"),
         }
     }
@@ -1747,6 +1771,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let values = self.header_args(args, header, env)?;
                 self.create(id, values, span)
             }
+            TypeKindInfo::Collection => {
+                let from = match args {
+                    [arg] => self.expr(&arg.value, env)?,
+                    _ => Value::list(Vec::new()),
+                };
+                self.converted(id, from, span)
+            }
             _ => unsupported(span, "this"),
         }
     }
@@ -2021,6 +2052,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                         let rest = items.iter().filter(|v| **v != target).cloned().collect();
                         changes.push((holder.clone(), i, Value::list(rest)));
                     }
+                    (_, Value::Ordered(DEQUE, items)) if held(DEQUE, items).iter().all(|v| matches!(v, Value::Entity(_))) => {
+                        let rest = held(DEQUE, items).iter().filter(|v| **v != target).cloned().collect();
+                        changes.push((holder.clone(), i, stored_as(DEQUE, rest)));
+                    }
                     (_, Value::Set(items)) if items.keys().all(|v| matches!(v, Value::Entity(_))) => {
                         let mut rest = items.clone();
                         Arc::make_mut(&mut rest).remove(&target);
@@ -2090,7 +2125,7 @@ fn any_inside<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Value<'a>) -> bool) -
         return true;
     }
     match value {
-        Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
+        Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) | Value::Ordered(_, items) => {
             items.iter().any(|v| any_inside(v, test))
         }
         Value::Map(map) => map.entries().iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
@@ -2110,14 +2145,14 @@ pub(crate) fn outside_buffer<'a, T>(index: i64, length: usize, span: Span) -> Ev
 }
 
 /// Changes the part of a value that the steps lead to.
-fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
+fn walk<'a>(machine: &mut Machine<'a, '_>, value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
     let Some((step, rest)) = steps.split_first() else { return change(value) };
     match (value, step) {
-        (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => walk(&mut Arc::make_mut(fields)[*i], rest, change),
+        (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => walk(machine, &mut Arc::make_mut(fields)[*i], rest, change),
         (Value::List(items), Step::Index(Value::Int(i), span)) => {
             let length = items.len();
             match usize::try_from(*i).ok().filter(|i| *i < length) {
-                Some(i) => walk(&mut Arc::make_mut(items)[i], rest, change),
+                Some(i) => walk(machine, &mut Arc::make_mut(items)[i], rest, change),
                 None => out_of_range(*i, length, *span),
             }
         }
@@ -2125,14 +2160,14 @@ fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&m
             let mut items = buffer.items.borrow_mut();
             let length = items.len();
             match usize::try_from(*i).ok().filter(|i| *i < length) {
-                Some(i) => walk(&mut Arc::make_mut(&mut items)[i], rest, change),
+                Some(i) => walk(machine, &mut Arc::make_mut(&mut items)[i], rest, change),
                 None => outside_buffer(*i, length, *span),
             }
         }
         (Value::Map(map), Step::Index(key, span)) => {
             let map = Arc::make_mut(map);
             if let Some(value) = map.get_mut(key) {
-                return walk(value, rest, change);
+                return walk(machine, value, rest, change);
             }
             if !rest.is_empty() {
                 return crash(*span, "the map has no such key");
@@ -2141,6 +2176,21 @@ fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&m
             change(&mut value)?;
             map.set(key.clone(), value);
             Ok(())
+        }
+        (Value::Ordered(SORTED_MAP, items), Step::Index(key, span)) => {
+            let (place, is_there) = machine.find_in(items, key, *span)?;
+            if !is_there && !rest.is_empty() {
+                return crash(*span, "the map has no such key");
+            }
+            let items = Arc::make_mut(items);
+            if !is_there {
+                let mut value = Value::Void;
+                change(&mut value)?;
+                items.insert(place, Value::Entry(Arc::new((key.clone(), value))));
+                return Ok(());
+            }
+            let Value::Entry(entry) = &mut items[place] else { return Ok(()) };
+            walk(machine, &mut Arc::make_mut(entry).1, rest, change)
         }
         (_, Step::Field(_)) => Ok(()),
         (_, Step::Index(_, span)) => unsupported(*span, "this assignment"),
@@ -2269,6 +2319,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Range(_) => "Range",
         Value::Map(_) => "Map",
         Value::Set(_) => "Set",
+        Value::Ordered(kind, _) => collection_name(*kind).unwrap_or(""),
         Value::Bytes(_) => "Bytes",
         Value::Task(_) => "Task",
         Value::Sender(_) => "Sender",

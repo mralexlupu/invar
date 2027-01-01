@@ -119,7 +119,7 @@ impl Checker<'_> {
                 ExprKind::Name(name) => ["iterate", "unfold"].contains(&name.as_str()) && !self.names.functions.contains_key(name),
                 ExprKind::Member { object, .. } => match self.peek(object) {
                     ty if ty.id() == Some(ITERATE) => self.is_fresh(object),
-                    ty => matches!(ty, Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Range),
+                    ty => matches!(ty, Ty::List(_) | Ty::Range) || collected(&ty).is_some() || map_parts(&ty).is_some(),
                 },
                 _ => false,
             }

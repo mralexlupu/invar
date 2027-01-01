@@ -675,6 +675,31 @@ fn nested_with_and_memo() {
     assert!(errors[0].message.contains("at least 1"), "{errors:?}");
 }
 
+#[test]
+fn collections_of_the_library() {
+    accepts(&[
+        "SortedMap<String, Int> f() => [\"a\": 1]\nDeque<Int> g() => []\nInt? h(SortedMap<String, Int> m) => m[\"a\"]",
+        "Bool f(SortedSet<Int> a, SortedSet<Int> b) => a == b",
+        "Set<Deque<Int>> f(Deque<Int> a) => [a]",
+        "pure Int[] f(SortedSet<Int> a) => a.iterate().map(x => x + 1).to_list()",
+        "data Deque(Int n)\nDeque f() => Deque(1)",
+        "extend<T> Deque<T> {\n Int twice => length * 2\n}\nInt f(Deque<Int> d) => d.twice",
+        "entity E {\n Deque<Int> d\n SortedMap<Int, Int> m\n}\nE! e = E()\nprint(\"{e.d}\")",
+    ]);
+    rejects(&[
+        ("data P(Int x)\nvoid f(SortedSet<P> _s) {}", "`SortedSet` needs `T: Ord`, but `P` has no order"),
+        ("void f(HashMap<Float, Int> _s) {}", "`HashMap` needs `K: Hash`, but `Float` cannot be a key"),
+        ("Deque<Int> f() => [\"a\"]", "expected `Int`"),
+        ("Map<Int, Int> f(SortedMap<Int, Int> m) => m", "expected `Map<Int, Int>`, found `SortedMap<Int, Int>`"),
+        ("void f(SortedMap<Int, Int> m) { for x in m { print(\"{x}\") } }", "use `.entries()`"),
+        ("void f() {\n Deque<Int> d\n for var x in d { x = x + 1 }\n}", "cannot be changed in place"),
+        ("Deque<Int> f(Deque<Int> a) => a + a", "`+` does not work with"),
+        ("void f(Deque _d) {}", "`Deque` needs 1 type"),
+        ("trait A {\n Int a()\n}\nextend<K: Hash, V> HashMap<K, V>: A {\n Int a() => 1\n}", "give the trait to `Map`"),
+        ("var! d = Deque()\nprint(\"{d}\")", "type `T` of `Deque` is not clear"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {
