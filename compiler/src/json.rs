@@ -6,6 +6,7 @@ use crate::decimal::Decimal;
 use crate::value::{Entity, Table, Value, parse_date, parts, show_date, sized_range};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) enum Json {
     Null,
@@ -73,16 +74,16 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Str(text) => quote(text),
         Value::Char(c) => quote(&c.to_string()),
         Value::List(items) | Value::Tuple(items) => format!("[{}]", all(items)?),
-        Value::Map(map) if map.entries.iter().all(|(k, _)| matches!(k, Value::Str(_))) => {
+        Value::Map(map) if map.entries().iter().all(|(k, _)| matches!(k, Value::Str(_))) => {
             let mut written = Vec::new();
-            for (key, value) in &map.entries {
+            for (key, value) in map.entries() {
                 written.push(format!("{}:{}", write(program, key, stored)?, write(program, value, stored)?));
             }
             format!("{{{}}}", written.join(","))
         }
         Value::Map(map) => {
             let mut written = Vec::new();
-            for (key, value) in &map.entries {
+            for (key, value) in map.entries() {
                 written.push(format!("[{},{}]", write(program, key, stored)?, write(program, value, stored)?));
             }
             format!("[{}]", written.join(","))
@@ -186,10 +187,10 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             for (name, json) in entries {
                 map.set(Value::text(name.as_str()), build(program, json, value, links, defaults)?);
             }
-            Value::Map(Rc::new(map))
+            Value::Map(Arc::new(map))
         }
         // Without entries, both ways of writing a map look like this.
-        (Ty::Map(..), Json::Object(entries)) if entries.is_empty() => Value::Map(Rc::default()),
+        (Ty::Map(..), Json::Object(entries)) if entries.is_empty() => Value::Map(Arc::default()),
         (Ty::Map(key, value), Json::List(items)) => {
             let mut map = Table::default();
             for item in items {
@@ -197,20 +198,20 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
                 let [k, v] = pair.as_slice() else { return Err("expected a key and a value".into()) };
                 map.set(build(program, k, key, links, defaults)?, build(program, v, value, links, defaults)?);
             }
-            Value::Map(Rc::new(map))
+            Value::Map(Arc::new(map))
         }
         (Ty::Float, Json::Text(text)) if links.is_some() => Value::Float(text.parse().map_err(|_| format!("`{text}` is not a number"))?),
         (Ty::Entry(key, value), Json::List(pair)) if pair.len() == 2 => {
-            Value::Entry(Rc::new((build(program, &pair[0], key, links, defaults)?, build(program, &pair[1], value, links, defaults)?)))
+            Value::Entry(Arc::new((build(program, &pair[0], key, links, defaults)?, build(program, &pair[1], value, links, defaults)?)))
         }
         (Ty::Id(ty), Json::Number(text)) if links.is_some() => Value::Id(*ty, text.parse().map_err(|_| "this `id` is not valid")?),
         (Ty::Named(id) | Ty::Generic(id, _), _) => match (&program.types[*id].kind, json) {
-            (TypeKindInfo::Distinct(base), _) => Value::Distinct(*id, Rc::new(build(program, json, base, links, defaults)?)),
+            (TypeKindInfo::Distinct(base), _) => Value::Distinct(*id, Arc::new(build(program, json, base, links, defaults)?)),
             (TypeKindInfo::Data(fields), Json::Object(entries)) => {
                 Value::Data(*id, parts(build_fields(program, *id, None, &program.types[*id].filled(fields, ty.args()), entries, links, defaults)?))
             }
             (TypeKindInfo::Enum(variants), Json::Text(name)) => match variants.iter().position(|(n, f)| n == name && f.is_empty()) {
-                Some(i) => Value::Enum(*id, i, Rc::default()),
+                Some(i) => Value::Enum(*id, i, Arc::default()),
                 None => return Err(format!("`{}` has no variant `{name}`", program.types[*id].name)),
             },
             (TypeKindInfo::Enum(variants), Json::Object(entries)) => {

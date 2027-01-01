@@ -1,5 +1,8 @@
 //! The Invar compiler. So far it checks source code and runs it with an interpreter.
 
+// Values use `Arc` so that threads can share them, but one that holds an entity stays on its thread. `value::Plain` checks it.
+#![allow(clippy::arc_with_non_send_sync)]
+
 pub mod ast;
 pub mod check;
 mod decimal;

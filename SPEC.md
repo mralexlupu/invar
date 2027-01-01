@@ -424,6 +424,9 @@ extend<T: Ord> T[] {
 - Each parallel task has its own copy of a constant, so one that holds a `Mutex`, `Atomic` or `Buffer` cannot be used
   there. Pass a `Mutex` or `Atomic` to the task instead.
 - An entity's counter is used by one domain only, so it needs no locking. Objects shared between domains count atomically.
+- A value that goes to another task is shared and not copied, however large it is. If either side then changes its variable,
+  that side gets its own copy. Only closures, and values that hold them, are copied.
+- At most one task per processor core computes at a time. The others wait for their turn, or for what they need.
 - Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.
 - Whether a function can suspend is inferred. For a `pub` function it is part of the module's recorded interface.
@@ -794,9 +797,8 @@ scope s {
   and tasks that use different keys rarely wait for each other. `to_map()` gives a `Map` of one moment.
 
 ### How tasks run
-- Parallel tasks share a pool with one thread per processor core, so a program can have many thousands of them. `@blocking`
-  functions and file access use other threads.
-- Sendable values are shared between domains and not copied. Their counters are atomic, as section 8 says.
+- A task that waits still keeps a thread of the system. Later it gives its thread to others, so that a program can have
+  hundreds of thousands of tasks.
 
 ### Time limits
 - `within(Duration.seconds(5), () => try load(url))` gives the result of the function, or cancels it and fails with `TimedOut`.
@@ -1053,11 +1055,10 @@ sign = "signtool sign /fd SHA256 /a {file}"
 
 ### Order of work on the new generics and tasks
 1. Generic entities and traits, and saving generic `data`. Most of the rest needs them.
-2. The pool of threads, and sharing values without copying.
-3. `parallel_map`, `parallel (...)` and pipelines.
-4. List functions, `Result`, joining functions and lazy sequences.
-5. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-6. Actors, `race`, `Limit`, `broadcast` and what is left.
+2. `parallel_map`, `parallel (...)` and pipelines.
+3. List functions, `Result`, joining functions and lazy sequences.
+4. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+5. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
 None at the moment.

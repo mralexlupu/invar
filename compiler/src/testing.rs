@@ -8,7 +8,7 @@ use crate::run::{Machine, Stop, bind};
 use crate::sources::Sources;
 use crate::types::Ty;
 use crate::value::*;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const CASES: usize = 100;
 /// How many simpler inputs to try after a failure.
@@ -179,7 +179,7 @@ impl<'a> Maker<'a> {
                 for _ in 0..length {
                     map.set(self.value(key, size, depth + 1)?, self.value(value, size, depth + 1)?);
                 }
-                Value::Map(Rc::new(map))
+                Value::Map(Arc::new(map))
             }
             Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
             Ty::Optional(inner) => {
@@ -187,7 +187,7 @@ impl<'a> Maker<'a> {
             }
             Ty::Tuple(types) => Value::Tuple(parts(types.iter().map(|t| self.value(t, size, depth + 1)).collect::<Option<_>>()?)),
             Ty::Named(id) | Ty::Generic(id, _) => match &self.program.types[*id].kind {
-                TypeKindInfo::Distinct(base) => Value::Distinct(*id, Rc::new(self.value(base, size, depth)?)),
+                TypeKindInfo::Distinct(base) => Value::Distinct(*id, Arc::new(self.value(base, size, depth)?)),
                 TypeKindInfo::Data(fields) => Value::Data(*id, parts(self.fields(&self.program.types[*id].filled(fields, ty.args()), size, depth)?)),
                 TypeKindInfo::Enum(variants) => {
                     let plain: Vec<usize> = (0..variants.len()).filter(|i| variants[*i].1.is_empty()).collect();
@@ -231,12 +231,12 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
         }
         out
     };
-    let within = |all: &Rc<Parts<'a>>| -> Vec<Rc<Parts<'a>>> {
+    let within = |all: &Arc<Parts<'a>>| -> Vec<Arc<Parts<'a>>> {
         let mut out = Vec::new();
         for (i, part) in all.iter().enumerate() {
             for part in simpler(part) {
                 let mut changed = all.clone();
-                Rc::make_mut(&mut changed)[i] = part;
+                Arc::make_mut(&mut changed)[i] = part;
                 out.push(changed);
             }
         }
@@ -293,7 +293,7 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
             let mut out = vec![Value::list(Vec::new())];
             for i in 0..items.len() {
                 let mut rest = items.clone();
-                Rc::make_mut(&mut rest).remove(i);
+                Arc::make_mut(&mut rest).remove(i);
                 out.push(Value::List(rest));
             }
             out.extend(within(items).into_iter().map(Value::List));
@@ -302,12 +302,12 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
         Value::Map(map) => {
             let without = |(key, _): &(Value<'a>, Value<'a>)| {
                 let mut rest = map.clone();
-                Rc::make_mut(&mut rest).remove(key);
+                Arc::make_mut(&mut rest).remove(key);
                 Value::Map(rest)
             };
-            map.entries.iter().map(without).collect()
+            map.entries().iter().map(without).collect()
         }
-        Value::Set(items) if !items.entries.is_empty() => {
+        Value::Set(items) if !items.entries().is_empty() => {
             let all: Vec<Value<'a>> = items.keys().cloned().collect();
             let mut out = vec![Value::set([])];
             for i in 0..all.len() {
@@ -318,7 +318,7 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
             for changed in within(&parts(all)) {
                 let changed = Value::set(changed.iter().cloned());
                 // An element that became like another one is gone, which was tried above.
-                if matches!(&changed, Value::Set(set) if set.entries.len() == items.entries.len()) {
+                if matches!(&changed, Value::Set(set) if set.entries().len() == items.entries().len()) {
                     out.push(changed);
                 }
             }
@@ -327,7 +327,7 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
         Value::Tuple(parts) => within(parts).into_iter().map(Value::Tuple).collect(),
         Value::Data(id, parts) => within(parts).into_iter().map(|p| Value::Data(*id, p)).collect(),
         Value::Enum(id, variant, parts) => within(parts).into_iter().map(|p| Value::Enum(*id, *variant, p)).collect(),
-        Value::Distinct(id, inner) => simpler(inner).into_iter().map(|v| Value::Distinct(*id, Rc::new(v))).collect(),
+        Value::Distinct(id, inner) => simpler(inner).into_iter().map(|v| Value::Distinct(*id, Arc::new(v))).collect(),
         _ => Vec::new(),
     }
 }

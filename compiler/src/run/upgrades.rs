@@ -128,11 +128,11 @@ impl<'a> Machine<'a, '_> {
             Value::Tuple(items) => all(self, items)?.map(|v| Value::Tuple(parts(v))),
             Value::Entry(entry) => all(self, &[entry.0.clone(), entry.1.clone()])?.map(|mut v| {
                 let second = v.pop().unwrap_or(Value::None);
-                Value::Entry(Rc::new((v.pop().unwrap_or(Value::None), second)))
+                Value::Entry(Arc::new((v.pop().unwrap_or(Value::None), second)))
             }),
             Value::Map(map) => {
                 let mut out = crate::value::Table::default();
-                for (key, value) in &map.entries {
+                for (key, value) in map.entries() {
                     match all(self, &[key.clone(), value.clone()])? {
                         Ok(mut pair) => {
                             let value = pair.pop().unwrap_or(Value::None);
@@ -141,10 +141,10 @@ impl<'a> Machine<'a, '_> {
                         Err(problem) => return Ok(Err(problem)),
                     }
                 }
-                if out.entries.len() < map.entries.len() {
+                if out.entries().len() < map.entries().len() {
                     return Ok(Err("two keys of a map become the same".into()));
                 }
-                Ok(Value::Map(Rc::new(out)))
+                Ok(Value::Map(Arc::new(out)))
             }
             // Elements that become the same are one element.
             Value::Set(items) => {
@@ -155,7 +155,7 @@ impl<'a> Machine<'a, '_> {
                 Some(ValueStep { whole: Some(expr), .. }) => Ok(self.step_value(*expr, value, ready)?),
                 found => {
                     let to = found.map_or(*id, |s| s.to);
-                    self.convert(inner, step, ready, span)?.map(|v| Value::Distinct(to, Rc::new(v)))
+                    self.convert(inner, step, ready, span)?.map(|v| Value::Distinct(to, Arc::new(v)))
                 }
             },
             Value::Data(id, fields) => match step.values.get(id) {

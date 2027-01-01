@@ -1,49 +1,32 @@
 //! What tasks that run at the same time share: scopes, results and channels.
 //!
-//! A parallel task has a thread and an interpreter of its own, and can have more tasks inside it that take turns. Values cross from one to another as copies, so nothing that
-//! can change is ever shared. Everything here is guarded by one lock, the hub's. A task waits until something changes
+//! A parallel task has a thread and an interpreter of its own, and can have more tasks inside it that take turns. Values that cross from one to another are shared if
+//! nothing in them can change, and copied if they hold closures. So nothing that can change is ever shared. Everything here is guarded by one lock, the hub's. A task waits until something changes
 //! and then looks again whether it can go on.
 
-use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::ast::{Body, Name};
 use crate::check::Captures;
-use crate::value::{Env, Func, Slot, Table, Value, parts};
+use crate::value::{Env, Func, Plain, Slot, Table, Value, parts};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 /// A value on its way to another task.
 #[derive(Clone)]
 pub(crate) enum Parcel<'a> {
-    Void,
-    None,
-    Bool(bool),
-    Int(i64),
-    Sized(&'static str, i128),
-    Float(f64),
-    Decimal(Decimal),
-    Date(i64),
-    Str(Arc<str>),
-    Bytes(Arc<[u8]>),
-    Char(char),
+    /// Shared, not copied.
+    Plain(Plain<'a>),
+    // What holds a closure is copied, because a closure and its variables belong to one thread.
     List(Vec<Parcel<'a>>),
     Map(Vec<(Parcel<'a>, Parcel<'a>)>),
-    Set(Vec<Parcel<'a>>),
     Tuple(Vec<Parcel<'a>>),
     Entry(Box<(Parcel<'a>, Parcel<'a>)>),
     Data(usize, Vec<Parcel<'a>>),
     Enum(usize, usize, Vec<Parcel<'a>>),
     Distinct(usize, Box<Parcel<'a>>),
-    Id(usize, u64),
-    /// First number, count and step.
-    Range(i128, i128, i128),
-    Sender(Arc<SenderEnd<'a>>),
-    Receiver(Arc<ReceiverEnd<'a>>),
-    Mutex(Arc<Lock<'a>>),
-    Atomic(Arc<AtomicI64>),
     Closure(Box<PackedClosure<'a>>),
     /// A declared function.
     Function(usize),
@@ -79,76 +62,45 @@ impl<'a> PackedClosure<'a> {
 impl<'a> Parcel<'a> {
     /// `None` for what belongs to one task. The checker has ruled that out.
     pub fn pack(value: &Value<'a>) -> Option<Parcel<'a>> {
+        if let Some(plain) = Plain::new(value) {
+            return Some(Parcel::Plain(plain));
+        }
         let all = |items: &[Value<'a>]| items.iter().map(Parcel::pack).collect::<Option<Vec<_>>>();
         Some(match value {
-            Value::Void => Parcel::Void,
-            Value::None => Parcel::None,
-            Value::Bool(b) => Parcel::Bool(*b),
-            Value::Int(n) => Parcel::Int(*n),
-            Value::Sized(name, n) => Parcel::Sized(name, *n),
-            Value::Float(n) => Parcel::Float(*n),
-            Value::Decimal(n) => Parcel::Decimal(*n),
-            Value::Date(n) => Parcel::Date(*n),
-            Value::Str(text) => Parcel::Str(Arc::from(&**text)),
-            Value::Bytes(bytes) => Parcel::Bytes(Arc::from(&**bytes)),
-            Value::Char(c) => Parcel::Char(*c),
             Value::List(items) => Parcel::List(all(items)?),
-            Value::Range(range) => Parcel::Range(range.first, range.count, range.step),
-            Value::Map(map) => Parcel::Map(map.entries.iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
-            Value::Set(items) => Parcel::Set(items.keys().map(Parcel::pack).collect::<Option<_>>()?),
+            Value::Map(map) => Parcel::Map(map.entries().iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
             Value::Tuple(items) => Parcel::Tuple(all(items)?),
             Value::Entry(entry) => Parcel::Entry(Box::new((Parcel::pack(&entry.0)?, Parcel::pack(&entry.1)?))),
             Value::Data(id, items) => Parcel::Data(*id, all(items)?),
             Value::Enum(id, variant, items) => Parcel::Enum(*id, *variant, all(items)?),
             Value::Distinct(id, inner) => Parcel::Distinct(*id, Box::new(Parcel::pack(inner)?)),
-            Value::Id(ty, id) => Parcel::Id(*ty, *id),
-            Value::Mutex(lock) => Parcel::Mutex(lock.clone()),
-            Value::Atomic(number) => Parcel::Atomic(number.clone()),
-            Value::Sender(end) => Parcel::Sender(end.clone()),
-            Value::Receiver(end) => Parcel::Receiver(end.clone()),
             Value::Func(func) => match &**func {
                 Func::Closure { params, body, used: Some(used), env } => Parcel::Closure(Box::new(PackedClosure::pack(params, body, used, env)?)),
                 Func::Declared(id, None) => Parcel::Function(*id),
                 _ => return None,
             },
-            Value::Buffer(_) | Value::File(_) | Value::Entity(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) => return None,
+            // Functions are not keys, so a set is either plain or cannot go.
+            _ => return None,
         })
     }
 
     pub fn unpack(&self) -> Value<'a> {
         let all = |items: &[Parcel<'a>]| parts(items.iter().map(Parcel::unpack).collect());
         match self {
-            Parcel::Void => Value::Void,
-            Parcel::None => Value::None,
-            Parcel::Bool(b) => Value::Bool(*b),
-            Parcel::Int(n) => Value::Int(*n),
-            Parcel::Sized(name, n) => Value::Sized(name, *n),
-            Parcel::Float(n) => Value::Float(*n),
-            Parcel::Decimal(n) => Value::Decimal(*n),
-            Parcel::Date(n) => Value::Date(*n),
-            Parcel::Str(text) => Value::text(&**text),
-            Parcel::Bytes(bytes) => Value::Bytes(Rc::from(&**bytes)),
-            Parcel::Char(c) => Value::Char(*c),
+            Parcel::Plain(plain) => plain.value(),
             Parcel::List(items) => Value::List(all(items)),
-            Parcel::Range(first, count, step) => Value::Range(Rc::new(crate::value::Range { first: *first, count: *count, step: *step })),
             Parcel::Map(entries) => {
                 let mut map = Table::default();
                 for (key, value) in entries {
                     map.set(key.unpack(), value.unpack());
                 }
-                Value::Map(Rc::new(map))
+                Value::Map(Arc::new(map))
             }
-            Parcel::Set(items) => Value::set(items.iter().map(Parcel::unpack)),
             Parcel::Tuple(items) => Value::Tuple(all(items)),
-            Parcel::Entry(entry) => Value::Entry(Rc::new((entry.0.unpack(), entry.1.unpack()))),
+            Parcel::Entry(entry) => Value::Entry(Arc::new((entry.0.unpack(), entry.1.unpack()))),
             Parcel::Data(id, items) => Value::Data(*id, all(items)),
             Parcel::Enum(id, variant, items) => Value::Enum(*id, *variant, all(items)),
-            Parcel::Distinct(id, inner) => Value::Distinct(*id, Rc::new(inner.unpack())),
-            Parcel::Id(ty, id) => Value::Id(*ty, *id),
-            Parcel::Mutex(lock) => Value::Mutex(lock.clone()),
-            Parcel::Atomic(number) => Value::Atomic(number.clone()),
-            Parcel::Sender(end) => Value::Sender(end.clone()),
-            Parcel::Receiver(end) => Value::Receiver(end.clone()),
+            Parcel::Distinct(id, inner) => Value::Distinct(*id, Arc::new(inner.unpack())),
             Parcel::Closure(closure) => closure.unpack(),
             Parcel::Function(id) => Value::Func(Rc::new(Func::Declared(*id, None))),
         }
@@ -184,6 +136,9 @@ struct State {
     returning: usize,
     /// Tasks that have not started.
     queue: VecDeque<Job>,
+    /// Threads that ended a task and wait for another, and the tasks that they are about to take.
+    idle: usize,
+    handed: VecDeque<Job>,
     waiting: usize,
     /// How many of those wait for something outside the program, such as a user or a file.
     outside: usize,
@@ -196,8 +151,14 @@ struct State {
 pub(crate) struct Hub {
     state: Mutex<State>,
     changed: Condvar,
+    /// A thread without a task got one.
+    hired: Condvar,
     limit: usize,
+    own: Weak<Hub>,
 }
+
+/// How long a thread waits for another task. Starting a new one takes longer than most small tasks.
+const PATIENCE: Duration = Duration::from_millis(500);
 
 /// Why waiting ended without a result.
 pub(crate) enum Halt {
@@ -209,7 +170,13 @@ pub(crate) enum Halt {
 impl Hub {
     pub fn new() -> Arc<Hub> {
         let limit = std::thread::available_parallelism().map_or(2, |n| n.get().max(2));
-        Arc::new(Hub { state: Mutex::new(State { running: 1, ..State::default() }), changed: Condvar::new(), limit })
+        Arc::new_cyclic(|own| Hub {
+            state: Mutex::new(State { running: 1, ..State::default() }),
+            changed: Condvar::new(),
+            hired: Condvar::new(),
+            limit,
+            own: own.clone(),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -227,12 +194,23 @@ impl Hub {
         while state.running + state.returning < self.limit
             && let Some(job) = state.queue.pop_front()
         {
+            if state.idle > 0 {
+                state.idle -= 1;
+                state.running += 1;
+                state.handed.push_back(job);
+                self.hired.notify_one();
+                continue;
+            }
             let job = Arc::new(Mutex::new(Some(job)));
             let own = job.clone();
+            let hub = self.own.upgrade().expect("in use");
             let run = move || {
                 let job = locked(&own).take();
                 if let Some(job) = job {
                     job();
+                    while let Some(job) = hub.next_job() {
+                        job();
+                    }
                 }
             };
             if let Err(error) = std::thread::Builder::new().stack_size(crate::TASK_STACK).spawn(run) {
@@ -246,6 +224,24 @@ impl Hub {
                 return;
             }
             state.running += 1;
+        }
+    }
+
+    /// Waits a moment for another task, for a thread that ended one.
+    fn next_job(&self) -> Option<Job> {
+        let mut state = self.lock();
+        state.idle += 1;
+        let until = Instant::now() + PATIENCE;
+        loop {
+            if let Some(job) = state.handed.pop_front() {
+                return Some(job);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                state.idle -= 1;
+                return None;
+            }
+            state = self.hired.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 

@@ -9,7 +9,7 @@ use crate::types::Ty;
 use crate::value::*;
 use sha2::Digest;
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<'a> Machine<'a, '_> {
     /// Calls a library function. `ty` is its result type where the call was checked.
@@ -38,7 +38,7 @@ impl<'a> Machine<'a, '_> {
                 },
                 ("open" | "create" | "append", Value::Str(path), _) => self.open_file(name, &path),
                 ("walk", Value::Str(folder), _) => self.walk(&folder),
-                ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Rc::from(&sha2::Sha256::digest(&*bytes)[..]))),
+                ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Arc::from(&sha2::Sha256::digest(&*bytes)[..]))),
                 ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
                 ("write_text", Value::Str(path), Value::Str(text)) => match self.blocking({
                     let (path, text) = (path.to_string(), text.to_string());
@@ -84,35 +84,35 @@ impl<'a> Machine<'a, '_> {
             },
             (_, Value::Range(range)) => match (name, first) {
                 ("step", Value::Int(by)) if by < 1 => crash(span, format!("`step` needs a number of 1 or more, and this is {by}")),
-                ("step", Value::Int(by)) => Ok(Value::Range(Rc::new(range.every(by)))),
-                ("reverse", _) => Ok(Value::Range(Rc::new(range.reverse()))),
+                ("step", Value::Int(by)) => Ok(Value::Range(Arc::new(range.every(by)))),
+                ("reverse", _) => Ok(Value::Range(Arc::new(range.reverse()))),
                 _ => missing(name),
             },
             (_, Value::Map(map)) => Ok(match name {
-                "length" => Value::Int(map.entries.len() as i64),
-                "is_empty" => Value::Bool(map.entries.is_empty()),
+                "length" => Value::Int(map.entries().len() as i64),
+                "is_empty" => Value::Bool(map.entries().is_empty()),
                 "contains_key" => Value::Bool(map.get(&first).is_some()),
-                "keys" => Value::list(map.entries.iter().map(|(k, _)| k.clone()).collect()),
-                "values" => Value::list(map.entries.iter().map(|(_, v)| v.clone()).collect()),
-                "entries" => Value::list(map.entries.iter().map(|e| Value::Entry(Rc::new(e.clone()))).collect()),
+                "keys" => Value::list(map.entries().iter().map(|(k, _)| k.clone()).collect()),
+                "values" => Value::list(map.entries().iter().map(|(_, v)| v.clone()).collect()),
+                "entries" => Value::list(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                 "remove" => {
                     let mut map = map;
-                    Rc::make_mut(&mut map).remove(&first);
+                    Arc::make_mut(&mut map).remove(&first);
                     Value::Map(map)
                 }
                 _ => return missing(name),
             }),
             (_, Value::Set(mut items)) => Ok(match (name, first) {
-                ("length", _) => Value::Int(items.entries.len() as i64),
-                ("is_empty", _) => Value::Bool(items.entries.is_empty()),
+                ("length", _) => Value::Int(items.entries().len() as i64),
+                ("is_empty", _) => Value::Bool(items.entries().is_empty()),
                 ("contains", item) => Value::Bool(items.get(&item).is_some()),
                 ("to_list", _) => Value::list(items.keys().cloned().collect()),
                 ("remove", item) => {
-                    Rc::make_mut(&mut items).remove(&item);
+                    Arc::make_mut(&mut items).remove(&item);
                     Value::Set(items)
                 }
                 ("intersect", Value::Set(other)) => {
-                    Rc::make_mut(&mut items).retain(|item| other.get(item).is_some());
+                    Arc::make_mut(&mut items).retain(|item| other.get(item).is_some());
                     Value::Set(items)
                 }
                 ("is_subset_of", Value::Set(other)) => Value::Bool(items.keys().all(|item| other.get(item).is_some())),
@@ -123,7 +123,7 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    fn list_method(&mut self, mut items: Rc<Parts<'a>>, name: &str, arg: Value<'a>, second: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    fn list_method(&mut self, mut items: Arc<Parts<'a>>, name: &str, arg: Value<'a>, second: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
         let mut call = |item: &Value<'a>| self.call_value(&arg, vec![item.clone()], span);
         let mut chosen = Vec::new();
         Ok(Some(match name {
@@ -146,13 +146,13 @@ impl<'a> Machine<'a, '_> {
             }
             "to_set" => Value::set(items.iter().cloned()),
             "reverse" => {
-                Rc::make_mut(&mut items).reverse();
+                Arc::make_mut(&mut items).reverse();
                 Value::List(items)
             }
             "remove_at" => {
                 let Value::Int(i) = arg else { return Ok(None) };
                 match usize::try_from(i).ok().filter(|i| *i < items.len()) {
-                    Some(i) => Rc::make_mut(&mut items).remove(i),
+                    Some(i) => Arc::make_mut(&mut items).remove(i),
                     None => return crash(span, format!("there is no element {i}; the list has {}, counted from 0", items.len())),
                 };
                 Value::List(items)
@@ -249,11 +249,11 @@ impl<'a> Machine<'a, '_> {
                 for item in items.iter() {
                     let key = call(item)?;
                     match groups.get_mut(&key) {
-                        Some(Value::List(group)) => Rc::make_mut(group).push(item.clone()),
+                        Some(Value::List(group)) => Arc::make_mut(group).push(item.clone()),
                         _ => groups.set(key, Value::list(vec![item.clone()])),
                     }
                 }
-                Value::Map(Rc::new(groups))
+                Value::Map(Arc::new(groups))
             }
             "sum" => {
                 let mut total = ty.and_then(Value::default_of).unwrap_or(Value::Int(0));
@@ -299,17 +299,17 @@ fn call_buffer<'a>(buffer: &Buffer<'a>, name: &str, first: Value<'a>, second: Va
         ("is_empty", ..) => Value::Bool(length == 0),
         ("get", Value::Int(i), _) => usize::try_from(i).ok().and_then(|i| held.get(i).cloned()).unwrap_or(Value::None),
         ("add", item, _) => {
-            Rc::make_mut(&mut held).push(item);
+            Arc::make_mut(&mut held).push(item);
             Value::Void
         }
         ("add_all", Value::List(items), _) => {
-            Rc::make_mut(&mut held).extend(items.iter().cloned());
+            Arc::make_mut(&mut held).extend(items.iter().cloned());
             Value::Void
         }
-        ("remove_last", ..) => Rc::make_mut(&mut held).pop().unwrap_or(Value::None),
+        ("remove_last", ..) => Arc::make_mut(&mut held).pop().unwrap_or(Value::None),
         ("swap", Value::Int(a), Value::Int(b)) => {
             let (a, b) = (place(a)?, place(b)?);
-            Rc::make_mut(&mut held).swap(a, b);
+            Arc::make_mut(&mut held).swap(a, b);
             Value::Void
         }
         ("resize", Value::Int(wanted), item) => {
@@ -317,7 +317,7 @@ fn call_buffer<'a>(buffer: &Buffer<'a>, name: &str, first: Value<'a>, second: Va
                 return crash(span, format!("`resize` needs a length of 0 or more, and this is {wanted}"));
             }
             let Ok(wanted) = usize::try_from(wanted) else { return too_large() };
-            let items = Rc::make_mut(&mut held);
+            let items = Arc::make_mut(&mut held);
             if items.try_reserve(wanted.saturating_sub(length)).is_err() {
                 return too_large();
             }
@@ -325,7 +325,7 @@ fn call_buffer<'a>(buffer: &Buffer<'a>, name: &str, first: Value<'a>, second: Va
             Value::Void
         }
         ("clear", ..) => {
-            *held = Rc::default();
+            *held = Arc::default();
             Value::Void
         }
         ("freeze", ..) => Value::List(std::mem::take(&mut *held)),

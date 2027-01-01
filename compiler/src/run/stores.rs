@@ -79,7 +79,7 @@ impl<'a> Machine<'a, '_> {
                     ty,
                     id: *entity_id,
                     fields: Parts::default().into(),
-                    tables: vec![Rc::default(); if ty == id { info.tables.len() } else { 0 }].into(),
+                    tables: vec![Arc::default(); if ty == id { info.tables.len() } else { 0 }].into(),
                     stored: true.into(),
                     removed: false.into(),
                     owner: 0.into(),

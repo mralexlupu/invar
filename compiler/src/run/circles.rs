@@ -93,11 +93,11 @@ enum Node<'a> {
     Entity(Rc<Entity<'a>>),
     Func(Rc<Func<'a>>),
     Slot(Slot<'a>),
-    Parts(Rc<Parts<'a>>),
-    Map(Rc<Table<'a>>),
+    Parts(Arc<Parts<'a>>),
+    Map(Arc<Table<'a>>),
     Buffer(Rc<Buffer<'a>>),
-    Entry(Rc<(Value<'a>, Value<'a>)>),
-    Distinct(Rc<Value<'a>>),
+    Entry(Arc<(Value<'a>, Value<'a>)>),
+    Distinct(Arc<Value<'a>>),
     Task(Rc<Started<'a>>),
 }
 
@@ -106,11 +106,11 @@ enum Faint<'a> {
     Entity(Weak<Entity<'a>>),
     Func(Weak<Func<'a>>),
     Slot(Weak<Watched<Value<'a>>>),
-    Parts(Weak<Parts<'a>>),
-    Map(Weak<Table<'a>>),
+    Parts(std::sync::Weak<Parts<'a>>),
+    Map(std::sync::Weak<Table<'a>>),
     Buffer(Weak<Buffer<'a>>),
-    Entry(Weak<(Value<'a>, Value<'a>)>),
-    Distinct(Weak<Value<'a>>),
+    Entry(std::sync::Weak<(Value<'a>, Value<'a>)>),
+    Distinct(std::sync::Weak<Value<'a>>),
     Task(Weak<Started<'a>>),
 }
 
@@ -170,21 +170,33 @@ impl<'a> Node<'a> {
     }
 
     fn address(&self) -> usize {
-        each_kind!(self, Node, rc => Rc::as_ptr(rc) as usize)
+        each_kind!(self, Node, rc => std::ptr::from_ref(&**rc) as usize)
     }
     fn count(&self) -> usize {
-        each_kind!(self, Node, rc => Rc::strong_count(rc))
+        match self {
+            Node::Entity(rc) => Rc::strong_count(rc),
+            Node::Func(rc) => Rc::strong_count(rc),
+            Node::Slot(rc) => Rc::strong_count(rc),
+            Node::Buffer(rc) => Rc::strong_count(rc),
+            Node::Task(rc) => Rc::strong_count(rc),
+            // Another thread may hold one of these too, or stop holding it at any moment. Then it is plain, so it leads to
+            // no object of this thread, and it does not matter here whether it counts as used.
+            Node::Parts(arc) => Arc::strong_count(arc),
+            Node::Map(arc) => Arc::strong_count(arc),
+            Node::Entry(arc) => Arc::strong_count(arc),
+            Node::Distinct(arc) => Arc::strong_count(arc),
+        }
     }
     fn faint(&self) -> Faint<'a> {
         match self {
             Node::Entity(rc) => Faint::Entity(Rc::downgrade(rc)),
             Node::Func(rc) => Faint::Func(Rc::downgrade(rc)),
             Node::Slot(rc) => Faint::Slot(Rc::downgrade(rc)),
-            Node::Parts(rc) => Faint::Parts(Rc::downgrade(rc)),
-            Node::Map(rc) => Faint::Map(Rc::downgrade(rc)),
+            Node::Parts(rc) => Faint::Parts(Arc::downgrade(rc)),
+            Node::Map(rc) => Faint::Map(Arc::downgrade(rc)),
             Node::Buffer(rc) => Faint::Buffer(Rc::downgrade(rc)),
-            Node::Entry(rc) => Faint::Entry(Rc::downgrade(rc)),
-            Node::Distinct(rc) => Faint::Distinct(Rc::downgrade(rc)),
+            Node::Entry(rc) => Faint::Entry(Arc::downgrade(rc)),
+            Node::Distinct(rc) => Faint::Distinct(Arc::downgrade(rc)),
             Node::Task(rc) => Faint::Task(Rc::downgrade(rc)),
         }
     }
@@ -222,7 +234,7 @@ impl<'a> Node<'a> {
             Node::Slot(slot) => look(&*slot.peek()?),
             Node::Parts(parts) => parts[piece(parts.len())].iter().for_each(look),
             // Keys come twice, because a map or set keeps them in two places.
-            Node::Map(map) => map.entries[piece(map.entries.len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
+            Node::Map(map) => map.entries()[piece(map.entries().len())].iter().for_each(|(k, v)| [k, k, v].into_iter().for_each(&mut look)),
             Node::Entry(entry) => [&entry.0, &entry.1].into_iter().for_each(look),
             Node::Distinct(inner) => look(inner),
             Node::Buffer(buffer) => look(&Value::List(buffer.items.peek()?.clone())),
@@ -905,10 +917,10 @@ impl<'a> Circles<'a> {
             };
             // Large values are taken apart, so that each step drops only a little.
             let inner = match value {
-                Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => Rc::into_inner(inner),
+                Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => Arc::into_inner(inner),
                 Value::Entity(entity) => Rc::into_inner(entity).map(|e| e.fields.into_inner()),
                 Value::Buffer(buffer) => Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into()),
-                Value::Map(map) | Value::Set(map) => return map.entries.len(),
+                Value::Map(map) | Value::Set(map) => return map.entries().len(),
                 _ => None,
             };
             if let Some(inner) = inner {
@@ -955,7 +967,7 @@ impl<'a> Machine<'a, '_> {
         Value::Func(func)
     }
 
-    pub(super) fn buffer(&mut self, items: Rc<Parts<'a>>) -> Value<'a> {
+    pub(super) fn buffer(&mut self, items: Arc<Parts<'a>>) -> Value<'a> {
         let buffer = Rc::new(Buffer { items: items.into() });
         self.circles.buffers.push(&buffer);
         self.pay_for_new();

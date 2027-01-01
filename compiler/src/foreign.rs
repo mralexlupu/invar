@@ -423,7 +423,7 @@ impl CType {
     }
 
     fn wrap<'a>(&self, value: Value<'a>) -> Value<'a> {
-        self.wraps.iter().rev().fold(value, |value, id| Value::Distinct(*id, Rc::new(value)))
+        self.wraps.iter().rev().fold(value, |value, id| Value::Distinct(*id, Arc::new(value)))
     }
 }
 

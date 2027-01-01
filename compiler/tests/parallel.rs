@@ -659,3 +659,37 @@ fn start_takes_one_function() {
     rejects(&format!("{FAILING}void f() {{ scope s {{ s.start(() => try broken(\"a\")) }} }}"), "`Broken` cannot leave this code");
     stops("ui.start(() => 1)", "`ui.start` works only while a window is open");
 }
+
+#[test]
+fn shared_values_stay_apart() {
+    // What one task changes, no other sees, although they start with the same list.
+    let lists = "data P(String name, Int[] parts)\n\
+        P[]! all = [P(\"a\", [1, 2]), P(\"b\", [3])]\n\
+        scope s {\n var! tasks = [1, 2, 3, 4].map(n => s.spawn(() => {\n var mine = all\n\
+        for i in 0..<200 {\n mine[0].parts += [n]\n mine += [P(\"{n}-{i}\", [n])]\n }\n\
+        return mine[0].parts.sum() + mine.length\n }))\n\
+        for t in tasks { print(\"{t.join()}\") }\n}\n\
+        print(\"{all.length} {all[0].parts.length}\")";
+    // A list that was sent before it held a closure is copied from then on, with what the closure has captured.
+    let closures = "(sendable () => Int)[] work = []\n\
+        Int run_all((sendable () => Int)[] all) {\n var total = 0\n for f in all { total += f() }\n return total\n}\n\
+        for n in [5, 6, 7] {\n var! now = work\n scope s {\n var! t = s.spawn(() => run_all(now))\n print(\"{t.join()}\")\n }\n\
+        work += [() => n]\n}";
+    let maps = "Map<String, Int[]> m = [\"a\": [1]]\nvar! first = m\n\
+        scope s {\n var! t = s.spawn(() => {\n var mine = first\n mine[\"b\"] = [2, 3]\n return mine\n })\n\
+        m[\"c\"] = []\n var! got = t.join()\n print([got, m, first].map(x => x.keys().join(\",\")).join(\" \"))\n}";
+    for (source, expected) in [(lists, "405\n605\n805\n1005\n2 2"), (closures, "0\n5\n11"), (maps, "a,b a,c a")] {
+        prints(source, expected);
+    }
+}
+
+#[test]
+fn threads_are_used_again() {
+    // Many more tasks than a system allows threads, in several scopes, and tasks that wait for others in between.
+    for (source, expected) in [
+        ("var! n = Atomic(0)\nfor _r in 1..=5 { scope s { for i in 1..=3000 { s.spawn(() => n.add(i)) } } }\nprint(\"{n.get()}\")", "22507500"),
+        ("Int deep(Int n) {\n if n == 0 { return 0 }\n scope s {\n var! a = s.spawn(() => deep(n - 1))\n var! b = s.spawn(() => deep(n - 1))\n return a.join() + b.join() + 1\n }\n}\nprint(\"{deep(8)}\")", "255"),
+    ] {
+        prints(source, expected);
+    }
+}

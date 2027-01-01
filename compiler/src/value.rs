@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 pub(crate) type Slot<'a> = Rc<Watched<Value<'a>>>;
 
@@ -27,20 +27,20 @@ pub(crate) enum Value<'a> {
     Decimal(Decimal),
     /// Days since 1970-01-01.
     Date(i64),
-    Str(Rc<str>),
-    Bytes(Rc<[u8]>),
+    Str(Arc<str>),
+    Bytes(Arc<[u8]>),
     Char(char),
-    List(Rc<Parts<'a>>),
-    Range(Rc<Range>),
-    Map(Rc<Table<'a>>),
+    List(Arc<Parts<'a>>),
+    Range(Arc<Range>),
+    Map(Arc<Table<'a>>),
     /// The elements are the keys, and every value is `Void`.
-    Set(Rc<Table<'a>>),
+    Set(Arc<Table<'a>>),
     Buffer(Rc<Buffer<'a>>),
-    Tuple(Rc<Parts<'a>>),
-    Entry(Rc<(Value<'a>, Value<'a>)>),
-    Data(usize, Rc<Parts<'a>>),
-    Enum(usize, usize, Rc<Parts<'a>>),
-    Distinct(usize, Rc<Value<'a>>),
+    Tuple(Arc<Parts<'a>>),
+    Entry(Arc<(Value<'a>, Value<'a>)>),
+    Data(usize, Arc<Parts<'a>>),
+    Enum(usize, usize, Arc<Parts<'a>>),
+    Distinct(usize, Arc<Value<'a>>),
     Entity(Rc<Entity<'a>>),
     Id(usize, u64),
     Func(Rc<Func<'a>>),
@@ -86,8 +86,8 @@ impl Range {
 
 /// What a loop goes over.
 pub(crate) enum Items<'a> {
-    List(Rc<Parts<'a>>),
-    Range(Rc<Range>),
+    List(Arc<Parts<'a>>),
+    Range(Arc<Range>),
 }
 
 impl<'a> Items<'a> {
@@ -101,7 +101,7 @@ impl<'a> Items<'a> {
 
 /// A list that changes in place. It shares its elements with a frozen list until one of them changes.
 pub(crate) struct Buffer<'a> {
-    pub items: Watched<Rc<Parts<'a>>>,
+    pub items: Watched<Arc<Parts<'a>>>,
 }
 
 /// A task, and its result or error if that stayed on this thread.
@@ -110,9 +110,41 @@ pub(crate) struct Started<'a> {
     pub kept: Watched<Option<Result<Value<'a>, Value<'a>>>>,
 }
 
+/// Remembers that a value holds only plain ones, so that this is worked out once. Every change forgets it.
+#[derive(Default)]
+struct Plainness(AtomicBool);
+
+impl Plainness {
+    fn is_known(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+    fn note(&self) {
+        self.0.store(true, Relaxed);
+    }
+    fn forget(&mut self) {
+        *self.0.get_mut() = false;
+    }
+}
+impl Clone for Plainness {
+    fn clone(&self) -> Self {
+        Plainness(self.is_known().into())
+    }
+}
+
 /// The values inside another value.
-#[derive(Clone, Default, PartialEq, Hash)]
-pub(crate) struct Parts<'a>(Vec<Value<'a>>);
+#[derive(Clone, Default)]
+pub(crate) struct Parts<'a>(Vec<Value<'a>>, Plainness);
+
+impl PartialEq for Parts<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Hash for Parts<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl<'a> std::ops::Deref for Parts<'a> {
     type Target = Vec<Value<'a>>;
@@ -122,6 +154,7 @@ impl<'a> std::ops::Deref for Parts<'a> {
 }
 impl<'a> std::ops::DerefMut for Parts<'a> {
     fn deref_mut(&mut self) -> &mut Vec<Value<'a>> {
+        self.1.forget();
         &mut self.0
     }
 }
@@ -133,7 +166,7 @@ impl Drop for Parts<'_> {
             match value {
                 // Weak references do not matter here.
                 Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
-                    if let Some(mut parts) = Rc::into_inner(parts) {
+                    if let Some(mut parts) = Arc::into_inner(parts) {
                         waiting.append(&mut parts.0);
                     }
                 }
@@ -151,13 +184,78 @@ impl Drop for Parts<'_> {
 
 impl<'a> From<Vec<Value<'a>>> for Parts<'a> {
     fn from(values: Vec<Value<'a>>) -> Self {
-        Parts(values)
+        Parts(values, Plainness::default())
     }
 }
 
 /// Shares the values inside a `data` value, tuple, list or variant.
-pub(crate) fn parts(values: Vec<Value<'_>>) -> Rc<Parts<'_>> {
-    Rc::new(Parts(values))
+pub(crate) fn parts(values: Vec<Value<'_>>) -> Arc<Parts<'_>> {
+    Arc::new(values.into())
+}
+
+/// A value that nothing can change, with everything in it: text, numbers, and lists or `data` made of them. Threads can share it.
+pub(crate) struct Plain<'a>(Value<'a>);
+
+// SAFETY: `new` lets in only values whose counters are atomic all the way down. None of them has a part that can change
+// without `&mut`, except for `Plainness`, which is atomic, and what tasks are meant to share, which has its own locks.
+unsafe impl Send for Plain<'_> {}
+unsafe impl Sync for Plain<'_> {}
+
+impl<'a> Plain<'a> {
+    /// `None` if it holds something that belongs to one thread.
+    pub fn new(value: &Value<'a>) -> Option<Self> {
+        is_plain(value).then(|| Plain(value.clone()))
+    }
+    pub fn value(&self) -> Value<'a> {
+        self.0.clone()
+    }
+}
+
+impl Clone for Plain<'_> {
+    fn clone(&self) -> Self {
+        Plain(self.0.clone())
+    }
+}
+
+fn is_plain(value: &Value) -> bool {
+    // Not by recursion, because a chain of values can be long.
+    let mut waiting = vec![value];
+    let mut seen: Vec<&Plainness> = Vec::new();
+    while let Some(value) = waiting.pop() {
+        match value {
+            Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+                if !parts.1.is_known() {
+                    seen.push(&parts.1);
+                    waiting.extend(parts.0.iter().filter(|v| !is_simple(v)));
+                }
+            }
+            Value::Map(table) | Value::Set(table) => {
+                if !table.plainness.is_known() {
+                    seen.push(&table.plainness);
+                    waiting.extend(table.entries.iter().flat_map(|(k, v)| [k, v]).filter(|v| !is_simple(v)));
+                }
+            }
+            Value::Entry(entry) => waiting.extend([&entry.0, &entry.1]),
+            Value::Distinct(_, inner) => waiting.push(inner),
+            _ if is_simple(value) => {}
+            _ => return false,
+        }
+    }
+    seen.into_iter().for_each(Plainness::note);
+    true
+}
+
+/// Plain, and without values inside.
+fn is_simple(value: &Value) -> bool {
+    match value {
+        Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => true,
+        Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Range(_) | Value::Id(..) => true,
+        // Made to be shared.
+        Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) => true,
+        // Listed in full, so that a new kind of value is not forgotten here.
+        Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
+        Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::File(_) => false,
+    }
 }
 
 /// An entity or a store.
@@ -166,7 +264,7 @@ pub(crate) struct Entity<'a> {
     pub id: u64,
     pub fields: Watched<Parts<'a>>,
     /// For a store: the contents of each table.
-    pub tables: Watched<Vec<Rc<Parts<'a>>>>,
+    pub tables: Watched<Vec<Arc<Parts<'a>>>>,
     /// Kept in a table, or a store itself.
     pub stored: Cell<bool>,
     pub removed: Cell<bool>,
@@ -200,18 +298,25 @@ pub(crate) struct Env<'a> {
 /// A map that remembers the order in which keys were added.
 #[derive(Clone, Default)]
 pub(crate) struct Table<'a> {
-    pub entries: Vec<(Value<'a>, Value<'a>)>,
+    entries: Vec<(Value<'a>, Value<'a>)>,
     places: HashMap<Value<'a>, usize>,
+    plainness: Plainness,
 }
 
 impl<'a> Table<'a> {
+    /// In the order in which the keys were added.
+    pub fn entries(&self) -> &[(Value<'a>, Value<'a>)] {
+        &self.entries
+    }
     pub fn get(&self, key: &Value<'a>) -> Option<&Value<'a>> {
         self.places.get(key).map(|&i| &self.entries[i].1)
     }
     pub fn get_mut(&mut self, key: &Value<'a>) -> Option<&mut Value<'a>> {
+        self.plainness.forget();
         self.places.get(key).map(|&i| &mut self.entries[i].1)
     }
     pub fn set(&mut self, key: Value<'a>, value: Value<'a>) {
+        self.plainness.forget();
         match self.places.get(&key) {
             Some(&i) => self.entries[i].1 = value,
             None => {
@@ -222,6 +327,7 @@ impl<'a> Table<'a> {
     }
     /// Keeps only the entries whose key passes the test.
     pub fn retain(&mut self, mut test: impl FnMut(&Value<'a>) -> bool) {
+        self.plainness.forget();
         self.entries.retain(|(key, _)| test(key));
         self.places = self.entries.iter().enumerate().map(|(i, (key, _))| (key.clone(), i)).collect();
     }
@@ -304,7 +410,7 @@ impl Hash for Value<'_> {
 }
 
 impl<'a> Value<'a> {
-    pub fn text(text: impl Into<Rc<str>>) -> Self {
+    pub fn text(text: impl Into<Arc<str>>) -> Self {
         Value::Str(text.into())
     }
     pub fn list(items: Vec<Value<'a>>) -> Self {
@@ -314,7 +420,7 @@ impl<'a> Value<'a> {
     pub fn set(items: impl IntoIterator<Item = Value<'a>>) -> Self {
         let mut table = Table::default();
         items.into_iter().for_each(|item| table.set(item, Value::Void));
-        Value::Set(Rc::new(table))
+        Value::Set(Arc::new(table))
     }
     pub fn is_none(&self) -> bool {
         matches!(self, Value::None)
@@ -371,8 +477,8 @@ impl<'a> Value<'a> {
             Ty::Bool => Value::Bool(false),
             Ty::Str => Value::text(""),
             Ty::List(_) => Value::list(Vec::new()),
-            Ty::Map(..) => Value::Map(Rc::default()),
-            Ty::Set(_) => Value::Set(Rc::default()),
+            Ty::Map(..) => Value::Map(Arc::default()),
+            Ty::Set(_) => Value::Set(Arc::default()),
             Ty::Optional(_) | Ty::None => Value::None,
             _ => return Option::None,
         })

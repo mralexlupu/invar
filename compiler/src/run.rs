@@ -331,7 +331,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     /// One of the built-in errors, which each hold a message.
-    pub fn failure<T>(&self, name: &str, message: impl Into<Rc<str>>) -> Eval<'a, T> {
+    pub fn failure<T>(&self, name: &str, message: impl Into<Arc<str>>) -> Eval<'a, T> {
         let id = self.type_id(name).expect("a built-in type");
         Err(Stop::Fail(Value::Data(id, parts(vec![Value::text(message)]))))
     }
@@ -696,7 +696,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let (Value::Int(start), Value::Int(end)) = (self.expr(start, env)?, self.expr(end, env)?) else {
                     return unsupported(span, "this range");
                 };
-                Value::Range(Rc::new(Range::new(start.into(), i128::from(end) + i128::from(*inclusive))))
+                Value::Range(Arc::new(Range::new(start.into(), i128::from(end) + i128::from(*inclusive))))
             }
             ExprKind::Range { .. } => return unsupported(span, "a range without an end"),
             ExprKind::Map(entries) => {
@@ -705,7 +705,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     let key = self.expr(key, env)?;
                     map.set(key, self.expr(value, env)?);
                 }
-                Value::Map(Rc::new(map))
+                Value::Map(Arc::new(map))
             }
             ExprKind::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -719,7 +719,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 for (name, value) in fields {
                     let value = self.expr(value, env)?;
                     if let Some(field) = self.data_field(id, &name.text) {
-                        Rc::make_mut(&mut values)[field] = value;
+                        Arc::make_mut(&mut values)[field] = value;
                     }
                 }
                 Value::Data(id, values)
@@ -1325,7 +1325,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                             Value::List(items) => items,
                             _ => return unsupported(span, "this buffer"),
                         },
-                        _ => Rc::default(),
+                        _ => Arc::default(),
                     };
                     return Ok(Some(self.buffer(items)));
                 }
@@ -1594,7 +1594,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         match &self.program.types[id].kind {
             TypeKindInfo::Distinct(_) => {
                 let [arg] = args else { return unsupported(span, "this") };
-                Ok(Value::Distinct(id, Rc::new(self.expr(&arg.value, env)?)))
+                Ok(Value::Distinct(id, Arc::new(self.expr(&arg.value, env)?)))
             }
             TypeKindInfo::Data(fields) => {
                 let values = match self.headers.get(&id).copied() {
@@ -1624,7 +1624,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             ty: id,
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             fields: Parts::from(fields).into(),
-            tables: vec![Rc::default(); info.tables.len()].into(),
+            tables: vec![Arc::default(); info.tables.len()].into(),
             stored: info.is_store.into(),
             removed: false.into(),
             owner: 0.into(),
@@ -1716,7 +1716,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Some(Change::Field(entity, field, old)) => entity.fields.borrow_mut()[field] = old,
                 Some(Change::Added(store, table, item)) => {
                     let mut tables = store.tables.borrow_mut();
-                    let items = Rc::make_mut(&mut tables[table]);
+                    let items = Arc::make_mut(&mut tables[table]);
                     if let Some(i) = position(items, &item) {
                         items.remove(i);
                     }
@@ -1724,7 +1724,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     item.owner.set(0);
                 }
                 Some(Change::Removed(store, table, index, item)) => {
-                    Rc::make_mut(&mut store.tables.borrow_mut()[table]).insert(index, Value::Entity(item.clone()));
+                    Arc::make_mut(&mut store.tables.borrow_mut()[table]).insert(index, Value::Entity(item.clone()));
                     item.stored.set(true);
                     item.removed.set(false);
                 }
@@ -1844,7 +1844,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             if item.removed.get() {
                 return crash(span, format!("this `{}` was removed, so it cannot be added again", self.program.types[item.ty].name));
             }
-            Rc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
+            Arc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
             item.stored.set(true);
             item.owner.set(key(&store));
             self.log.push(Change::Added(store.clone(), table, item.clone()));
@@ -1852,7 +1852,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
         let Some(index) = place else { return Ok(Value::Void) };
         self.unlink(item)?;
-        Rc::make_mut(&mut store.tables.borrow_mut()[table]).remove(index);
+        Arc::make_mut(&mut store.tables.borrow_mut()[table]).remove(index);
         item.stored.set(false);
         item.removed.set(true);
         self.log.push(Change::Removed(store.clone(), table, index, item.clone()));
@@ -1883,7 +1883,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                     (_, Value::Set(items)) if items.keys().all(|v| matches!(v, Value::Entity(_))) => {
                         let mut rest = items.clone();
-                        Rc::make_mut(&mut rest).remove(&target);
+                        Arc::make_mut(&mut rest).remove(&target);
                         changes.push((holder.clone(), i, Value::Set(rest)));
                     }
                     _ if holder.stored.get() => {
@@ -1932,7 +1932,7 @@ fn any_inside<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Value<'a>) -> bool) -
         Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
             items.iter().any(|v| any_inside(v, test))
         }
-        Value::Map(map) => map.entries.iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
+        Value::Map(map) => map.entries().iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
         Value::Set(items) => items.keys().any(|v| any_inside(v, test)),
         Value::Entry(entry) => any_inside(&entry.0, test) || any_inside(&entry.1, test),
         Value::Distinct(_, inner) => any_inside(inner, test),
@@ -1952,11 +1952,11 @@ pub(crate) fn outside_buffer<'a, T>(index: i64, length: usize, span: Span) -> Ev
 fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
     let Some((step, rest)) = steps.split_first() else { return change(value) };
     match (value, step) {
-        (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => walk(&mut Rc::make_mut(fields)[*i], rest, change),
+        (Value::Data(_, fields) | Value::Tuple(fields) | Value::Enum(_, _, fields), Step::Field(i)) => walk(&mut Arc::make_mut(fields)[*i], rest, change),
         (Value::List(items), Step::Index(Value::Int(i), span)) => {
             let length = items.len();
             match usize::try_from(*i).ok().filter(|i| *i < length) {
-                Some(i) => walk(&mut Rc::make_mut(items)[i], rest, change),
+                Some(i) => walk(&mut Arc::make_mut(items)[i], rest, change),
                 None => out_of_range(*i, length, *span),
             }
         }
@@ -1964,12 +1964,12 @@ fn walk<'a>(value: &mut Value<'a>, steps: &[Step<'a>], change: &mut dyn FnMut(&m
             let mut items = buffer.items.borrow_mut();
             let length = items.len();
             match usize::try_from(*i).ok().filter(|i| *i < length) {
-                Some(i) => walk(&mut Rc::make_mut(&mut items)[i], rest, change),
+                Some(i) => walk(&mut Arc::make_mut(&mut items)[i], rest, change),
                 None => outside_buffer(*i, length, *span),
             }
         }
         (Value::Map(map), Step::Index(key, span)) => {
-            let map = Rc::make_mut(map);
+            let map = Arc::make_mut(map);
             if let Some(value) = map.get_mut(key) {
                 return walk(value, rest, change);
             }
@@ -2065,16 +2065,16 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
         (Value::Int(a), Value::Decimal(b)) => decimal(Decimal::whole(a.into()), *b)?,
         (Value::Sized(_, a), Value::Decimal(b)) => decimal(Decimal::whole(a), *b)?,
         (Value::List(mut a), Value::List(b)) => {
-            Rc::make_mut(&mut a).extend(b.iter().cloned());
+            Arc::make_mut(&mut a).extend(b.iter().cloned());
             Value::List(a)
         }
         (Value::Set(mut a), Value::Set(b)) if op == Add => {
-            let all = Rc::make_mut(&mut a);
+            let all = Arc::make_mut(&mut a);
             b.keys().for_each(|item| all.set(item.clone(), Value::Void));
             Value::Set(a)
         }
         (Value::Set(mut a), Value::Set(b)) if op == Sub => {
-            Rc::make_mut(&mut a).retain(|item| b.get(item).is_none());
+            Arc::make_mut(&mut a).retain(|item| b.get(item).is_none());
             Value::Set(a)
         }
         _ => return unsupported(span, "this calculation"),
