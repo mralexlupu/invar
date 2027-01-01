@@ -6,7 +6,7 @@ use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
 /// Its modules, some of which the interpreter uses too. Only those in `runtime` export functions.
-const MORE: [&str; 6] = ["runtime/collections.rs", "runtime/json.rs", "runtime/numbers.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs"];
+const MORE: [&str; 7] = ["runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs"];
 
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|e| panic!("cannot start {command:?}: {e}"));
@@ -34,7 +34,7 @@ fn main() {
     let source: String = [SOURCE].iter().chain(&MORE).map(|file| std::fs::read_to_string(file).unwrap()).collect();
     let exported = source.split("extern \"C\" fn ").skip(1).filter_map(|rest| rest.split(['(', '<']).next()).filter(|name| name.starts_with("invar_"));
     let mut ld = Command::new("ld");
-    ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end"]);
+    ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end", "-u", "invar_reading"]);
     for name in exported {
         ld.args(["-u", name]);
     }

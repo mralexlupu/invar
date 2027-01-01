@@ -905,6 +905,196 @@ this is nested too deeply (line 1)"#,
     ]);
 }
 
+/// Groups of items that link to each other in every way there is, with rules that read other entities.
+const HALL: &str = r#"data Bad(Int n)
+data Tag(String text, Item? about)
+enum Mood { Calm, Upset(Int level) }
+entity Group(String name) {
+    many Item items by group
+    many Item guests by host
+    Int limit = 30
+    Int total => items.map(i => i.size).sum()
+    rule "a group has a name": not name.is_blank()
+    rule "a group is not too full": total <= limit
+    action rename(String new_name) { name = new_name }
+    action set_limit(Int n) when n != limit { limit = n }
+}
+entity Item(Group! group, Int size) {
+    expose group.name, group.total
+    Group? host
+    Item? next
+    Item[] friends
+    Set<Item> fans
+    Tag[] tags
+    Map<String, Int> notes
+    Mood mood = .Calm
+    Decimal price = 1.5
+    rule "sizes are positive": size > 0
+    rule "friends are small": friends.all(f => f.size < 9)
+    rule "the host differs": host == none or host != group
+    action resize(Int n) when n != size { size = n }
+    action visit(Group? g) { host = g }
+    action link(Item? other) { next = other }
+    action befriend(Item other) { friends += [other] }
+    action admire(Item other) { fans += [other] }
+    action tag(String text, Item? about) { tags += [Tag(text, about)] }
+    action note(String key, Int n) {
+        notes[key] = n
+        mood = .Upset(n)
+        price *= 2
+    }
+    action retag(Int i, String text) { tags[i].text = text }
+    action grow_all(Int by) {
+        for friend in friends { try friend.resize(friend.size + by) }
+        size += by
+        if by == 3 { fail Bad(by) }
+    }
+    action mixed(Int by) {
+        try resize(size + by)
+        grow_all(by) catch e { _ = e }
+        try note("m", by)
+    }
+}
+store Hall {
+    table Group groups
+    table Item all
+    Int changes
+    String[] log
+    rule "at most 7 items": all.length <= 7
+    rule "few changes": changes < 40
+    action start(String name) {
+        changes += 1
+        return groups.add(Group(name))
+    }
+    action put(Group group, Int size) {
+        changes += 1
+        log += ["put {size}"]
+        return all.add(Item(group, size))
+    }
+    action drop(Item item) {
+        try all.remove(item)
+        log += ["drop {item.size}"]
+    }
+    action close(Group group) { try groups.remove(group) }
+    action clear(Group group) {
+        for item in group.items { try all.remove(item) }
+        try groups.remove(group)
+    }
+    action swap(Item a, Item b) {
+        var! size = a.size
+        try a.resize(b.size)
+        try b.resize(size)
+        try a.befriend(b)
+    }
+    action try_all(Item a, Item b, Int n) {
+        _ = put(a.group, n) catch a
+        drop(b) catch e { _ = e }
+        a.resize(n) catch return n
+        return -n
+    }
+    action again(Item item) { _ = all.add(item) }
+}
+String show(Item? item) => if item != none { "{item.size}" } else { "-" }
+void dump(Hall hall) {
+    print("  {hall.changes} {hall.log} {hall.groups.map(g => "{g.name}/{g.limit}/{g.total}/{g.items.map(i => i.size)}/{g.guests.length}")}")
+    for i in hall.all {
+        print("  {i.id} {i.size} {i.name} {i.total} {i.host?.name} {show(i.next)} {i.friends.map(f => f.size)} {i.fans.to_list().map(f => f.size)} {i.tags.map(t => "{t.text}{show(t.about)}")} {i.notes} {i.mood} {i.price}")
+    }
+}
+Hall! hall = Hall.in_memory()
+Hall! other = Hall.in_memory()
+Group[] gs
+Item[] is
+Group! far = try other.start("far")
+Item! far_item = try other.put(far, 2)
+Group! near = try hall.start("near")
+Item! near_item = try hall.put(near, 2)
+gs += [near]
+is += [near_item]
+_ = gs
+_ = is
+"#;
+
+#[test]
+fn entities_and_actions() {
+    let code = r#"
+Item! a = try hall.put(near, 3)
+Item! b = try hall.put(near, 4)
+dump(hall)
+void tell(String? problem) { print(problem ?? "done") }
+String? tried(() => void fails NotAllowed | RuleBroken | StillReferenced | Bad work) {
+    work() catch e { return match e { NotAllowed n => n.message, RuleBroken r => r.message, StillReferenced s => s.message, Bad b => "bad {b.n}" } }
+    return none
+}
+tell(tried(() => try a.resize(40)))
+tell(tried(() => try a.resize(3)))
+tell(tried(() => try a.befriend(b)))
+tell(tried(() => try b.resize(9)))
+tell(tried(() => try a.grow_all(3)))
+tell(tried(() => try a.mixed(2)))
+tell(tried(() => try a.link(b)))
+tell(tried(() => try a.admire(b)))
+tell(tried(() => try near.rename(" ")))
+tell(tried(() => try hall.close(near)))
+dump(hall)
+tell(tried(() => try hall.drop(b)))
+dump(hall)
+tell(tried(() => try b.resize(1)))
+tell(tried(() => try a.befriend(b)))
+tell(tried(() => try a.visit(far)))
+tell(tried(() => try a.tag("x", near_item)))
+tell(tried(() => try hall.drop(near_item)))
+print("{try hall.try_all(a, a, 2)} {try hall.try_all(a, near_item, 3)}")
+dump(hall)
+tell(tried(() => try hall.clear(near)))
+dump(hall)
+print("{far_item.name} {far.items.length} {gs.length} {is.length} {a == b} {[a, b].contains(b)} {a.id == a.id}")
+"#;
+    let (out, error) = same("entities", &[&format!("{HALL}{code}")]).remove(0);
+    assert_eq!(error, "");
+    for expected in ["a group is not too full", "`resize` is not allowed now", "friends are small", "bad 3", "a group has a name", "a `Item` still needs this `Group`", "this `Item` was removed", "a `Item` cannot hold a removed `Item`", "a `Item` cannot hold a `Group` of another store", "a `Item` still needs this `Item`"] {
+        assert!(out.contains(expected), "{expected}\n{out}");
+    }
+    stops("entity_bugs", &[
+        (&format!("{HALL}Hall! third = Hall.in_memory()\ntry third.again(far_item)"), "this `Item` is already in another store"),
+        (&format!("{HALL}try hall.drop(near_item)\ntry hall.again(near_item)"), "this `Item` was removed, so it cannot be added again"),
+        ("entity A(Int n) { }\nstore S {\n    table A as\n    action go() { _ = A(1) }\n}\nS! s = S.in_memory()\ntry s.go()", "this new `A` was not added to its table before the action ended"),
+        ("store S {\n    Int n\n    rule \"positive\": n > 0\n}\nS! s = S.in_memory()\nprint(\"{s.n}\")", "a new `S` breaks its own rule \"positive\""),
+    ]);
+}
+
+/// The model of the invoicing app, without its window and file.
+#[test]
+fn the_invoicing_model() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/12_invoicing_app.invar")).unwrap();
+    let (model, _) = source.split_once("// ---------------------------------------------------------------- Window").unwrap();
+    let code = r#"
+Date! day = Date(2027, 1, 15)
+Books! books = Books.in_memory()
+Customer! acme = try books.add_customer("Acme", "billing@acme.example")
+Invoice! invoice = try books.start_invoice(acme)
+books.issue(invoice, day) catch e { print("{e}") }
+try invoice.add_line(Line("Design", 2, 50, 20))
+try invoice.add_line(Line("Hosting", 1, 12.5, 9))
+try books.issue(invoice, day)
+invoice.pay(200, day) catch e { print("{e}") }
+invoice.pay(0.005, day) catch e { print("{e}") }
+try invoice.pay(33.63, day)
+print(document(invoice))
+print("{acme.owed} {invoice.status(day.plus_days(30))} {invoice.status(day.plus_days(31))} {books.next_number}")
+books.remove_customer(acme) catch e { print("{e}") }
+try invoice.pay(100, day)
+print("{invoice.status(day)} {acme.invoices.length}")
+"#;
+    prints(
+        "invoicing",
+        &format!("{model}{code}"),
+        "NotAllowed(message: \"`issue` is not allowed now\")\nRuleBroken(message: \"payments do not exceed the total\")\nNotAllowed(message: \"`pay` is not allowed now\")\n\
+        Invoice 1\nTo: Acme\n\n2 x Design: 120.00\n1 x Hosting: 13.63\n\nNet: 112.50\nVAT: 21.13\nTotal: 133.63\n\
+        100 Open Overdue 2\nStillReferenced(message: \"a `Invoice` still needs this `Customer`\")\nPaid 1",
+    );
+}
+
 #[test]
 fn long_chains_are_freed() {
     prints(
@@ -1042,7 +1232,7 @@ fn what_cannot_be_compiled_is_refused() {
         ("Bytes? a\nprint(\"{a == none}\")", "a value of this type cannot be compiled"),
         ("var! a = Mutex(0)\nprint(\"{a.get()}\")", "`Mutex` cannot be compiled"),
         ("defer print(\"a\")", "`defer` cannot be compiled"),
-        ("entity A(Int n) { }\nA! a = A(1)\nprint(\"{a.n}\")", "a value of this type cannot be compiled"),
+        ("store S {\n    Int n\n}\nS! s = try S.open(\"a\")\nprint(\"{s.n}\")", "`S.open` cannot be compiled"),
         ("data A(() => Int f)\nprint(json.encode(A(() => 1)))", "JSON for a value of this type cannot be compiled"),
         ("var! a = Buffer<Int>()\nprint(\"{a.length}\")", "`Buffer` cannot be compiled"),
     ] {

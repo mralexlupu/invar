@@ -25,7 +25,7 @@ screen readers are still to come. The
 interpreter saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
 and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains the interpreter and
 the source. On Linux, `invar build --native` makes real machine code with LLVM, so far only from programs without
-entities, stores, windows and tasks. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
+saved stores, windows and tasks. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
 circles of references is freed in small steps.
 
 - [SPEC.md](SPEC.md): the language

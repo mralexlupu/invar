@@ -9,8 +9,10 @@ const RANGE: &str = "{ i128, i128, i128 }";
 /// A variable, or a part of one, that is assigned.
 #[derive(Clone)]
 struct Place {
-    /// The address of the variable.
+    /// The address of the variable, or of the field of an entity.
     root: String,
+    /// For a field, what notes its value before a change, in case the action has to be undone.
+    save: Option<String>,
     ty: Ty,
     steps: Vec<Step>,
 }
@@ -47,7 +49,7 @@ impl<'a> Writer<'a> {
     }
 
     /// The name of what describes an element of a collection.
-    fn type_name(&mut self, ty: &Ty) -> String {
+    pub(super) fn type_name(&mut self, ty: &Ty) -> String {
         let name = format!("@t{}", self.type_number(ty));
         if self.wanted.insert(name.clone()) {
             self.jobs.push(Job::Type(ty.clone(), name.clone()));
@@ -111,7 +113,7 @@ impl<'a> Writer<'a> {
             }
         });
         let size = self.size_of(&written);
-        let _ = writeln!(self.globals, "{name} = internal constant {{ i64, ptr, ptr, ptr, ptr, ptr, ptr }} {{ i64 {size}, {} }}", functions.join(", "));
+        let _ = writeln!(self.globals, "{name} = internal constant {{ i64, ptr, ptr, ptr, ptr, ptr, ptr, i64 }} {{ i64 {size}, {}, i64 {} }}", functions.join(", "), i32::from(self.dropper(ty) == Some("invar_drop_object")));
         Ok(())
     }
 
@@ -120,7 +122,7 @@ impl<'a> Writer<'a> {
             Ty::List(element) => {
                 let element = self.type_name(element);
                 let functions = ["@invar_list_free", "null", "@invar_list_show", "@invar_list_equal", "@invar_list_hash"];
-                self.declare_kind(name, functions, &self.size_of("{ i64, ptr, ptr, i64, i64 }"), -1, [&element, "null"]);
+                self.declare_kind(name, functions, &self.size_of("{ i64, ptr, ptr, i64, i64 }"), -3, [&element, "null", "null", "null", "0"]);
             }
             Ty::Map(..) | Ty::Set(_) => {
                 let (key, value) = match ty {
@@ -129,7 +131,7 @@ impl<'a> Writer<'a> {
                     _ => return refuse(Span::default(), "this"),
                 };
                 let functions = ["@invar_map_free", "null", "@invar_map_show", "@invar_map_equal", "@invar_map_hash"];
-                self.declare_kind(name, functions, &self.size_of("{ i64, ptr, ptr }"), -1, [&key, &value]);
+                self.declare_kind(name, functions, &self.size_of("{ i64, ptr, ptr }"), -4, [&key, &value, "null", "null", "0"]);
             }
             Ty::Tuple(types) => {
                 let before: Vec<String> = (0..types.len()).map(|i| if i == 0 { "(" } else { ", " }.into()).collect();
@@ -540,14 +542,31 @@ impl<'a> Writer<'a> {
 
     // ------------------------------------------------------------ Assignment
 
+    /// A field of an entity, which stays held until whoever called `find_place` drops it.
+    fn entity_place(&mut self, entity: Val, name: &str, span: Span) -> Made<Place> {
+        self.hold(&entity);
+        let Some((i, ty)) = self.entity_field(&entity.ty, name) else { return refuse(span, "a change to this") };
+        let types = self.entity_types(&entity.ty);
+        let (root, offset, kind) = (self.field_place(&entity.code, &types, i, span)?, self.offset_of(&types, i)?, self.type_name(&ty));
+        let save = format!("call void @invar_save_field(ptr {}, i64 {offset}, ptr {kind})", entity.code);
+        Ok(Place { root, save: Some(save), ty, steps: Vec::new() })
+    }
+
     /// Works out what is assigned. Keys stay held until whoever called this drops them.
     fn find_place(&mut self, expr: &'a Expr) -> Made<Place> {
         match &expr.kind {
             ExprKind::Name(name) => match self.local(name) {
-                Some((ty, root)) => Ok(Place { root, ty, steps: Vec::new() }),
-                None => refuse(expr.span, "a change to this"),
+                Some((ty, root)) => Ok(Place { root, save: None, ty, steps: Vec::new() }),
+                None => {
+                    let this = self.this(expr.span)?;
+                    self.entity_place(this, name, expr.span)
+                }
             },
             ExprKind::Member { object, name, .. } => {
+                if self.is_entity_expr(object) {
+                    let entity = self.link(object)?;
+                    return self.entity_place(entity, &name.text, name.span);
+                }
                 let mut place = self.find_place(object)?;
                 // Whether an element is there shows before the new value is worked out.
                 let Ty::Named(id) = self.read_place(&place)?.ty else { return refuse(name.span, "a change to this") };
@@ -622,6 +641,9 @@ impl<'a> Writer<'a> {
     /// The address of a part of a variable, after the first `count` steps. On the way there, whatever somebody else holds too is
     /// copied, so that only this variable changes.
     fn walk(&mut self, place: &Place, count: usize) -> Made<(String, Ty)> {
+        if let Some(save) = &place.save {
+            self.line(save);
+        }
         let (mut at, mut ty) = (place.root.clone(), place.ty.clone());
         for step in &place.steps[..count] {
             let span = if let Step::Index(_, span) = step { *span } else { Span::default() };

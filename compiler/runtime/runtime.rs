@@ -9,6 +9,7 @@ mod dates;
 #[allow(dead_code)]
 #[path = "../src/decimal.rs"]
 mod decimal;
+mod entities;
 mod json;
 #[allow(dead_code)]
 #[path = "../src/json_text.rs"]
@@ -156,6 +157,33 @@ pub struct Kind {
     /// For a collection, the types of its elements, or of its keys and values.
     first: *const collections::Type,
     second: *const collections::Type,
+    /// For an entity, what its type is like.
+    entity: *const entities::Info,
+    /// The places of the fields that are objects or `none`.
+    links: *const usize,
+    link_count: usize,
+}
+
+// The `id` of kinds that are not declared types.
+/// A closure, or the box of a variable that one uses.
+const FUNCTION: i64 = -2;
+const LIST: i64 = -3;
+const MAP: i64 = -4;
+
+/// Calls a function with every object that an object holds itself. Some may be null.
+unsafe fn for_each_held(object: *const Object, mut work: impl FnMut(*const Object)) {
+    unsafe {
+        let kind = (*object).kind;
+        match kind.id {
+            LIST => (*object.cast::<collections::List>()).for_each_held(&mut work),
+            MAP => (*object.cast::<collections::Map>()).for_each_held(&mut work),
+            _ => {
+                for i in 0..kind.link_count {
+                    work(*object.cast::<u8>().add(*kind.links.add(i)).cast::<*const Object>());
+                }
+            }
+        }
+    }
 }
 
 fn object_layout(size: usize) -> Layout {

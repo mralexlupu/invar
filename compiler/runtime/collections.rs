@@ -21,15 +21,23 @@ pub struct Type {
     hash: unsafe extern "C" fn(*const u8) -> u64,
     /// Negative, zero or positive. `None` if elements have no order.
     compare: Option<unsafe extern "C" fn(*const u8, *const u8) -> i32>,
+    /// Not 0 if an element is an object or `none`.
+    holds: i64,
 }
 
 impl Type {
-    unsafe fn keep(&self, element: *const u8) {
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
+    pub(super) fn holds_objects(&self) -> bool {
+        self.holds != 0
+    }
+    pub(super) unsafe fn keep(&self, element: *const u8) {
         if let Some(keep) = self.keep {
             unsafe { keep(element) };
         }
     }
-    unsafe fn drop(&self, element: *const u8) {
+    pub(super) unsafe fn drop(&self, element: *const u8) {
         if let Some(drop) = self.drop {
             unsafe { drop(element) };
         }
@@ -95,6 +103,21 @@ impl Row {
         }
         self.length -= 1;
     }
+    /// Takes over the reference of an element, which comes before the one that is at `i` now.
+    unsafe fn insert(&mut self, ty: &Type, i: usize, element: *const u8) {
+        self.reserve(ty, 1);
+        unsafe {
+            let at = self.at(ty, i);
+            at.add(ty.size).copy_from(at, (self.length - i) * ty.size);
+            at.copy_from_nonoverlapping(element, ty.size);
+        }
+        self.length += 1;
+    }
+    unsafe fn for_each_held(&self, ty: &Type, work: &mut dyn FnMut(*const Object)) {
+        if ty.holds_objects() {
+            (0..self.length).for_each(|i| work(unsafe { *self.at(ty, i).cast::<*const Object>() }));
+        }
+    }
     unsafe fn free(&mut self, ty: &Type) {
         unsafe {
             if ty.drop.is_some() {
@@ -142,6 +165,14 @@ impl List {
     }
     pub(super) fn element(&self, i: usize) -> *const u8 {
         self.row.at(elements(self), i)
+    }
+    /// Only for a list that nobody else holds.
+    pub(super) unsafe fn insert(&mut self, i: usize, element: *const u8) {
+        let ty = elements(self);
+        unsafe { self.row.insert(ty, i, element) };
+    }
+    pub(super) unsafe fn for_each_held(&self, work: &mut dyn FnMut(*const Object)) {
+        unsafe { self.row.for_each_held(elements(self), work) };
     }
 }
 
@@ -408,6 +439,14 @@ impl Map {
     }
     pub(super) fn value(&self, i: usize) -> *const u8 {
         unsafe { inside(self).values.at(second(self.object.kind).expect("this is a map"), i) }
+    }
+    pub(super) unsafe fn for_each_held(&self, work: &mut dyn FnMut(*const Object)) {
+        unsafe {
+            inside(self).keys.for_each_held(first(self.object.kind), work);
+            if let Some(ty) = second(self.object.kind) {
+                inside(self).values.for_each_held(ty, work);
+            }
+        }
     }
     /// Drops a key that did not get into the map.
     pub(super) unsafe fn drop_key(&self, key: *const u8) {

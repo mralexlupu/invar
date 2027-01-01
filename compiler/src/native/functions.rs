@@ -92,7 +92,8 @@ impl<'a> Writer<'a> {
             self.finish(&format!("ptr {show}(ptr %a)"));
         }
         let size = self.size_of(&self.object_type(types, Span::default())?);
-        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &show, "null", "null"], &size, -1, ["null", "null"]);
+        let links = self.links_of(name, types)?;
+        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &show, "null", "null"], &size, -2, ["null", "null", "null", &links.0, &links.1]);
         Ok(())
     }
 

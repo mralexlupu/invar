@@ -1,6 +1,6 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, dates, text, `data`, enums, traits, optionals, errors, lists, maps, sets, closures, constants, functions,
+//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores in memory, optionals, errors, lists, maps, sets, closures, constants, functions,
 //! conditions, loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
@@ -18,6 +18,7 @@
 //! - A function that can fail returns a pair: the error, which is null if all went well, and the result.
 
 mod collections;
+mod entities;
 mod functions;
 mod json;
 mod numbers;
@@ -89,6 +90,21 @@ declare i64 @invar_mix(i64, i64)
 declare i64 @invar_hash_text(ptr)
 declare i64 @invar_hash_object(ptr)
 declare i32 @invar_compare_float(double, double)
+@invar_reading = external global ptr
+declare void @invar_reads(ptr)
+declare void @invar_add_entity(ptr, ptr, ptr)
+declare void @invar_forget_entity(ptr)
+declare void @invar_begin_action()
+declare void @invar_save_field(ptr, i64, ptr)
+declare i32 @invar_end_action(ptr)
+declare void @invar_undo_action()
+declare void @invar_table_add(ptr, i64, ptr, ptr, ptr)
+declare ptr @invar_table_remove(ptr, i64, ptr)
+declare ptr @invar_many(ptr, ptr, i64, i64, ptr)
+declare zeroext i1 @invar_was_removed(ptr)
+declare ptr @invar_entity_show(ptr)
+declare zeroext i1 @invar_entity_equal(ptr, ptr)
+declare i64 @invar_entity_hash(ptr)
 declare zeroext i1 @invar_decimal_add(ptr, ptr, ptr)
 declare zeroext i1 @invar_decimal_subtract(ptr, ptr, ptr)
 declare zeroext i1 @invar_decimal_multiply(ptr, ptr, ptr)
@@ -321,6 +337,8 @@ struct Writer<'a> {
     wanted: HashSet<String>,
     /// The headers of `data` types, and of the variants of enums.
     headers: HashMap<(usize, usize), &'a [Param]>,
+    /// What the bodies of entities and stores declare.
+    bodies: HashMap<usize, entities::Shape<'a>>,
     /// The type of each constant that was asked for.
     constants: HashMap<usize, Ty>,
     /// The number of each generic function with each set of types.
@@ -368,6 +386,7 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         jobs: Vec::new(),
         wanted: HashSet::new(),
         headers: HashMap::new(),
+        bodies: HashMap::new(),
         constants: HashMap::new(),
         instances: HashMap::new(),
         wrapped: Vec::new(),
@@ -384,6 +403,14 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         let (name, headers): (_, Vec<&[Param]>) = match &item.kind {
             ItemKind::Data(decl) => (&decl.name, vec![&decl.header]),
             ItemKind::Enum { name, variants, .. } => (name, variants.iter().map(|v| v.fields.as_slice()).collect()),
+            ItemKind::Entity(decl) => {
+                writer.note_body(&decl.name, &decl.members);
+                (&decl.name, vec![&decl.header])
+            }
+            ItemKind::Store { name, members, .. } => {
+                writer.note_body(name, members);
+                (name, Vec::new())
+            }
             _ => continue,
         };
         if let Some(Global::Type(id)) = program.globals.get(&name.span) {
@@ -460,8 +487,9 @@ impl<'a> Writer<'a> {
             Ty::Char => "i32",
             Ty::Str | Ty::Errors(_) => "ptr",
             Ty::Void => "void",
-            // Only closures hold these: the address of their code.
+            // Only closures and entities hold these: the address of their code, and of other entities.
             Ty::Pointer => "ptr",
+            Ty::Id(_) => "i64",
             Ty::Range => "{ i128, i128, i128 }",
             Ty::List(a) | Ty::Set(a) => {
                 self.machine_type(&a).filter(|a| a != "void")?;
@@ -484,7 +512,7 @@ impl<'a> Writer<'a> {
                 "ptr"
             }
             Ty::Named(id) => match self.program.types[id] {
-                crate::check::TypeInfo { kind: TypeKindInfo::Data(_) | TypeKindInfo::Enum(_) | TypeKindInfo::Trait(_), foreign: None, .. } => "ptr",
+                crate::check::TypeInfo { kind: TypeKindInfo::Data(_) | TypeKindInfo::Enum(_) | TypeKindInfo::Trait(_) | TypeKindInfo::Entity(_), foreign: None, .. } => "ptr",
                 _ => return None,
             },
             Ty::Optional(inner) => match self.machine_type(&inner)?.as_str() {
@@ -515,6 +543,8 @@ impl<'a> Writer<'a> {
         match &self.program.types[id].kind {
             TypeKindInfo::Data(fields) => fields,
             TypeKindInfo::Enum(all) => &all[variant].1,
+            // What is needed to make one.
+            TypeKindInfo::Entity(info) => &info.header,
             _ => &[],
         }
     }
@@ -578,6 +608,9 @@ impl<'a> Writer<'a> {
     /// Writes what the runtime has to know about a `data` type or a variant.
     fn kind(&mut self, id: usize, variant: usize) -> Made<()> {
         let (name, fields, info) = (format!("@k{id}.{variant}"), self.fields(id, variant), &self.program.types[id]);
+        if let TypeKindInfo::Entity(entity) = &info.kind {
+            return self.entity_kind(&name, id, entity);
+        }
         let (title, named) = match &info.kind {
             TypeKindInfo::Enum(all) => (&all[variant].0, false),
             _ => (&info.name, true),
@@ -636,7 +669,8 @@ impl<'a> Writer<'a> {
         self.finish(&format!("i64 {name}.hash(ptr %a)"));
 
         let size = self.size_of(&self.object_type(types, span)?);
-        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &format!("{name}.show"), &format!("{name}.equal"), &format!("{name}.hash")], &size, id, ["null", "null"]);
+        let links = self.links_of(name, types)?;
+        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &format!("{name}.show"), &format!("{name}.equal"), &format!("{name}.hash")], &size, id, ["null", "null", "null", &links.0, &links.1]);
         Ok(())
     }
 
@@ -659,13 +693,34 @@ impl<'a> Writer<'a> {
         format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)")
     }
 
-    /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash.
-    fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, parts: [&str; 2]) {
+    /// The address of a field as a number of bytes from the start of its object.
+    fn offset_of(&self, types: &[Ty], i: usize) -> Made<String> {
+        let layout = self.object_type(types, Span::default())?;
+        Ok(format!("ptrtoint (ptr getelementptr ({layout}, ptr null, i64 0, i32 {}) to i64)", i + 2))
+    }
+
+    /// Writes the places of the fields that are objects or `none`. Returns the name of the list, and how many there are.
+    fn links_of(&mut self, name: &str, types: &[Ty]) -> Made<(String, String)> {
+        let mut places = Vec::new();
+        for (i, ty) in types.iter().enumerate() {
+            if self.dropper(ty) == Some("invar_drop_object") {
+                places.push(format!("i64 {}", self.offset_of(types, i)?));
+            }
+        }
+        if places.is_empty() {
+            return Ok(("null".into(), "0".into()));
+        }
+        let _ = writeln!(self.globals, "{name}.links = private constant [{} x i64] [{}]", places.len(), places.join(", "));
+        Ok((format!("{name}.links"), places.len().to_string()))
+    }
+
+    /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash. The last list has the types of
+    /// the elements of a collection, what an entity is like, and the fields that are objects.
+    fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, [first, second, entity, links, count]: [&str; 5]) {
         let functions = functions.map(|f| format!("ptr {f}")).join(", ");
         let _ = writeln!(
             self.globals,
-            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr }} {{ {functions}, i64 {size}, i64 {id}, ptr {}, ptr {} }}",
-            parts[0], parts[1]
+            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count} }}"
         );
     }
 
@@ -969,6 +1024,9 @@ impl<'a> Writer<'a> {
         let info = &self.program.functions[id];
         let at = info.decl.name.span;
         let (Some(signature), Some(body)) = (self.signature(id, &types), &info.decl.body) else { return refuse(at, "this function") };
+        if let (Some((when, _)), false) = (info.action, name.ends_with(".body")) {
+            return self.action(id, name, when, &signature, types);
+        }
         let (fails, result) = (!signature.fails.is_empty(), signature.result);
         self.body.types = types;
         self.body.result = Some(result.clone());
@@ -1180,17 +1238,7 @@ impl<'a> Writer<'a> {
                         let value = self.expr(value)?;
                         self.convert(value, ty, span)?
                     }
-                    (None, Some(Ty::Optional(_))) => self.none(declared.unwrap_or(&Ty::Unknown), stmt.span)?,
-                    (None, Some(ty @ (Ty::List(_) | Ty::Set(_) | Ty::Map(..)))) => self.empty(ty, stmt.span)?,
-                    (None, Some(ty)) => {
-                        let code = match ty {
-                            Ty::Str => self.text(""),
-                            Ty::Float => float(0.0),
-                            Ty::Decimal => "zeroinitializer".into(),
-                            _ => "0".into(),
-                        };
-                        Val::new(ty.clone(), code)
-                    }
+                    (None, Some(ty)) => self.default_of(ty, stmt.span)?,
                     (None, None) => return refuse(stmt.span, "this declaration"),
                 };
                 if let Some(ty) = declared {
@@ -1221,6 +1269,20 @@ impl<'a> Writer<'a> {
             StmtKind::Scope { .. } => refuse(stmt.span, "a scope"),
             StmtKind::Widget { .. } => refuse(stmt.span, "a widget"),
         }
+    }
+
+    /// What a variable of this type starts with if no value is given.
+    fn default_of(&mut self, ty: &Ty, span: Span) -> Made {
+        let code = match ty {
+            Ty::Optional(_) => return self.none(ty, span),
+            Ty::List(_) | Ty::Set(_) | Ty::Map(..) => return self.empty(ty, span),
+            Ty::Str => self.text(""),
+            Ty::Float => float(0.0),
+            Ty::Decimal => "zeroinitializer".into(),
+            _ => "0".into(),
+        };
+        self.known(ty, span)?;
+        Ok(Val::new(ty.clone(), code))
     }
 
     /// Goes on at `yes` if a condition holds, with its value if that has a name, and otherwise at `no`.
@@ -1315,6 +1377,7 @@ impl<'a> Writer<'a> {
             ExprKind::Str(parts) => self.string(parts)?,
             ExprKind::Name(name) => {
                 let value = match (self.local(name), self.program.globals.get(&span)) {
+                    (None, None) if let Some(value) = self.own_field(name, span)? => value,
                     (_, Some(Global::Function(id))) => self.function_value(*id, span)?,
                     (_, Some(Global::Constant(id))) => self.read_constant(*id, name, span)?,
                     (Some((ty, place)), None) => self.load(ty, &place, span)?,
@@ -1569,7 +1632,7 @@ impl<'a> Writer<'a> {
             }
             // The code that follows cannot run.
             Ty::Never => return Ok(Val::new(Ty::Str, "null")),
-            Ty::Int | Ty::Sized(_) => {
+            Ty::Int | Ty::Sized(_) | Ty::Id(_) => {
                 let signed = is_signed(&value.ty);
                 let wide = match self.known(&value.ty, span)?.as_str() {
                     "i64" => value.code,
@@ -1606,7 +1669,7 @@ impl<'a> Writer<'a> {
             }
             Ty::Float => self.value(format!("fcmp oeq double {}, {}", a.code, b.code)),
             Ty::Func { .. } => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
-            _ if self.is_trait(&ty) => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
+            _ if self.is_trait(&ty) || self.entity(ty.present()).is_some() => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
             Ty::Range | Ty::Decimal => {
                 let part_type = if ty == Ty::Range { "i128" } else { "i64" };
                 let mut same = "true".to_string();
@@ -2059,6 +2122,7 @@ impl<'a> Writer<'a> {
         self.known(&Ty::Named(id), span)?;
         let slots = self.slots(id, variant);
         match self.args(args, &slots, None, span)? {
+            Some(values) if self.entity(&Ty::Named(id)).is_some() => self.new_entity(id, values, span),
             Some(values) => self.object(id, variant, &values, span),
             None => Ok(Val::never()),
         }
@@ -2176,9 +2240,6 @@ impl<'a> Writer<'a> {
         if info.foreign.is_some() {
             return refuse(span, "a call to C");
         }
-        if info.action.is_some() {
-            return refuse(span, "an action");
-        }
         let mut types = Known::new();
         for (name, _) in &written.generics {
             let Some(ty) = self.program.instances.get(&span).and_then(|all| all.get(name)) else { return refuse(span, "this generic function") };
@@ -2263,6 +2324,9 @@ impl<'a> Writer<'a> {
         if this.ty == Ty::Never {
             return Ok(this);
         }
+        if self.entity(&this.ty).is_some() {
+            self.reads(&this);
+        }
         let ty = match self.program.targets.get(&at) {
             Some(Target::Attached(ty)) => ty.clone(),
             Some(Target::Trait(function)) => return self.call_promised(this, function, args, span),
@@ -2283,6 +2347,12 @@ impl<'a> Writer<'a> {
 
     /// A field or computed property of a value, which is dropped.
     fn part(&mut self, value: Val, name: &str, span: Span) -> Made {
+        if let Some(entity) = self.entity(&value.ty) {
+            self.reads(&value);
+            if let Some(part) = self.entity_part(&value, entity, name, span)? {
+                return Ok(part);
+            }
+        }
         if let Ty::Named(id) = value.ty {
             match &self.program.types[id].kind {
                 TypeKindInfo::Data(fields) => {
@@ -2303,8 +2373,13 @@ impl<'a> Writer<'a> {
             self.drop_value(&value);
             return Ok(part);
         }
-        if let Some(Target::Attached(ty)) = self.program.targets.get(&span) {
-            for (i, attached) in self.program.attached.iter().enumerate().filter(|(_, a)| a.ty == *ty) {
+        let ty = match self.program.targets.get(&span) {
+            Some(Target::Attached(ty)) => Some(ty.clone()),
+            // A part of an entity that is exposed by another one.
+            _ => self.entity(&value.ty).map(|_| value.ty.clone()),
+        };
+        if let Some(ty) = ty {
+            for (i, attached) in self.program.attached.iter().enumerate().filter(|(_, a)| a.ty == ty) {
                 let Some(place) = attached.computed.iter().position(|c| c.name.text == name) else { continue };
                 if self.wanted.insert(format!("@m{i}.{place}")) {
                     self.jobs.push(Job::Computed(i, place));
@@ -2326,6 +2401,9 @@ impl<'a> Writer<'a> {
             return Ok(None);
         }
         if let Some(Global::Type(id)) = global {
+            if let (Some(_), "in_memory") = (self.entity(&Ty::Named(*id)), name.text.as_str()) {
+                return self.new_entity(*id, Vec::new(), span).map(Some);
+            }
             let TypeKindInfo::Enum(all) = &self.program.types[*id].kind else { return refuse(span, &format!("`{first}.{}`", name.text)) };
             let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else { return refuse(span, "this variant") };
             return self.make(*id, variant, args.unwrap_or(&[]), span).map(Some);
@@ -2432,6 +2510,9 @@ impl<'a> Writer<'a> {
 
     /// A property or function of a value, or of a type such as `Int`.
     fn member(&mut self, object: &'a Expr, name: &'a Name, optional: bool, args: Option<&'a [Arg]>, span: Span) -> Made {
+        if let (Some(Target::Table), Some([item])) = (self.program.targets.get(&name.span), args) {
+            return self.table_call(object, name.text == "add", &item.value, span);
+        }
         if let Some(value) = self.static_member(object, name, args, span)? {
             return Ok(value);
         }
