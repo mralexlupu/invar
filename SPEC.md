@@ -209,6 +209,17 @@ A trait's function counts as impure unless the trait marks it `pure`.
   - `f() catch e { ... }` handles the error. The block leaves, or its last expression is the value.
 - An error that leaves a UI event handler is shown in a dialog, using its `message` if it has one. Later, `on_error` can replace this.
   One that leaves the entry file is printed, and the process exits with code 1.
+- A type parameter after `fails` stands for the errors of a function that is passed in: none, one or several. If there are
+  none, the call needs no `try`. The library's own functions that take a closure work the same way.
+  ```
+  U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {
+      U[] out = []
+      for item in items { out += [try work(item)] }
+      return out
+  }
+  ```
+  If several functions are passed in, `E` stands for the errors of all. `each<Int, String>(...)` states the other types and
+  leaves `E` to be worked out.
 - A panic means a bug. It runs the crash handler and ends the process; it cannot be caught.
 - `defer` runs at the end of the block. `use f = try fs.open(path)` closes `f` at the end of the block, also when an error or
   `return` leaves it early. It works for every type that has a `close` function without parameters that cannot fail.
@@ -657,20 +668,12 @@ data Vec(Float x, Float y): Add {
 
 ### Generic functions
 ```
-U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {
-    U[] out = []
-    for item in items { out += [try work(item)] }
-    return out
-}
-
 extend<T: Ord + Hash> T[] {
     Bool is_rising() => is_sorted() and unique().length == length
 }
 
 T twice<T: Number>(T x) => x + x
 ```
-- A type parameter after `fails` stands for the errors of a function that is passed in: none, one or several. If there are
-  none, the call needs no `try`. The library's own functions that take a closure work the same way.
 - A function that takes a closure is pure in a call if everything else in it is pure and the closure is too. A parameter of
   type `pure (T) => U` accepts only pure functions. `pure sendable (T) => U` asks for both.
 - `extend<T>` adds members to a generic type, here to every list whose elements have an order and can be keys. The rules of `extend` apply.
@@ -1037,7 +1040,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Errors of closures, generic types and `extend<T>`. Most of the rest needs them.
+1. Generic types and `extend<T>`. Most of the rest needs them.
 2. The pool of threads, and sharing values without copying.
 3. `parallel_map`, `parallel (...)` and pipelines.
 4. List functions, `Result`, joining functions and lazy sequences.

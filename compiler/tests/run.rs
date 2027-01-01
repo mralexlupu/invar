@@ -322,6 +322,16 @@ fn long_and_raw_text() {
 }
 
 #[test]
+fn errors_pass_through_generic_functions() {
+    prints(&[
+        ("data Bad(Int n)\nInt half(Int n) fails Bad => if n % 2 == 0 { n / 2 } else { fail Bad(n) }\n\
+          U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {\n    U[] out = []\n    for item in items { out += [try work(item)] }\n    return out\n}\n\
+          print(\"{each([2, 4], x => x + 1)}\")\nprint(\"{each([2, 4], half) catch [0]}\")\n\
+          _ = each([2, 3], half) catch e {\n    print(\"bad {e.n}\")\n    []\n}", "[3, 5]\n[1, 2]\nbad 3"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

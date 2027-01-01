@@ -320,6 +320,44 @@ fn patterns_open_data_and_lists() {
     ]);
 }
 
+#[test]
+fn type_parameters_stand_for_errors() {
+    let each = "data A(Int n)\ndata B(Int n)\nInt a(Int n) fails A => if n > 1 { fail A(n) } else { n }\nInt b(Int n) fails B => if n > 1 { fail B(n) } else { n }\n\
+                U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {\n U[] out = []\n for item in items { out += [try work(item)] }\n return out\n}\n\
+                void both<E>(() => void fails E first, () => void fails E second) fails E {\n try first()\n try second()\n}\n";
+    let with = |rest: &str| format!("{each}{rest}");
+    for good in [
+        "print(\"{each([1], x => x + 1)}\")",
+        "Int[] f() fails A => try each([1], x => try a(x))",
+        "Int[] f() fails A => try each([1], a)",
+        "Int[] f() fails A | B => try each([1], x => try a(x) + try b(x))",
+        "void f() fails A | B { try both(() => { _ = try a(1) }, () => { _ = try b(1) }) }",
+        // Passed on from one function to another.
+        "Int[] f<E>(Int[] items, (Int) => Int fails E work) fails E => try each(items, x => try work(x))",
+        "Int[] f<E>(Int[] items, (Int) => Int fails E work) fails E => try each(items, work)",
+        "T f<T, E>(() => T fails E work, T other) => work() catch other\nprint(\"{f(() => try a(5), 1)} {f(() => 2, 1)}\")",
+        "Int f<E>(() => Int fails E | A work) fails E => work() catch e {\n match e {\n A(n) => n\n E other => fail other\n }\n}\nInt g() fails B => try f(() => try a(1) + try b(1))",
+        "void raise<E>(E error) fails E { fail error }\nvoid f() fails A { try raise(A(1)) }",
+        "print(\"{each<Int, String>([1], x => \"{x}\")}\")",
+        "Int[] f() fails A => try each<Int, Int, A>([1], x => try a(x))",
+        "func f() => try each([1], x => try a(x))\nInt[] g() fails A => try f()",
+    ] {
+        accepts(&[&with(good)]);
+    }
+    for (bad, expected) in [
+        ("Int[] f() => each([1], x => try a(x))", "this can fail with `A`"),
+        ("Int[] f() fails B => try each([1], x => try a(x))", "`A` cannot leave"),
+        ("Int[] f() => try each([1], x => x)", "nothing here can fail"),
+        ("Int[] f() fails A | B => try each<Int, Int, B>([1], x => try a(x))", "found `(Int) => Int fails A`"),
+        ("void raise<E>(E error) fails E { fail error }\nvoid f() { try raise(5) }", "cannot be an error"),
+        ("void f<T>(T x) fails A { fail x }", "`T` cannot be an error"),
+        ("void f<E>(() => void fails E work) { try work() }", "`E` cannot leave"),
+        ("void f<E>(sendable () => void fails E work) fails E {\n scope s { s.spawn(work) }\n}", "`E: Sendable`"),
+    ] {
+        rejects(&[(&with(bad), expected)]);
+    }
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

@@ -134,6 +134,7 @@ impl Ty {
     pub fn fill(&self, known: &Known) -> Ty {
         let go = |t: &Ty| Box::new(t.fill(known));
         let all = |ts: &[Ty]| ts.iter().map(|t| t.fill(known)).collect();
+        let fails = |ts: &[Ty]| fill_errors(ts, known);
         match self {
             Ty::Param(name) => known.get(name).cloned().unwrap_or_else(|| self.clone()),
             Ty::List(a) => Ty::List(go(a)),
@@ -142,18 +143,35 @@ impl Ty {
             Ty::Sender(a) => Ty::Sender(go(a)),
             Ty::Receiver(a) => Ty::Receiver(go(a)),
             Ty::Mutex(a) => Ty::Mutex(go(a)),
-            Ty::Task(a, fails) => Ty::Task(go(a), all(fails)),
+            Ty::Task(a, errors) => Ty::Task(go(a), fails(errors)),
             Ty::Optional(a) => a.fill(known).optional(),
             Ty::Map(a, b) => Ty::Map(go(a), go(b)),
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
             Ty::Tuple(ts) => Ty::Tuple(all(ts)),
             Ty::Errors(ts) => Ty::Errors(all(ts)),
-            Ty::Func { sendable, params, result, fails } => {
-                Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: all(fails) }
+            Ty::Func { sendable, params, result, fails: errors } => {
+                Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: fails(errors) }
             }
             _ => self.clone(),
         }
     }
+}
+
+/// As `fill`, for what something can fail with. One type parameter can stand for no error, or for several.
+pub fn fill_errors(errors: &[Ty], known: &Known) -> Vec<Ty> {
+    let mut out = Vec::new();
+    for error in errors {
+        let all = match error.fill(known) {
+            Ty::Errors(all) => all,
+            one => vec![one],
+        };
+        for error in all {
+            if !out.contains(&error) {
+                out.push(error);
+            }
+        }
+    }
+    out
 }
 
 /// Type parameters whose types have been worked out.

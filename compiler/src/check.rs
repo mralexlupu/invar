@@ -18,7 +18,7 @@ use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
 use crate::sources::Sources;
-use crate::types::{Known, SIZED, Ty};
+use crate::types::{fill_errors, Known, SIZED, Ty};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -147,6 +147,8 @@ pub(crate) enum Bound {
     Ord,
     /// Can go to a parallel task.
     Sendable,
+    /// Follows `fails`, so it stands for errors. Nobody writes this one.
+    Error,
     Trait(usize),
 }
 
@@ -1277,15 +1279,22 @@ impl<'a> Checker<'a> {
         match ty {
             Ty::Named(id) => matches!(self.types[*id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_)),
             Ty::Errors(_) | Ty::Unknown | Ty::Never => true,
+            Ty::Param(_) => self.satisfies(ty, &Bound::Error),
             _ => false,
         }
     }
 
-    fn generics(&mut self, generics: &[Generic]) -> Generics {
-        generics
+    fn generics(&mut self, function: &Function) -> Generics {
+        let mut errors = HashSet::new();
+        function.fails.iter().for_each(|t| names_of_errors(t, true, &mut errors));
+        function.params.iter().for_each(|p| names_of_errors(&p.ty, false, &mut errors));
+        function.generics
             .iter()
             .map(|g| {
-                let bounds = g.bounds.iter().filter_map(|b| self.bound(b)).collect();
+                let mut bounds: Vec<Bound> = g.bounds.iter().filter_map(|b| self.bound(b)).collect();
+                if errors.contains(&g.name.text) {
+                    bounds.push(Bound::Error);
+                }
                 (g.name.text.clone(), bounds)
             })
             .collect()
@@ -1331,6 +1340,7 @@ impl<'a> Checker<'a> {
                 *ty == Ty::Named(*id)
                     || self.attached.iter().any(|a| a.ty == *ty && a.traits.iter().any(|(t, _)| t == id))
             }
+            Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char | Ty::Date),
             Bound::Eq | Bound::Hash => {
@@ -1561,7 +1571,7 @@ impl<'a> Checker<'a> {
             self.error_help(decl.name.span, "a `pub` function states its result", "replace `func` with the type, or `void`");
         }
         let outer = std::mem::replace(&mut self.body, Body { this: owner, node, ..Body::default() });
-        let generics = self.generics(&decl.generics);
+        let generics = self.generics(decl);
         self.body.generics = generics.clone();
         let params = self.params(&decl.params, "parameter");
         self.functions[id].params = params.clone();
@@ -1723,7 +1733,7 @@ impl<'a> Checker<'a> {
             self.body.generics.clear();
             self.body.generics.extend(["T", "K", "V"].map(|n| (n.to_string(), vec![Bound::Hash])));
         }
-        let generics = self.generics(&function.generics);
+        let generics = self.generics(function);
         self.body.generics.extend(generics.clone());
         let mut params = Vec::new();
         for p in &function.params {
@@ -4411,8 +4421,10 @@ impl<'a> Checker<'a> {
     /// Checks a call and returns its result. `known` holds type parameters already worked out.
     fn call(&mut self, signature: Signature, mut known: Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         if !types.is_empty() {
-            if types.len() == signature.generics.len() {
-                for (written, (name, _)) in types.iter().zip(&signature.generics) {
+            // What closures fail with is always clear, so those types can be left out.
+            let chosen: Vec<_> = signature.generics.iter().filter(|g| types.len() == signature.generics.len() || !g.1.contains(&Bound::Error)).collect();
+            if types.len() == chosen.len() {
+                for (written, (name, _)) in types.iter().zip(chosen) {
                     let ty = self.element(written, "a type parameter");
                     known.insert(name.clone(), ty);
                 }
@@ -4459,6 +4471,8 @@ impl<'a> Checker<'a> {
         if !missing.is_empty() {
             self.error(span, format!("`{}` still needs {}", signature.name, missing.join(", ")));
         }
+        // The errors of every closure that is passed in count together.
+        let errors: Vec<String> = signature.generics.iter().filter(|(n, b)| b.contains(&Bound::Error) && !known.contains_key(n)).map(|(n, _)| n.clone()).collect();
         self.settle_literals(&signature, &chosen, &mut known, expected);
         // Closures come last, because the other arguments may settle their parameter types.
         let mut fails: Vec<Ty> = Vec::new();
@@ -4471,7 +4485,7 @@ impl<'a> Checker<'a> {
                 if is_closure != closures {
                     continue;
                 }
-                let ty = self.argument(value, &param.ty, &mut known, &signature);
+                let ty = self.argument(value, &param.ty, &mut known, &signature, &errors);
                 if has_open_params(&param.ty.fill(&known), &signature, &known) {
                     later.push((ty.clone(), &param.ty, value.span));
                 }
@@ -4489,6 +4503,10 @@ impl<'a> Checker<'a> {
                 unify(&signature.result, expected.present(), &mut known, name);
             }
             let Some(ty) = known.get(name).cloned() else {
+                if errors.contains(name) {
+                    known.insert(name.clone(), Ty::Errors(Vec::new()));
+                    continue;
+                }
                 if missing.is_empty() {
                     let help = format!("state it, as in `{}<Int>(...)`, or give the result a type", signature.name);
                     self.error_help(span, format!("the type `{name}` of `{}` is not clear", signature.name), help);
@@ -4501,12 +4519,18 @@ impl<'a> Checker<'a> {
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
             }
+            if bounds.contains(&Bound::Error) && !self.satisfies(&ty, &Bound::Error) {
+                self.error_help(span, format!("`{name}` of `{}` would be `{}`, which cannot be an error", signature.name, self.show(&ty)), "use a `data` or `enum` value");
+                known.insert(name.clone(), Ty::Unknown);
+                continue;
+            }
             for bound in bounds {
                 if !self.satisfies(&ty, bound) {
                     let what = match bound {
                         Bound::Ord => "has no order",
                         Bound::Hash => "cannot be a key",
                         Bound::Sendable => "cannot go to a parallel task",
+                        Bound::Error => "cannot be an error",
                         Bound::Eq => "cannot be compared",
                         Bound::Trait(id) => &format!("is not `{}`", self.types[*id].name),
                     };
@@ -4521,7 +4545,7 @@ impl<'a> Checker<'a> {
                 self.mismatch(&ty, &wanted, at);
             }
         }
-        fails.extend(signature.fails.iter().map(|f| f.fill(&known)));
+        fails.extend(fill_errors(&signature.fails, &known));
         self.raise(&fails, span);
         signature.result.fill(&known)
     }
@@ -4561,20 +4585,23 @@ impl<'a> Checker<'a> {
             Bound::Hash => "Hash".into(),
             Bound::Ord => "Ord".into(),
             Bound::Sendable => "Sendable".into(),
+            Bound::Error => "an error".into(),
             Bound::Trait(id) => self.types[*id].name.clone(),
         }
     }
 
-    fn argument(&mut self, value: &Expr, wanted: &Ty, known: &mut Known, signature: &Signature) -> Ty {
+    fn argument(&mut self, value: &Expr, wanted: &Ty, known: &mut Known, signature: &Signature, errors: &[String]) -> Ty {
         let open: Vec<&String> = signature
             .generics
             .iter()
             .map(|(name, _)| name)
-            .filter(|name| !known.contains_key(*name) && wanted.any(&mut |t| matches!(t, Ty::Param(p) if p == *name)))
+            .filter(|name| !known.contains_key(*name) && (!errors.contains(name) || matches!(wanted, Ty::Param(_))) && wanted.any(&mut |t| matches!(t, Ty::Param(p) if p == *name)))
             .collect();
         let filled = wanted.fill(known);
         if open.is_empty() {
             let ty = self.separate(|c| c.expr(value, Some(&filled)));
+            learn_errors(wanted, &ty, known, errors);
+            let filled = wanted.fill(known);
             let branches = matches!(value.kind, ExprKind::If { .. } | ExprKind::Match { .. });
             if !branches && !self.fits_argument(&ty, &filled, signature.passes_errors) {
                 self.mismatch(&ty, &filled, value.span);
@@ -4590,6 +4617,7 @@ impl<'a> Checker<'a> {
         let guide = matches!(value.kind, ExprKind::Closure { .. }).then_some(&marked);
         let ty = self.separate(|c| c.expr(value, guide));
         let ty = self.as_sendable(value, ty, Some(wanted));
+        learn_errors(wanted, &ty, known, errors);
         for name in open {
             unify(wanted, &ty, known, name);
         }
@@ -4759,6 +4787,50 @@ fn is_open(ty: &Ty) -> bool {
 
 fn has_open_params(ty: &Ty, signature: &Signature, known: &Known) -> bool {
     ty.any(&mut |t| matches!(t, Ty::Param(p) if !known.contains_key(p) && signature.generics.iter().any(|(n, _)| n == p)))
+}
+
+/// Finds the type parameters that stand for errors in a type. `inside` says whether the type itself follows `fails`.
+fn names_of_errors(ty: &Type, inside: bool, out: &mut HashSet<String>) {
+    match &ty.kind {
+        TypeKind::Named { path, args } => {
+            if let ([name], true) = (&path[..], inside) {
+                out.insert(name.text.clone());
+            }
+            args.iter().for_each(|t| names_of_errors(t, false, out));
+        }
+        TypeKind::List(inner) | TypeKind::Optional(inner) => names_of_errors(inner, false, out),
+        TypeKind::Tuple(all) => all.iter().for_each(|t| names_of_errors(t, false, out)),
+        TypeKind::Function { params, result, fails, .. } => {
+            params.iter().for_each(|t| names_of_errors(t, false, out));
+            if let ResultType::Type(result) = &**result {
+                names_of_errors(result, false, out);
+            }
+            fails.iter().for_each(|t| names_of_errors(t, true, out));
+        }
+    }
+}
+
+/// Adds what a function can fail with to the type parameters that stand for its errors.
+fn learn_errors(wanted: &Ty, found: &Ty, known: &mut Known, names: &[String]) {
+    match (wanted, found) {
+        (Ty::Func { fails: wanted, .. }, Ty::Func { fails: found, .. }) => {
+            let Some(Ty::Param(name)) = wanted.iter().find(|t| matches!(t, Ty::Param(name) if names.contains(name))) else { return };
+            let mut all = match known.remove(name) {
+                Some(Ty::Errors(all)) => all,
+                Some(one) => vec![one],
+                None => Vec::new(),
+            };
+            // `fails E | IoError` leaves `IoError` out of `E`.
+            // The caller may have a type parameter with the same name, which is not this one.
+            let is_this = |t: &Ty| matches!(t, Ty::Param(n) if n == name);
+            all.extend(found.iter().filter(|t| is_this(t) || !wanted.contains(t)).cloned());
+            let all = fill_errors(&all, &Known::new());
+            known.insert(name.clone(), if let [one] = &all[..] { one.clone() } else { Ty::Errors(all) });
+        }
+        (Ty::List(wanted) | Ty::Optional(wanted), Ty::List(found) | Ty::Optional(found)) => learn_errors(wanted, found, known, names),
+        (Ty::Optional(wanted), _) => learn_errors(wanted, found, known, names),
+        _ => {}
+    }
 }
 
 /// Finds what the type parameter `name` must be for `wanted` to become `found`.
