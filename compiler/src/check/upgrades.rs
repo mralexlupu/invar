@@ -321,6 +321,17 @@ impl TypeReader<'_> {
                     self.eat(">").then_some(())?;
                     Ty::Id(entity.id()?, entity.args().to_vec())
                 }
+                name if Coll::named(name).is_some() && !self.names.contains_key(&word) => {
+                    let kind = Coll::named(name)?;
+                    self.eat("<").then_some(())?;
+                    let mut types = vec![self.read()?];
+                    if kind.is_map() {
+                        self.eat(",").then_some(())?;
+                        types.push(self.read()?);
+                    }
+                    self.eat(">").then_some(())?;
+                    Ty::Coll(kind, types)
+                }
                 _ => match SIZED.iter().find(|(n, ..)| *n == word) {
                     Some((name, ..)) => Ty::Sized(name),
                     None => self.names.get(&word)?.clone(),

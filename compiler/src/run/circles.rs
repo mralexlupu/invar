@@ -155,7 +155,7 @@ impl<'a> Node<'a> {
         Some(match value {
             Value::Entity(entity) => Node::Entity(entity.clone()),
             Value::Func(func) => Node::Func(func.clone()),
-            Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => Node::Parts(parts.clone()),
+            Value::List(parts) | Value::Coll(_, parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => Node::Parts(parts.clone()),
             Value::Map(map) | Value::Set(map) => Node::Map(map.clone()),
             Value::Buffer(buffer) => Node::Buffer(buffer.clone()),
             Value::Entry(entry) => Node::Entry(entry.clone()),
@@ -920,7 +920,7 @@ impl<'a> Circles<'a> {
             };
             // Large values are taken apart, so that each step drops only a little.
             let inner = match value {
-                Value::List(inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => Arc::into_inner(inner),
+                Value::List(inner) | Value::Coll(_, inner) | Value::Tuple(inner) | Value::Data(_, inner) | Value::Enum(_, _, inner) => Arc::into_inner(inner),
                 Value::Entity(entity) => Rc::into_inner(entity).map(|e| e.fields.into_inner()),
                 Value::Buffer(buffer) => Rc::into_inner(buffer).map(|b| vec![Value::List(b.items.into_inner())].into()),
                 Value::Map(map) | Value::Set(map) => return map.entries().len(),

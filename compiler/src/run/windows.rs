@@ -517,6 +517,7 @@ impl<'a> Machine<'a, '_> {
             Value::List(list) => Items::List(list),
             Value::Range(range) => Items::Range(range),
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
+            Value::Coll(kind, held) => Items::List(parts(crate::pieces::rows(kind, &held).map(|row| row[kind.key()].clone()).collect())),
             _ => return unsupported(items.span, "this loop"),
         };
         let mut next = 0;

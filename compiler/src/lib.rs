@@ -14,6 +14,7 @@ pub mod lexer;
 mod library;
 pub mod parser;
 mod patterns;
+mod pieces;
 mod run;
 pub mod sources;
 mod storage;

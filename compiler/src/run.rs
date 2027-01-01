@@ -5,6 +5,7 @@
 mod actors;
 mod circles;
 mod clock;
+mod collections;
 mod parallel;
 mod pipelines;
 mod shared;
@@ -535,6 +536,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             // Changes to it during the loop do not matter to the loop.
             Value::Buffer(buffer) => Items::List(buffer.items.borrow().clone()),
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
+            Value::Coll(kind, held) => Items::List(parts(crate::pieces::rows(kind, &held).map(|row| row[kind.key()].clone()).collect())),
             Value::Pipeline(pipeline) => return self.for_pipeline(&pipeline, pattern, body, items.span, env),
             other => return self.for_received(&other, pattern, body, items.span, env),
         };
@@ -576,11 +578,20 @@ impl<'a, 'o> Machine<'a, 'o> {
             self.expr(value, env)?;
             return Ok(());
         }
-        let place = self.place(place, env)?;
+        let mut place = self.place(place, env)?;
         // The value comes first, so that `total += f()` sees what `f` did to `total`.
         let new = self.expr(value, env)?;
         let op = match op {
             AssignOp::Set => {
+                // Finding a key can need the program's own order, so it happens before the change.
+                if let Some(Step::Index(key, at)) = place.steps.pop() {
+                    // Not in the condition itself, because a second reference would make the change copy.
+                    let is_collection = matches!(self.read(&place)?, Value::Coll(..));
+                    if is_collection {
+                        return self.set_key(&place, key, new, at);
+                    }
+                    place.steps.push(Step::Index(key, at));
+                }
                 return self.update(&place, &mut |current| {
                     *current = new.clone();
                     Ok(())
@@ -591,6 +602,20 @@ impl<'a, 'o> Machine<'a, 'o> {
             AssignOp::Mul => BinaryOp::Mul,
             AssignOp::Div => BinaryOp::Div,
         };
+        if let Value::Coll(..) = new {
+            let mut held = Value::Void;
+            // Taken out, so that it changes in place if nobody else holds it. It goes back in any case.
+            self.update(&place, &mut |current| {
+                held = std::mem::replace(current, Value::Void);
+                Ok(())
+            })?;
+            let result = self.combine_collections(op, &mut held, &new, span);
+            self.update(&place, &mut |current| {
+                *current = std::mem::replace(&mut held, Value::Void);
+                Ok(())
+            })?;
+            return result;
+        }
         self.update(&place, &mut |current| {
             let old = std::mem::replace(current, Value::Void);
             *current = arithmetic(op, old, &new, span)?;
@@ -724,7 +749,11 @@ impl<'a, 'o> Machine<'a, 'o> {
                 for item in items {
                     out.push(self.expr(item, env)?);
                 }
-                if let Some(Ty::Set(_)) = self.program.notes.get(&span) { Value::set(out) } else { Value::list(out) }
+                match self.program.notes.get(&span) {
+                    Some(Ty::Set(_)) => Value::set(out),
+                    Some(Ty::Coll(kind, _)) => self.collect(*kind, out.into_iter().map(|v| vec![v]).collect(), span)?,
+                    _ => Value::list(out),
+                }
             }
             ExprKind::Range { start: Some(start), end: Some(end), inclusive } => {
                 let (Value::Int(start), Value::Int(end)) = (self.expr(start, env)?, self.expr(end, env)?) else {
@@ -739,7 +768,8 @@ impl<'a, 'o> Machine<'a, 'o> {
                     let key = self.expr(key, env)?;
                     map.set(key, self.expr(value, env)?);
                 }
-                Value::Map(Arc::new(map))
+                let map = Value::Map(Arc::new(map));
+                if let Some(Ty::Coll(kind, _)) = self.program.notes.get(&span) { self.convert_to(*kind, Some(map), span)? } else { map }
             }
             ExprKind::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -783,7 +813,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                     _ => {
                         let b = self.expr(right, env)?;
-                        arithmetic(*op, a, &b, span)?
+                        if let Value::Coll(..) = a {
+                            let mut a = a;
+                            self.combine_collections(*op, &mut a, &b, span)?;
+                            a
+                        } else {
+                            arithmetic(*op, a, &b, span)?
+                        }
                     }
                 }
             }
@@ -1170,7 +1206,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(Value::list(items.get(start..end).unwrap_or(&[]).to_vec()))
     }
 
-    fn index(&self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
+    fn index(&mut self, value: &Value<'a>, at: &Value<'a>, span: Span) -> Eval<'a> {
         match (value, at) {
             (Value::List(items), Value::Int(i)) => match usize::try_from(*i).ok().and_then(|i| items.get(i)) {
                 Some(item) => Ok(item.clone()),
@@ -1184,6 +1220,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
             }
             (Value::Map(map), key) => Ok(map.get(key).cloned().unwrap_or(Value::None)),
+            (Value::Coll(kind, held), key) => self.value_of_key(*kind, held, key, span),
             _ => unsupported(span, "this index"),
         }
     }
@@ -1389,6 +1426,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 // A type of the program can have one of these names.
                 if !self.program.globals.contains_key(&function.span) {
+                    if let Some(kind) = crate::types::Coll::named(name) {
+                        let from = match args {
+                            [arg] => Some(self.expr(&arg.value, env)?),
+                            _ => None,
+                        };
+                        return self.convert_to(kind, from, span).map(Some);
+                    }
                     if let ("Limit", [arg]) = (name.as_str(), args) {
                         let Value::Int(most) = self.expr(&arg.value, env)? else { return unsupported(span, "this limit") };
                         return self.make_limit(most, span).map(Some);
@@ -2016,7 +2060,7 @@ fn any_inside<'a>(value: &Value<'a>, test: &mut dyn FnMut(&Value<'a>) -> bool) -
         return true;
     }
     match value {
-        Value::List(items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
+        Value::List(items) | Value::Coll(_, items) | Value::Tuple(items) | Value::Data(_, items) | Value::Enum(_, _, items) => {
             items.iter().any(|v| any_inside(v, test))
         }
         Value::Map(map) => map.entries().iter().any(|(k, v)| any_inside(k, test) || any_inside(v, test)),
@@ -2195,6 +2239,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Range(_) => "Range",
         Value::Map(_) => "Map",
         Value::Set(_) => "Set",
+        Value::Coll(kind, _) => kind.name(),
         Value::Bytes(_) => "Bytes",
         Value::Task(_) => "Task",
         Value::Sender(_) => "Sender",

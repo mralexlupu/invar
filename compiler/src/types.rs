@@ -1,5 +1,48 @@
 //! What a type is once names have been looked up.
 
+/// A kind of collection besides lists, maps and sets. Its name is also its group in the library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Coll {
+    HashMap,
+    HashSet,
+    SortedMap,
+    SortedSet,
+    Deque,
+    PriorityQueue,
+}
+
+impl Coll {
+    const ALL: [Coll; 6] = [Coll::HashMap, Coll::HashSet, Coll::SortedMap, Coll::SortedSet, Coll::Deque, Coll::PriorityQueue];
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Coll::HashMap => "HashMap",
+            Coll::HashSet => "HashSet",
+            Coll::SortedMap => "SortedMap",
+            Coll::SortedSet => "SortedSet",
+            Coll::Deque => "Deque",
+            Coll::PriorityQueue => "PriorityQueue",
+        }
+    }
+    pub fn is_map(self) -> bool {
+        matches!(self, Coll::HashMap | Coll::SortedMap)
+    }
+    pub fn is_hashed(self) -> bool {
+        matches!(self, Coll::HashMap | Coll::HashSet)
+    }
+    /// Whether the elements or keys need an order.
+    pub fn has_order(self) -> bool {
+        matches!(self, Coll::SortedMap | Coll::SortedSet | Coll::PriorityQueue)
+    }
+    /// Whether each element or key is there only once.
+    pub fn has_one_of_each(self) -> bool {
+        !matches!(self, Coll::Deque | Coll::PriorityQueue)
+    }
+}
+
 /// The name of a kind of value that tasks share, which is also its group in the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SharedKind {
@@ -65,6 +108,8 @@ pub enum Ty {
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    /// `HashMap<K, V>`, `Deque<T>` and so on.
+    Coll(Coll, Vec<Ty>),
     /// A list that changes in place.
     Buffer(Box<Ty>),
     /// One entry of a map, with `key` and `value`.
@@ -139,7 +184,7 @@ impl Ty {
     /// Whether `Type name` without a value is allowed.
     pub fn has_default(&self) -> bool {
         self.is_number()
-            || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Optional(_) | Ty::Unknown)
+            || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Coll(..) | Ty::Optional(_) | Ty::Unknown)
     }
     pub fn any(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
         if test(self) {
@@ -149,7 +194,7 @@ impl Ty {
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) | Ty::Actor(a) => a.any(test),
             Ty::Task(a, fails) | Ty::Pipeline(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
-            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) => all.iter().any(|t| t.any(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) | Ty::Coll(_, all) => all.iter().any(|t| t.any(test)),
             // It holds only a number, so the types in it do not matter unless they are still open.
             Ty::Id(_, all) => {
                 let mut open: &mut dyn FnMut(&Ty) -> bool = &mut |t| matches!(t, Ty::Param(_) | Ty::Unknown) && test(t);
@@ -168,7 +213,7 @@ impl Ty {
             Ty::Func { .. } | Ty::Actor(_) => test(self),
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => test(self) || a.any_held(test),
             Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
-            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) | Ty::Shared(_, all) | Ty::Coll(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
             _ => self.any(test),
         }
     }
@@ -190,6 +235,7 @@ impl Ty {
             Ty::Mutex(a) => Ty::Mutex(go(a)),
             Ty::Actor(a) => Ty::Actor(go(a)),
             Ty::Shared(kind, ts) => Ty::Shared(*kind, all(ts)),
+            Ty::Coll(kind, ts) => Ty::Coll(*kind, all(ts)),
             Ty::Task(a, errors) => Ty::Task(go(a), fails(errors)),
             Ty::Pipeline(a, errors) => Ty::Pipeline(go(a), fails(errors)),
             Ty::Optional(a) => a.fill(known).optional(),

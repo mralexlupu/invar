@@ -94,6 +94,24 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
             let written: Result<Vec<_>, _> = items.keys().map(|v| write(program, v, stored)).collect();
             format!("[{}]", written?.join(","))
         }
+        Value::Coll(kind, held) => {
+            let rows = crate::pieces::rows(*kind, held).map(|row| &row[kind.key()..]);
+            if let (true, Some(_)) = (kind.is_map() && stored.is_none(), rows.clone().next())
+                && rows.clone().all(|row| matches!(row[0], Value::Str(_)))
+            {
+                let mut written = Vec::new();
+                for row in rows {
+                    written.push(format!("{}:{}", write(program, &row[0], stored)?, write(program, &row[1], stored)?));
+                }
+                return Ok(format!("{{{}}}", written.join(",")));
+            }
+            let mut written = Vec::new();
+            for row in rows {
+                let values: Result<Vec<_>, _> = row.iter().map(|v| write(program, v, stored)).collect();
+                written.push(if kind.is_map() { format!("[{}]", values?.join(",")) } else { values?.join(",") });
+            }
+            if kind.is_map() && written.is_empty() { "{}".into() } else { format!("[{}]", written.join(",")) }
+        }
         Value::Entry(entry) => format!("[{},{}]", write(program, &entry.0, stored)?, write(program, &entry.1, stored)?),
         Value::Distinct(_, inner) => write(program, inner, stored)?,
         Value::Data(id, fields) => match &program.types[*id].kind {
@@ -185,6 +203,26 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             }
             Value::set(out)
         }
+        (Ty::Coll(kind, types), Json::List(items)) => {
+            let mut rows = Vec::new();
+            for item in items {
+                rows.push(match item {
+                    Json::List(pair) if kind.is_map() && pair.len() == 2 => {
+                        vec![build(program, &pair[0], &types[0], links, defaults)?, build(program, &pair[1], &types[1], links, defaults)?]
+                    }
+                    _ if kind.is_map() => return Err("expected a key and a value".into()),
+                    item => vec![build(program, item, &types[0], links, defaults)?],
+                });
+            }
+            crate::pieces::read(*kind, rows)?
+        }
+        (Ty::Coll(kind, types), Json::Object(entries)) if kind.is_map() && (types[0] == Ty::Str || entries.is_empty()) => {
+            let mut rows = Vec::new();
+            for (name, json) in entries {
+                rows.push(vec![Value::text(name.as_str()), build(program, json, &types[1], links, defaults)?]);
+            }
+            crate::pieces::read(*kind, rows)?
+        }
         (Ty::Tuple(types), Json::List(items)) if types.len() == items.len() => {
             let mut out = Vec::new();
             for (item, ty) in items.iter().zip(types) {
@@ -248,7 +286,8 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         (Ty::Int | Ty::Sized(_) | Ty::Float, _) => return wrong("a number"),
         (Ty::Bool, _) => return wrong("true or false"),
         (Ty::Str | Ty::Char | Ty::Decimal | Ty::Date | Ty::Duration | Ty::Instant, _) => return wrong("text"),
-        (Ty::List(_) | Ty::Set(_) | Ty::Tuple(_), _) => return wrong("a list"),
+        (Ty::Coll(kind, _), _) if kind.is_map() => return wrong("an object"),
+        (Ty::List(_) | Ty::Set(_) | Ty::Coll(..) | Ty::Tuple(_), _) => return wrong("a list"),
         (Ty::Map(..), _) => return wrong("an object"),
         _ => return Err("this type cannot be read from JSON".into()),
     })

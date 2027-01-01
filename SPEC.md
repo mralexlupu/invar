@@ -193,6 +193,42 @@ The name is a working name until a trademark check is done. So far a parser, mos
     of a buffer counts as an effect that cannot be undone, so rules, views, computed properties and actions cannot do it.
     Freeze the buffer and keep the list in a field instead.
 
+### More collections
+```
+PriorityQueue<Job> waiting = [Job(1, "backup")]
+waiting += [Job(5, "alarm")]
+while var! job = waiting.first {
+    waiting = waiting.without_first()
+    run(job)
+}
+
+SortedMap<Date, Int> sales
+sales[today] = (sales[today] ?? 0) + 1
+Int week = sales.range(today.plus_days(-6), today).values().sum()
+```
+| Type | Order | Use for |
+|---|---|---|
+| `HashMap<K, V>`, `HashSet<T>` | None promised | Removing often, or keeping old versions of large ones |
+| `SortedMap<K, V>`, `SortedSet<T>` | Smallest key first, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
+| `Deque<T>` | By position | Adding and removing at both ends |
+| `PriorityQueue<T>` | Smallest first, which needs `Ord` | Always taking the next one in order |
+
+- All are immutable values like `Map`, compared by content, and sendable, savable or usable as a key when their parts are. They
+  start empty. `Map` and `Set` stay the usual choice, and reading and setting keys is fastest there.
+- A change touches only a small piece, even if another variable still holds the old version. So `queue = queue.without_first()`
+  stays fast however long the queue is, unlike `items = items.drop(1)` for a list.
+- A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `HashMap(map)` and `Deque(list)` convert, and
+  `Deque<Int>()` is empty.
+- `m[key]` and `m[key] = value` work as for `Map`. `+=` adds elements to the others: `queue += [item]`, at the end of a `Deque`. `-=`
+  takes them out of a `HashSet` or `SortedSet`.
+- `HashMap` and `HashSet` go through their elements in any order, but equal ones always have the same. So pure functions stay pure.
+- `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends. For a
+  `SortedMap` they give entries with `key` and `value`.
+- Keys that are `.Equal` in order count as the same, even if they differ otherwise. In a `PriorityQueue`, equal elements keep the
+  order in which they came.
+- If a type has its own `compare`, sorted collections of it cannot be saved or read from JSON yet.
+- Types of your own with these names take the place of these.
+
 ## 4. Functions
 - `Float area(Float radius) { ... }`. A function that returns nothing has the return type `void`.
 - `func` in place of the return type asks the compiler to infer the result, the errors and purity.
@@ -944,27 +980,18 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - An `Iterate` is used up by going over it, and belongs to one domain. Use it for long or endless sequences. For ordinary lists
   the list methods are simpler.
 
-### More collections
+### Remaining collections
 | Type | Order | Use for |
 |---|---|---|
-| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory |
-| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
 | `MultiMap<K, V>` | As added | Several values for a key |
 | `Bag<T>` | As added | Counting: `count_of(item)`, `most_common(n)` |
 | `BiMap<K, V>` | As added | Finding the key of a value: `key_of(value)` |
-| `Deque<T>` | By position | Adding and removing at both ends |
-| `PriorityQueue<T>` | Smallest first | `first` and `without_first()` |
 | `BitSet` | By number | Sets of small whole numbers |
 | `Grid<T>` | By row and column | Tables and games: `get(row, column)`, `set(row, column, item)` |
 
-- All are immutable values like `Map`, compared by content, and sendable, savable or usable as a key when their parts are.
-  Functions that change one give a new one. `Map` and `Set` stay the usual choice.
-- A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `HashMap(map)` and the like convert.
-- `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
-  pure functions stay pure.
-- `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
 - In a `BiMap`, a value belongs to one key. Setting it for another key removes the first pair.
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
+- Sorted collections whose order is the program's own can be saved and read from JSON.
 
 ### Functional programming
 - `with` reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
@@ -1106,7 +1133,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 
 ### Order of work on the new generics and tasks
 1. Lazy sequences, `with` inside `data`, `memo` and calls that need no stack.
-2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+2. `MultiMap`, `Bag`, `BiMap`, `BitSet` and `Grid`.
 3. `Time`, `DateTime` and time zones.
 
 ## 15. Open questions

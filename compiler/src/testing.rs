@@ -184,6 +184,11 @@ impl<'a> Maker<'a> {
                 Value::Map(Arc::new(map))
             }
             Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
+            Ty::Coll(kind, types) => {
+                let row = |g: &mut Self| types.iter().map(|ty| g.value(ty, size, depth + 1)).collect::<Option<Vec<_>>>();
+                let rows = (0..length).map(|_| row(self)).collect::<Option<Vec<_>>>()?;
+                crate::pieces::read(*kind, rows).ok()?
+            }
             Ty::Optional(inner) => {
                 if length == 0 || self.below(4) == 0 { Value::None } else { self.value(inner, size, depth + 1)? }
             }

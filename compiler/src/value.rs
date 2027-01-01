@@ -4,7 +4,8 @@ use crate::ast::{Body, Name};
 use crate::check::{Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
-use crate::types::{SIZED, Ty};
+use crate::pieces;
+use crate::types::{Coll, SIZED, Ty};
 use crate::watch::Watched;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -39,6 +40,8 @@ pub(crate) enum Value<'a> {
     Map(Arc<Table<'a>>),
     /// The elements are the keys, and every value is `Void`.
     Set(Arc<Table<'a>>),
+    /// The pieces that it is made of.
+    Coll(Coll, Arc<Parts<'a>>),
     Buffer(Rc<Buffer<'a>>),
     Tuple(Arc<Parts<'a>>),
     Entry(Arc<(Value<'a>, Value<'a>)>),
@@ -172,7 +175,7 @@ impl Drop for Parts<'_> {
         while let Some(value) = waiting.pop() {
             match value {
                 // Weak references do not matter here.
-                Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+                Value::List(parts) | Value::Coll(_, parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
                     if let Some(mut parts) = Arc::into_inner(parts) {
                         waiting.append(&mut parts.0);
                     }
@@ -242,7 +245,7 @@ fn is_plain(value: &Value) -> bool {
     let mut seen: Vec<&Plainness> = Vec::new();
     while let Some(value) = waiting.pop() {
         match value {
-            Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+            Value::List(parts) | Value::Coll(_, parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
                 if !parts.1.is_known() {
                     seen.push(&parts.1);
                     waiting.extend(parts.0.iter().filter(|v| !is_simple(v)));
@@ -272,7 +275,7 @@ fn is_simple(value: &Value) -> bool {
         // Made to be shared.
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
-        Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
+        Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Coll(..) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
         Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
     }
 }
@@ -384,6 +387,7 @@ impl PartialEq for Value<'_> {
             (Map(a), Map(b)) | (Set(a), Set(b)) => {
                 a.entries.len() == b.entries.len() && a.entries.iter().all(|(k, v)| b.get(k) == Some(v))
             }
+            (Coll(s, a), Coll(t, b)) => s == t && pieces::length(*s, a) == pieces::length(*t, b) && pieces::rows(*s, a).eq(pieces::rows(*t, b)),
             (Range(a), Range(b)) => a == b,
             (Entry(a), Entry(b)) => a == b,
             (Data(s, a), Data(t, b)) => s == t && a == b,
@@ -427,6 +431,8 @@ impl Hash for Value<'_> {
             List(a) | Tuple(a) | Data(_, a) => a.hash(state),
             // Equal maps and sets may differ in order.
             Map(a) | Set(a) => a.entries.len().hash(state),
+            // How it is cut into pieces does not matter.
+            Coll(kind, a) => pieces::rows(*kind, a).for_each(|row| row.hash(state)),
             Entry(a) => a.hash(state),
             Enum(_, i, a) => (i, a).hash(state),
             Distinct(_, a) => a.hash(state),
@@ -483,6 +489,9 @@ impl<'a> Value<'a> {
             (Value::List(items), Ty::List(ty)) => items.iter().all(|v| v.has_type(ty)),
             (Value::Map(map), Ty::Map(k, v)) => map.entries.iter().all(|(a, b)| a.has_type(k) && b.has_type(v)),
             (Value::Set(items), Ty::Set(ty)) => items.keys().all(|v| v.has_type(ty)),
+            (Value::Coll(kind, held), Ty::Coll(wanted, types)) => {
+                kind == wanted && pieces::rows(*kind, held).all(|row| row[kind.key()..].iter().zip(types).all(|(v, ty)| v.has_type(ty)))
+            }
             (Value::Tuple(items), Ty::Tuple(types)) => {
                 items.len() == types.len() && items.iter().zip(types).all(|(v, t)| v.has_type(t))
             }
@@ -507,6 +516,7 @@ impl<'a> Value<'a> {
             Ty::List(_) => Value::list(Vec::new()),
             Ty::Map(..) => Value::Map(Arc::default()),
             Ty::Set(_) => Value::Set(Arc::default()),
+            Ty::Coll(kind, _) => Value::Coll(*kind, Arc::default()),
             Ty::Optional(_) | Ty::None => Value::None,
             _ => return Option::None,
         })
@@ -552,6 +562,11 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
             format!("[{}]", map.entries.iter().map(entry).collect::<Vec<_>>().join(", "))
         }
         Value::Set(items) => format!("[{}]", items.keys().map(|v| show(program, v, true)).collect::<Vec<_>>().join(", ")),
+        Value::Coll(kind, held) if kind.is_map() && held.is_empty() => "[:]".into(),
+        Value::Coll(kind, held) => {
+            let row = |row: &[Value]| row[kind.key()..].iter().map(|v| show(program, v, true)).collect::<Vec<_>>().join(": ");
+            format!("[{}]", pieces::rows(*kind, held).map(row).collect::<Vec<_>>().join(", "))
+        }
         Value::Tuple(items) => format!("({})", all(items)),
         Value::Entry(entry) => format!("{}: {}", show(program, &entry.0, true), show(program, &entry.1, true)),
         Value::Data(id, fields) => {

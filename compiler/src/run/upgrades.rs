@@ -152,6 +152,20 @@ impl<'a> Machine<'a, '_> {
                 let items: Vec<Value<'a>> = items.keys().cloned().collect();
                 all(self, &items)?.map(Value::set)
             }
+            Value::Coll(kind, held) => {
+                let mut rows = Vec::new();
+                for row in crate::pieces::rows(*kind, held) {
+                    match all(self, &row[kind.key()..])? {
+                        Ok(row) => rows.push(row),
+                        Err(problem) => return Ok(Err(problem)),
+                    }
+                }
+                let (count, out) = (rows.len(), self.collect(*kind, rows, span)?);
+                if kind.is_map() && matches!(&out, Value::Coll(_, held) if crate::pieces::length(*kind, held) < count) {
+                    return Ok(Err("two keys of a map become the same".into()));
+                }
+                Ok(out)
+            }
             Value::Distinct(id, inner) => match step.values.get(id) {
                 Some(ValueStep { whole: Some(expr), .. }) => Ok(self.step_value(*expr, value, ready)?),
                 found => {

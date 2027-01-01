@@ -15,7 +15,7 @@ use std::sync::Arc;
 impl<'a> Machine<'a, '_> {
     /// Calls a library function. `ty` is its result type where the call was checked.
     pub fn call_library(&mut self, group: &str, name: &str, this: Value<'a>, args: Vec<Value<'a>>, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
-        let all = if matches!(this, Value::Pipeline(_)) || name.starts_with("parallel_") || name == "retry" { args.clone() } else { Vec::new() };
+        let all = if matches!(this, Value::Pipeline(_) | Value::Coll(..)) || name.starts_with("parallel_") || name == "retry" { args.clone() } else { Vec::new() };
         if let Some(result) = self.global_function(group, name, &args, span)? {
             return Ok(result);
         }
@@ -90,6 +90,7 @@ impl<'a> Machine<'a, '_> {
                 Ok(Value::Void)
             }
             (_, Value::Buffer(buffer)) => call_buffer(&buffer, name, first, second, span),
+            (_, Value::Coll(kind, held)) => self.call_collection(kind, held, name, all, ty, span),
             (_, Value::Shared(shared)) => self.call_shared(&shared, name, first, second, span),
             (_, Value::Actor(actor)) => self.call_actor(&actor, name, first, span),
             (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),

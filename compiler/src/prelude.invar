@@ -304,6 +304,123 @@ trait List {
     @strings String join(String separator)
 }
 
+// K is the key type and V the value type, and T the element type. These go through their contents in an order that depends only
+// on what they hold.
+trait HashMap {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    HashMap<K, V> set(K key, V value)
+    HashMap<K, V> remove(K key)
+    HashMap<K, U> map_values<U>((V) => U change)
+    HashMap<K, V> filter((K, V) => Bool keep)
+    // `combine` gets this map's value and the other one's where both have a key.
+    HashMap<K, V> merge(HashMap<K, V> other, (V, V) => V combine)
+    // `change` gets the old value or `none`.
+    HashMap<K, V> update(K key, (V?) => V change)
+}
+
+trait HashSet {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    T[] to_list()
+    HashSet<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    Int count((T) => Bool test)
+    U fold<U>(U start, (U, T) => U step)
+    HashSet<T> remove(T item)
+    // What both have.
+    HashSet<T> intersect(HashSet<T> other)
+    Bool is_subset_of(HashSet<T> other)
+}
+
+// From the smallest key to the largest.
+trait SortedMap {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    SortedMap<K, V> set(K key, V value)
+    SortedMap<K, V> remove(K key)
+    SortedMap<K, U> map_values<U>((V) => U change)
+    SortedMap<K, V> filter((K, V) => Bool keep)
+    // `combine` gets this map's value and the other one's where both have a key.
+    SortedMap<K, V> merge(SortedMap<K, V> other, (V, V) => V combine)
+    // `change` gets the old value or `none`.
+    SortedMap<K, V> update(K key, (V?) => V change)
+    @property Entry<K, V>? first()
+    @property Entry<K, V>? last()
+    // The last entry up to the key, and the first one from it.
+    Entry<K, V>? floor(K key)
+    Entry<K, V>? ceiling(K key)
+    // Both ends are part of it.
+    SortedMap<K, V> range(K from, K to)
+}
+
+trait SortedSet {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    T[] to_list()
+    SortedSet<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    Int count((T) => Bool test)
+    U fold<U>(U start, (U, T) => U step)
+    SortedSet<T> remove(T item)
+    // What both have.
+    SortedSet<T> intersect(SortedSet<T> other)
+    Bool is_subset_of(SortedSet<T> other)
+    @property T? first()
+    @property T? last()
+    T? floor(T item)
+    T? ceiling(T item)
+    SortedSet<T> range(T from, T to)
+}
+
+// `+=` adds at the end.
+trait Deque {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    T[] to_list()
+    Deque<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    Int count((T) => Bool test)
+    U fold<U>(U start, (U, T) => U step)
+    @property T? first()
+    @property T? last()
+    T? get(Int index)
+    Deque<T> add_first(T item)
+    // The same if it is empty.
+    Deque<T> without_first()
+    Deque<T> without_last()
+}
+
+// From the smallest element to the largest. Equal ones keep the order in which they came.
+trait PriorityQueue {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    T[] to_list()
+    PriorityQueue<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    Int count((T) => Bool test)
+    U fold<U>(U start, (U, T) => U step)
+    @property T? first()
+    // The same if it is empty.
+    PriorityQueue<T> without_first()
+}
+
 // K is the key type and V the value type.
 trait Map {
     @property Int length()

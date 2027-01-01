@@ -18,7 +18,7 @@ use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
 use crate::sources::Sources;
-use crate::types::{errors_type, fill_errors, Known, SIZED, SharedKind, Ty};
+use crate::types::{errors_type, fill_errors, Known, SIZED, SharedKind, Ty, Coll};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1459,6 +1459,11 @@ impl<'a> Checker<'a> {
         if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
         }
+        if let Some(kind) = Coll::named(name)
+            && (self.in_library || !self.names.types.contains_key(name))
+        {
+            return self.collection_type(kind, args, span);
+        }
         if let Some(kind) = SharedKind::named(name)
             && (self.in_library || !self.names.types.contains_key(name))
         {
@@ -1666,7 +1671,7 @@ impl<'a> Checker<'a> {
                     Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Actor(_) | Ty::Shared(..) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
-                    Ty::Tuple(ts) => all(ts),
+                    Ty::Tuple(ts) | Ty::Coll(_, ts) => all(ts),
                     Ty::Id(..) => true,
                     ty if self.entity_of(ty).is_some() => true,
                     Ty::Named(id) | Ty::Generic(id, _) => {
@@ -2682,6 +2687,12 @@ impl<'a> Checker<'a> {
                 }
                 (**element).clone()
             }
+            Ty::Coll(kind, types) if !kind.is_map() => {
+                if variable {
+                    self.error_help(pattern.span, format!("the elements of a `{}` cannot be changed in place", kind.name()), "remove the `var`, and build a new one");
+                }
+                types[0].clone()
+            }
             Ty::Range => {
                 if variable {
                     self.error_help(pattern.span, "the numbers of a range cannot be changed", "remove the `var`");
@@ -2692,7 +2703,7 @@ impl<'a> Checker<'a> {
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
                 self.errors.push(match ty {
-                    Ty::Map(..) => diag.help("use `.entries()`, `.keys()` or `.values()`"),
+                    Ty::Map(..) | Ty::Coll(..) => diag.help("use `.entries()`, `.keys()` or `.values()`"),
                     Ty::Optional(_) => diag.help("it may be `none`; add `?? []`"),
                     _ => diag.help("a list is needed"),
                 });
@@ -2700,7 +2711,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Buffer(_) | Ty::Range) {
+        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Coll(..) | Ty::Buffer(_) | Ty::Range) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -2758,7 +2769,7 @@ impl<'a> Checker<'a> {
             };
             let current = match &place.kind {
                 ExprKind::Name(name) if self.body.present.contains(name) => ty.present().clone(),
-                ExprKind::Index { object, .. } if matches!(self.keep_private(object, |c| c.silent(object)), Ty::Map(..)) => ty.clone().optional(),
+                ExprKind::Index { object, .. } if matches!(self.keep_private(object, |c| c.silent(object)), Ty::Map(..) | Ty::Coll(..)) => ty.clone().optional(),
                 _ => ty.clone(),
             };
             let right = self.expr(value, Some(current.present()));
@@ -2899,6 +2910,10 @@ impl<'a> Checker<'a> {
                 None
             }
             ExprKind::Index { object, index } => match self.place(object)? {
+                Ty::Coll(kind, types) if kind.is_map() => {
+                    self.check(index, &types[0]);
+                    Some(types[1].clone())
+                }
                 Ty::Map(key, value) => {
                     self.check(index, &key);
                     Some(*value)
@@ -3445,7 +3460,7 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.expr_inner(expr, expected);
         let ty = self.as_sendable(expr, ty, expected);
-        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
+        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
         ty
@@ -4027,6 +4042,12 @@ impl<'a> Checker<'a> {
             self.common(items.iter(), Some(&**element), "a set");
             return Ty::Set(element.clone());
         }
+        if let Some(Ty::Coll(kind, types)) = expected.map(Ty::present)
+            && !kind.is_map()
+        {
+            self.common(items.iter(), Some(&types[0]), &format!("a `{}`", kind.name()));
+            return Ty::Coll(*kind, types.clone());
+        }
         let element = match expected.map(Ty::present) {
             Some(Ty::List(element)) => Some((**element).clone()),
             Some(Ty::Unknown) => Some(Ty::Unknown),
@@ -4044,6 +4065,13 @@ impl<'a> Checker<'a> {
     }
 
     fn map_value(&mut self, entries: &[(Expr, Expr)], expected: Option<&Ty>, span: Span) -> Ty {
+        if let Some(Ty::Coll(kind, types)) = expected.map(Ty::present)
+            && kind.is_map()
+        {
+            self.common(entries.iter().map(|(k, _)| k), Some(&types[0]), "a map");
+            self.common(entries.iter().map(|(_, v)| v), Some(&types[1]), "a map");
+            return Ty::Coll(*kind, types.clone());
+        }
         let (key, value) = match expected.map(Ty::present) {
             Some(Ty::Map(key, value)) => (Some((**key).clone()), Some((**value).clone())),
             Some(Ty::Unknown) => (Some(Ty::Unknown), Some(Ty::Unknown)),
@@ -4174,7 +4202,7 @@ impl<'a> Checker<'a> {
             return Ty::Bool;
         }
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
-        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_) | Ty::Set(_))) };
+        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_) | Ty::Set(_) | Ty::Coll(..))) };
         // A literal takes the type of the other side, so look at the other side first.
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
@@ -4273,6 +4301,13 @@ impl<'a> Checker<'a> {
             return a.clone();
         }
         if matches!(op, Add | Sub) && matches!(a, Ty::Set(_)) && a == b {
+            return a.clone();
+        }
+        if let Ty::Coll(kind, _) = a
+            && a == b
+            && !kind.is_map()
+            && (op == Add || (op == Sub && kind.has_one_of_each()))
+        {
             return a.clone();
         }
         let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
@@ -4394,6 +4429,11 @@ impl<'a> Checker<'a> {
                 known.insert("E".into(), Ty::Errors(fails.clone()));
                 "Pipeline"
             }
+            Ty::Coll(kind, types) => {
+                let names: &[&str] = if kind.is_map() { &["K", "V"] } else { &["T"] };
+                known.extend(names.iter().map(|n| n.to_string()).zip(types.iter().cloned()));
+                kind.name()
+            }
             Ty::Shared(kind, types) => {
                 let names: &[&str] = if *kind == SharedKind::SharedMap { &["K", "V"] } else { &["T"] };
                 known.extend(names.iter().map(|n| n.to_string()).zip(types.iter().cloned()));
@@ -4435,7 +4475,7 @@ impl<'a> Checker<'a> {
             self.errors.push(diag.help(help));
             return;
         }
-        if matches!(ty, Ty::Set(_)) && name.text == "add" {
+        if matches!(ty, Ty::Set(_) | Ty::Coll(..)) && name.text == "add" {
             self.errors.push(diag.help("write `items += [item]`"));
             return;
         }
@@ -4530,6 +4570,10 @@ impl<'a> Checker<'a> {
                         self.uses_buffer(object, expr.span);
                         self.separate(|c| c.check(index, &Ty::Int));
                         (**element).clone()
+                    }
+                    Ty::Coll(kind, types) if kind.is_map() => {
+                        self.separate(|c| c.check(index, &types[0]));
+                        types[1].clone().optional()
                     }
                     Ty::Map(key, value) => {
                         self.separate(|c| c.check(index, key));
@@ -4762,6 +4806,11 @@ impl<'a> Checker<'a> {
                     let help = if name == "Duration" { "write something like `Duration.seconds(5)`" } else { "write `Instant.now()` or `Instant.parse(text)`" };
                     self.error_help(function.span, format!("`{name}` is not made this way"), help);
                     return (Ty::Unknown, false);
+                }
+                if let Some(kind) = Coll::named(name)
+                    && !self.names.types.contains_key(name)
+                {
+                    return (self.make_collection(kind, types, args, span, expected), false);
                 }
                 if let Some(kind @ (SharedKind::Limit | SharedKind::SharedMap)) = SharedKind::named(name)
                     && !self.names.types.contains_key(name)
@@ -5541,6 +5590,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
         Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
         Ty::Actor(t) => format!("Actor<{}>", write_type(t, name)),
+        Ty::Coll(kind, ts) => format!("{}<{}>", kind.name(), list(ts, ", ")),
         Ty::Shared(kind, ts) if ts.is_empty() => kind.name().into(),
         Ty::Shared(kind, ts) => format!("{}<{}>", kind.name(), list(ts, ", ")),
         Ty::Atomic => "Atomic".into(),
@@ -5607,6 +5657,7 @@ fn library_group(ty: &Ty) -> &'static str {
         Ty::Mutex(_) => "Mutex",
         Ty::Actor(_) => "Actor",
         Ty::Shared(kind, _) => kind.name(),
+        Ty::Coll(kind, _) => kind.name(),
         Ty::Atomic => "Atomic",
         Ty::File => "File",
         _ => "",
@@ -5660,6 +5711,7 @@ pub(crate) fn overlap(a: &Ty, b: &Ty) -> bool {
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => overlap(a, c) && overlap(b, d),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
         (Ty::Shared(i, a), Ty::Shared(j, b)) => i == j && all(a, b),
+        (Ty::Coll(i, a), Ty::Coll(j, b)) => i == j && all(a, b),
         (Ty::Generic(i, a), Ty::Generic(j, b)) | (Ty::Id(i, a), Ty::Id(j, b)) => i == j && all(a, b),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => all(a, b) && overlap(ra, rb),
         _ => a == b,
@@ -5755,6 +5807,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
             unify(a, c, known, name);
             unify(b, d, known, name);
         }
+        (Ty::Coll(a, x), Ty::Coll(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Shared(a, x), Ty::Shared(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Generic(a, x), Ty::Generic(b, y)) | (Ty::Id(a, x), Ty::Id(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name)),

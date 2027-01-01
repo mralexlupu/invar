@@ -167,6 +167,56 @@ impl Checker<'_> {
         Ty::Shared(kind, types)
     }
 
+    /// `HashMap<K, V>`, `Deque<T>` and so on.
+    pub(super) fn collection_type(&mut self, kind: Coll, args: &[Type], span: Span) -> Ty {
+        let wanted = if kind.is_map() { 2 } else { 1 };
+        if args.len() != wanted {
+            let example = if kind.is_map() { "<String, Int>" } else { "<Int>" };
+            self.error_help(span, format!("`{}` takes {}", kind.name(), count(wanted, "type")), format!("write something like `{}{example}`", kind.name()));
+            return Ty::Unknown;
+        }
+        let types: Vec<Ty> = args.iter().map(|arg| self.element(arg, &format!("a `{}`", kind.name()))).collect();
+        // The library's own functions say nothing about what T can do.
+        if !self.in_library {
+            for bound in Self::collection_bounds(kind) {
+                if !self.satisfies(&types[0], &bound) {
+                    let what = if bound == Bound::Ord { "has no order" } else { "cannot be a key" };
+                    self.error(args[0].span, format!("`{}` needs `{}`, but `{}` {what}", kind.name(), self.show_bound(&bound), self.show(&types[0])));
+                }
+            }
+        }
+        Ty::Coll(kind, types)
+    }
+
+    fn collection_bounds(kind: Coll) -> Vec<Bound> {
+        if kind.has_order() { vec![Bound::Ord] } else if kind.is_hashed() { vec![Bound::Hash] } else { Vec::new() }
+    }
+
+    /// `HashMap(map)`, `SortedSet(list)` or `Deque<Int>()`
+    pub(super) fn make_collection(&mut self, kind: Coll, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let names: &[&str] = if kind.is_map() { &["K", "V"] } else { &["T"] };
+        let params: Vec<Ty> = names.iter().map(|n| Ty::Param(n.to_string())).collect();
+        let from = if kind.is_map() { Ty::Map(Box::new(params[0].clone()), Box::new(params[1].clone())) } else { Ty::List(Box::new(params[0].clone())) };
+        let bounds = |i: usize| if i == 0 { Self::collection_bounds(kind) } else { Vec::new() };
+        let signature = Signature {
+            name: kind.name().into(),
+            generics: names.iter().enumerate().map(|(i, n)| (n.to_string(), bounds(i))).collect(),
+            params: if args.is_empty() { Vec::new() } else { vec![ParamInfo { name: "items".into(), ty: from, has_default: false }] },
+            result: Ty::Coll(kind, params),
+            fails: Vec::new(),
+            passes_errors: false,
+        };
+        let mut known = Known::new();
+        if let Some(Ty::Coll(wanted, given)) = expected.map(Ty::present)
+            && *wanted == kind
+            && types.is_empty()
+            && !given.iter().any(|ty| ty.is_unknown() || is_open(ty))
+        {
+            known.extend(names.iter().map(|n| n.to_string()).zip(given.iter().cloned()));
+        }
+        self.call(signature, known, types, args, span, expected)
+    }
+
     /// `Limit(4)` or `SharedMap<String, Int>()`
     pub(super) fn make_shared_kind(&mut self, kind: SharedKind, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         let is_limit = kind == SharedKind::Limit;
@@ -457,6 +507,7 @@ impl Checker<'_> {
         let ty = self.expr(items, None);
         let item = match ty {
             Ty::List(item) | Ty::Set(item) | Ty::Receiver(item) => *item,
+            Ty::Coll(kind, mut types) if !kind.is_map() => types.remove(0),
             Ty::Range => Ty::Int,
             Ty::Unknown | Ty::Never => Ty::Unknown,
             _ => {
