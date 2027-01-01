@@ -18,7 +18,7 @@ use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
 use crate::sources::Sources;
-use crate::types::{fill_errors, Known, SIZED, SharedKind, Ty};
+use crate::types::{errors_type, fill_errors, Known, SIZED, SharedKind, Ty};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -27,6 +27,12 @@ use std::sync::OnceLock;
 /// The places in the list of types of `Order` and `Combine`, after the built-in errors.
 pub(crate) const ORDER: usize = 6;
 const COMBINE: usize = 7;
+pub(crate) const RESULT: usize = 8;
+
+/// Built-in types whose names a program can use for its own.
+const COMMON_NAMES: [(&str, usize); 2] = [("Order", ORDER), ("Result", RESULT)];
+
+const ONE_TYPE: &str = "several errors with `|` go in a `Result`, or where a type parameter follows `fails`";
 
 /// How many types inside each other are looked at. A type such as `data Nest<T>(Nest<T[]>? inner)` has no end.
 const MAX_INSIDE: usize = 64;
@@ -519,13 +525,16 @@ impl<'a> Checker<'a> {
             ItemKind::Trait { name, functions, .. } if name.text == "Combine" => Some(&functions[..]),
             _ => None,
         });
+        let field = |name: &str, ty: &str| vec![ParamInfo { name: name.into(), ty: Ty::Param(ty.into()), has_default: false }];
+        let results = vec![("Ok".to_string(), field("value", "T")), ("Failed".to_string(), field("error", "E"))];
         for (name, generics, kind) in [
             ("Order", Vec::new(), TypeKindInfo::Enum(variants)),
             ("Combine", vec![("T".to_string(), Vec::new())], TypeKindInfo::Trait(combine.expect("in the prelude"))),
+            ("Result", ["T", "E"].map(|n| (n.to_string(), Vec::new())).to_vec(), TypeKindInfo::Enum(results)),
         ] {
             checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, public: true, kind, foreign: None });
         }
-        checker.names.types.insert("Order".into(), Some(ORDER));
+        checker.names.types.extend(COMMON_NAMES.map(|(name, id)| (name.to_string(), Some(id))));
         checker
     }
 
@@ -649,7 +658,7 @@ impl<'a> Checker<'a> {
                     }
                     let is_twin = self.names.imported.contains(name);
                     // The built-in `Order` gives way, as for one that is declared here.
-                    let is_own = self.names.has(name) && !is_twin && self.names.types.get(name) != Some(&Some(ORDER));
+                    let is_own = self.names.has(name) && !is_twin && !self.names.types.get(name).is_some_and(|id| is_common(*id));
                     let mut spellings = vec![full.clone()];
                     if is_twin {
                         // Neither wins, and later ones do not either.
@@ -789,7 +798,7 @@ impl<'a> Checker<'a> {
             self.export(name, item.public, Global::Type(id));
         }
         // `Order` is a common name for other things, so a program can have its own.
-        if self.names.types.insert(name.text.clone(), id).is_some_and(|old| old != Some(ORDER)) {
+        if self.names.types.insert(name.text.clone(), id).is_some_and(|old| !is_common(old)) {
             self.error(name.span, format!("there is already a type named `{}`", name.text));
         }
     }
@@ -1381,6 +1390,10 @@ impl<'a> Checker<'a> {
                 }),
                 fails: self.resolve_fails(fails),
             },
+            TypeKind::AnyOf(all) => {
+                let found = self.resolve_fails(all);
+                errors_type(&found)
+            }
             TypeKind::Named { path, args } => self.resolve_name(path, args, ty.span),
         }
     }
@@ -1399,6 +1412,11 @@ impl<'a> Checker<'a> {
             return self.skip(&format!("types from `{}`", path[0].text));
         }
         let name = &path.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join(".");
+        let is_generic = self.names.types.get(name).copied().flatten().is_some_and(|id| !self.types[id].generics.is_empty());
+        if let (Some(several), false) = (args.iter().find(|a| matches!(a.kind, TypeKind::AnyOf(_))), is_generic) {
+            self.error_help(several.span, "only one type can be here", ONE_TYPE);
+            return Ty::Unknown;
+        }
         if name == "Map" || name == "Entry" {
             let [key, value] = args else {
                 self.error_help(span, format!("`{name}` needs a key and a value type"), "write `Map<String, Int>`");
@@ -1711,6 +1729,13 @@ impl<'a> Checker<'a> {
             (Ty::Optional(from), Ty::Optional(to)) => self.fits(from, to),
             (_, Ty::Optional(to)) => self.fits(from, to),
             (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.fits(a, b)),
+            // Functions are the same if they have the same errors in another order.
+            (Ty::List(a), Ty::List(b)) if matches!((&**a, &**b), (Ty::Func { .. }, Ty::Func { .. })) => self.fits(a, b) && self.fits(b, a),
+            // A `Result` that can hold fewer errors can be used where more are expected.
+            (Ty::Generic(RESULT, a), Ty::Generic(RESULT, b)) => {
+                let all = |ty: &Ty| if let Ty::Errors(all) = ty { all.clone() } else { vec![ty.clone()] };
+                a[0] == b[0] && all(&a[1]).iter().all(|e| all(&b[1]).contains(e))
+            }
             (Ty::Func { sendable: sa, params: a, result: ra, fails: fa }, Ty::Func { sendable: sb, params: b, result: rb, fails: fb }) => {
                 (*sa || !sb) && a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
             }
@@ -2029,11 +2054,15 @@ impl<'a> Checker<'a> {
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
             // The library means its own `Order`, even if the program has another.
-            let own = self.names.types.insert("Order".into(), Some(ORDER));
+            let own = COMMON_NAMES.map(|(name, id)| (name, self.names.types.insert(name.into(), Some(id))));
+            let written = self.written.len();
             let signature = self.bare_signature_inner(function, true);
-            match own {
-                Some(own) => drop(self.names.types.insert("Order".into(), own)),
-                None => drop(self.names.types.remove("Order")),
+            self.written.truncate(written);
+            for (name, own) in own {
+                match own {
+                    Some(own) => drop(self.names.types.insert(name.into(), own)),
+                    None => drop(self.names.types.remove(name)),
+                }
             }
             self.in_library = false;
             self.notes = notes;
@@ -2050,7 +2079,13 @@ impl<'a> Checker<'a> {
             self.body.generics.extend(["T", "K", "V"].map(|n| (n.to_string(), vec![Bound::Hash])));
             self.body.generics.push(("E".into(), vec![Bound::Error]));
         }
-        let generics = if library { self.generics(&function.generics, &HashSet::new()) } else { self.generics_of(function) };
+        let generics = if library {
+            let mut errors = HashSet::new();
+            function.params.iter().for_each(|p| names_of_errors(&p.ty, false, &mut errors));
+            self.generics(&function.generics, &errors)
+        } else {
+            self.generics_of(function)
+        };
         self.body.generics.extend(generics.clone());
         let mut params = Vec::new();
         for p in &function.params {
@@ -2063,7 +2098,7 @@ impl<'a> Checker<'a> {
         };
         let fails = self.resolve_fails(&function.fails);
         self.body.generics = outer;
-        Signature { name: function.name.text.clone(), generics, params, result, fails, passes_errors: library }
+        Signature { name: function.name.text.clone(), generics, params, result, fails, passes_errors: library && !has_attribute(function, "keeps_errors") }
     }
 
     fn check_traits(&mut self) {
@@ -2165,6 +2200,10 @@ impl<'a> Checker<'a> {
             let Ty::Generic(id, args) = &ty else { continue };
             self.body.generics = around;
             for ((name, bounds), arg) in self.types[*id].generics.clone().iter().zip(args) {
+                if matches!(arg, Ty::Errors(all) if !all.is_empty()) && *id != RESULT && !bounds.contains(&Bound::Error) {
+                    self.error_help(span, format!("`{name}` of `{}` stands for one type", self.types[*id].name), ONE_TYPE);
+                    continue;
+                }
                 let known = self.types[*id].known(args);
                 let bounds: Vec<Bound> = bounds.iter().map(|b| fill_bound(b, &known)).collect();
                 self.check_bounds(&self.types[*id].name.clone(), name, &bounds, arg, span);
@@ -4304,6 +4343,10 @@ impl<'a> Checker<'a> {
         }
         let mut known = Known::new();
         let group = match ty {
+            Ty::Generic(RESULT, args) => {
+                known.extend([("T".to_string(), args[0].clone()), ("E".to_string(), args[1].clone())]);
+                "Result"
+            }
             Ty::Named(ORDER) => {
                 known.insert("T".into(), ty.clone());
                 "Order"
@@ -4751,6 +4794,9 @@ impl<'a> Checker<'a> {
                     let signature = Signature { name: "join".into(), generics: Vec::new(), params: Vec::new(), result: (**result).clone(), fails: fails.clone(), passes_errors: false };
                     return (self.call(signature, Known::new(), &[], args, span, None), stops);
                 }
+                if let (Ty::Func { .. }, "then" | "partial") = (&ty, name.text.as_str()) {
+                    return (self.join_functions(&ty, &name.text, args, span), stops);
+                }
                 let found = self.member(&ty, &name.text);
                 self.remember(&ty, &found, &name.text, name.span);
                 if matches!(ty, Ty::Buffer(_)) {
@@ -4785,6 +4831,14 @@ impl<'a> Checker<'a> {
                             || (has_attribute(function, "lists") && !matches!(element, Ty::List(_) | Ty::Unknown))
                             || (has_attribute(function, "pairs") && !matches!(&element, Ty::Tuple(pair) if pair.len() == 2) && element != Ty::Unknown)
                             || (has_attribute(function, "hash") && !self.satisfies(&element, &Bound::Hash));
+                        if let ("get", Ty::Generic(RESULT, parts)) = (name.text.as_str(), &ty)
+                            && !self.can_be_error(&parts[1])
+                        {
+                            let message = format!("`get` would fail with `{}`, which cannot be an error", self.show(&parts[1]));
+                            self.error_help(name.span, message, "use `match`, or `map_error` to make one error of it");
+                            self.raise(&[Ty::Unknown], span);
+                            return (Ty::Unknown, stops);
+                        }
                         if wrong {
                             let message = format!("`{}` does not work on `{}`", name.text, self.show(&ty));
                             self.error(name.span, message);
@@ -4880,6 +4934,45 @@ impl<'a> Checker<'a> {
         self.call(signature, Known::new(), &[], args, span, None)
     }
 
+    /// `f.then(g)` or `f.partial(value)`
+    fn join_functions(&mut self, f: &Ty, name: &str, args: &[Arg], span: Span) -> Ty {
+        let Ty::Func { sendable, params, result, fails } = f else { return Ty::Unknown };
+        let [Arg { label: None, value }] = args else {
+            self.quiet_args(args);
+            self.error(span, format!("`{name}` takes 1 value"));
+            return Ty::Unknown;
+        };
+        if name == "partial" {
+            let Some((first, rest)) = params.split_first() else {
+                self.quiet_args(args);
+                self.error(span, "this function takes no values, so there is none to fill in");
+                return Ty::Unknown;
+            };
+            self.separate(|c| c.check(value, first));
+            let sendable = *sendable && self.satisfies(first, &Bound::Sendable);
+            return Ty::Func { sendable, params: rest.to_vec(), result: result.clone(), fails: fails.clone() };
+        }
+        // After a function without a result, the next one takes nothing.
+        let given = if **result == Ty::Void { Vec::new() } else { vec![(**result).clone()] };
+        let guide = Ty::Func { sendable: false, params: given.clone(), result: Box::new(Ty::Param("?U".into())), fails: Vec::new() };
+        let next = self.separate(|c| c.expr(value, Some(&guide)));
+        let Ty::Func { sendable: also, params: takes, result: last, fails: more } = &next else {
+            if next != Ty::Unknown {
+                let message = format!("`then` needs a function, and this is `{}`", self.show(&next));
+                self.error(value.span, message);
+            }
+            return Ty::Unknown;
+        };
+        if takes.len() != given.len() || !given.iter().zip(takes).all(|(a, b)| self.fits(a, b)) {
+            let takes = if takes.is_empty() { "nothing".into() } else { format!("`{}`", self.show_all(takes)) };
+            let message = format!("this function takes {takes}, but the one before gives `{}`", self.show(result));
+            self.error(value.span, message);
+            return Ty::Unknown;
+        }
+        let fails = fill_errors(&[&fails[..], &more[..]].concat(), &Known::new());
+        Ty::Func { sendable: *sendable && *also, params: params.clone(), result: last.clone(), fails }
+    }
+
     fn call_found(&mut self, found: Found<'a>, name: &str, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         let (signature, known) = match found {
             Found::Function(id, known) => {
@@ -4907,6 +5000,18 @@ impl<'a> Checker<'a> {
                     return self.pipeline_call(function, known, types, args, span, expected);
                 }
                 let signature = self.bare_signature(function, true);
+                if name == "validate" {
+                    let ty = self.call(signature, known, types, args, span, expected);
+                    if let Ty::Generic(_, parts) = &ty
+                        && let Ty::List(error) = &parts[1]
+                        && matches!(&**error, Ty::Errors(all) if all.len() > 1)
+                    {
+                        let message = format!("`validate` makes a list of errors, and these are `{}`", self.show(error));
+                        self.error_help(span, message, "a list holds one type; gather them in an enum");
+                        return Ty::Unknown;
+                    }
+                    return ty;
+                }
                 if has_attribute(function, "numeric") {
                     let ty = self.call(signature, known, types, args, span, expected);
                     if !ty.is_number() && !ty.is_unknown() {
@@ -5087,6 +5192,8 @@ impl<'a> Checker<'a> {
         let mut later: Vec<(Ty, &Ty, Span)> = Vec::new();
         // So do variants without their enum, such as `.Leaf`, when their type parameters are still open.
         let mut is_unclear = false;
+        // What closures give that always fail.
+        let mut empty: Vec<String> = Vec::new();
         for turn in 0..3 {
             for (param, value) in signature.params.iter().zip(&chosen) {
                 let Some(value) = value else { continue };
@@ -5102,6 +5209,11 @@ impl<'a> Checker<'a> {
                 }
                 let ty = self.argument(value, &param.ty, &mut known, &signature, &errors);
                 is_unclear |= ty.is_unknown();
+                if let (Ty::Func { result: wanted, .. }, Ty::Func { result, .. }) = (&param.ty, &ty)
+                    && let (Ty::Param(name), Ty::Never) = (&**wanted, &**result)
+                {
+                    empty.push(name.clone());
+                }
                 if has_open_params(&param.ty.fill(&known), &signature, &known) {
                     later.push((ty.clone(), &param.ty, value.span));
                 }
@@ -5134,6 +5246,10 @@ impl<'a> Checker<'a> {
             let Some(ty) = known.get(name).cloned() else {
                 if errors.contains(name) {
                     known.insert(name.clone(), Ty::Errors(Vec::new()));
+                    continue;
+                }
+                if empty.contains(name) {
+                    known.insert(name.clone(), Ty::Void);
                     continue;
                 }
                 // If an argument has a mistake, that is the one to report.
@@ -5409,6 +5525,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Generic(COMBINE, _) => "Combine".into(),
         Ty::Generic(id, args) => format!("{}<{}>", name(*id), list(args, ", ")),
         Ty::Param(param) => param.clone(),
+        Ty::Errors(ts) if ts.is_empty() => "nothing".into(),
         Ty::Errors(ts) => list(ts, " | "),
         Ty::None => "none".into(),
         Ty::Never => "nothing".into(),
@@ -5419,6 +5536,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
 /// The group in the prelude with the members of a built-in type, or `""`.
 fn library_group(ty: &Ty) -> &'static str {
     match ty {
+        Ty::Generic(RESULT, _) => "Result",
         Ty::Named(ORDER) => "Order",
         Ty::Str => "Text",
         Ty::Int | Ty::Sized(_) => "Whole",
@@ -5465,6 +5583,10 @@ fn fill_signature(mut signature: Signature, known: &Known) -> Signature {
     signature.fails = fill_errors(&signature.fails, known);
     signature.generics.iter_mut().for_each(|(_, bounds)| bounds.iter_mut().for_each(|b| *b = fill_bound(b, known)));
     signature
+}
+
+fn is_common(id: Option<usize>) -> bool {
+    COMMON_NAMES.iter().any(|(_, common)| id == Some(*common))
 }
 
 /// `.Leaf` or `.Node(...)`, which need to be told their enum.
@@ -5531,6 +5653,7 @@ fn names_of_errors(ty: &Type, inside: bool, out: &mut HashSet<String>) {
         }
         TypeKind::List(inner) | TypeKind::Optional(inner) => names_of_errors(inner, false, out),
         TypeKind::Tuple(all) => all.iter().for_each(|t| names_of_errors(t, false, out)),
+        TypeKind::AnyOf(all) => all.iter().for_each(|t| names_of_errors(t, true, out)),
         TypeKind::Function { params, result, fails, .. } => {
             params.iter().for_each(|t| names_of_errors(t, false, out));
             if let ResultType::Type(result) = &**result {
@@ -5555,8 +5678,7 @@ fn learn_errors(wanted: &Ty, found: &Ty, known: &mut Known, names: &[String]) {
             // The caller may have a type parameter with the same name, which is not this one.
             let is_this = |t: &Ty| matches!(t, Ty::Param(n) if n == name);
             all.extend(found.iter().filter(|t| is_this(t) || !wanted.contains(t)).cloned());
-            let all = fill_errors(&all, &Known::new());
-            known.insert(name.clone(), if let [one] = &all[..] { one.clone() } else { Ty::Errors(all) });
+            known.insert(name.clone(), errors_type(&all));
         }
         (Ty::List(wanted) | Ty::Optional(wanted), Ty::List(found) | Ty::Optional(found)) => learn_errors(wanted, found, known, names),
         (Ty::Optional(wanted), _) => learn_errors(wanted, found, known, names),

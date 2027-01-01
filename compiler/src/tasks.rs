@@ -30,6 +30,8 @@ pub(crate) enum Parcel<'a> {
     Closure(Box<PackedClosure<'a>>),
     /// A declared function.
     Function(usize),
+    /// `f.then(g)`, or with `false` `f.partial(value)`.
+    Joined(bool, Box<(Parcel<'a>, Parcel<'a>)>),
 }
 
 /// The code of a closure, which tasks share, and copies of what it uses.
@@ -77,6 +79,8 @@ impl<'a> Parcel<'a> {
             Value::Func(func) => match &**func {
                 Func::Closure { params, body, used: Some(used), env } => Parcel::Closure(Box::new(PackedClosure::pack(params, body, used, env)?)),
                 Func::Declared(id, None) => Parcel::Function(*id),
+                Func::Joined(a, b) => Parcel::Joined(true, Box::new((Parcel::pack(a)?, Parcel::pack(b)?))),
+                Func::Partial(a, b) => Parcel::Joined(false, Box::new((Parcel::pack(a)?, Parcel::pack(b)?))),
                 _ => return None,
             },
             // Functions are not keys, so a set is either plain or cannot go.
@@ -102,6 +106,10 @@ impl<'a> Parcel<'a> {
             Parcel::Enum(id, variant, items) => Value::Enum(*id, *variant, all(items)),
             Parcel::Distinct(id, inner) => Value::Distinct(*id, Arc::new(inner.unpack())),
             Parcel::Closure(closure) => closure.unpack(),
+            Parcel::Joined(both, parts) => {
+                let (a, b) = (parts.0.unpack(), parts.1.unpack());
+                Value::Func(Rc::new(if *both { Func::Joined(a, b) } else { Func::Partial(a, b) }))
+            }
             Parcel::Function(id) => Value::Func(Rc::new(Func::Declared(*id, None))),
         }
     }

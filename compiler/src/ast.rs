@@ -205,6 +205,7 @@ impl Type {
             TypeKind::List(inner) => format!("{}[]", inner.text()),
             TypeKind::Optional(inner) => format!("{}?", inner.text()),
             TypeKind::Tuple(parts) => format!("({})", all(parts)),
+            TypeKind::AnyOf(all) => all.iter().map(Type::text).collect::<Vec<_>>().join(" | "),
             TypeKind::Function { params, .. } => format!("({}) => ...", all(params)),
         }
     }
@@ -221,6 +222,8 @@ pub enum TypeKind {
     List(Box<Type>),
     Optional(Box<Type>),
     Tuple(Vec<Type>),
+    /// `IoError | JsonError`, which only stands between `<` and `>`.
+    AnyOf(Vec<Type>),
     /// `sendable` says that it can go to a parallel task.
     Function { sendable: bool, params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
 }
