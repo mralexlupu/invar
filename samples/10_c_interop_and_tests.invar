@@ -3,7 +3,7 @@ extern "C" {
 }
 
 // none for the one input C's abs() cannot represent.
-pub Int32? c_abs(Int32 value) {
+Int32? c_abs(Int32 value) {
     if value == Int32.min { return none }
     return unsafe { abs(value) }
 }
