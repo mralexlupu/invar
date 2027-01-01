@@ -201,7 +201,6 @@ fn data_enums_and_traits() {
         ("Int classify(Int? n) => match n {\n    none => 0\n    1 => 10\n    x if x > 10 => x + 1\n    _ => 20\n}\nprint(\"{classify(none)} {classify(1)} {classify(5)} {classify(50)}\")", "0 10 20 51"),
         ("const Int AA = BB * 2\nconst Int BB = 4\nprint(\"{AA}\")", "8"),
     ]);
-    stops(&[("const Int AA = BB\nconst Int BB = AA\nprint(\"{AA}\")", "needs its own value")]);
 }
 
 // ---------------------------------------------------------------- Control flow
@@ -672,6 +671,19 @@ fn made_up_inputs_keep_their_rules() {
     assert!(failed[0].contains("p = Percent(value: 1050)"), "{failed:?}");
     let never = tests("data Never(Int n) {\n    rule \"no\": n != n\n}\ntest \"t\" for Never _n { assert true }");
     assert!(never[0].contains("no `Never` was found that keeps its rules"), "{never:?}");
+}
+
+#[test]
+fn constants_are_computed_while_compiling() {
+    prints(&[
+        ("const Int[] SQUARES = squares(5)\nInt[] squares(Int n) {\n    Int[] out = []\n    for i in 1..=n { out += [i * i] }\n    return out\n}\nconst Int LAST = SQUARES[4] + 1\nassert LAST == 26\nprint(\"{SQUARES} {LAST}\")", "[1, 4, 9, 16, 25] 26"),
+        // What can change is made while the program runs, once.
+        ("entity E(Int n) {\n    void up() { n += 1 }\n}\nconst E HOLDER = E(4)\nconst (Int) => Int ADD = x => x + 1\nHOLDER.up()\nprint(\"{HOLDER.n} {ADD(1)}\")", "5 2"),
+        // This uses a variable, so it waits for its turn.
+        ("var x = 1\nprint(\"a\")\nx += 1\nassert x == 2\nassert [1, 2].all(y => y > 0)\nprint(\"b\")", "a\nb"),
+        ("Int embed(Int x) => x + 1\nprint(\"{embed(1)}\")", "2"),
+    ]);
+    stops(&[("var x = 1\nassert x == 2", "this is not true"), ("const Int ONE = 1\nvoid f() { assert ONE == 2 }\nf()", "this is not true")]);
 }
 
 #[test]

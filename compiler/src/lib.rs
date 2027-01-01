@@ -84,23 +84,29 @@ fn checked<T: Send>(sources: &Sources, work: impl FnOnce(&check::Program) -> T +
     with_stack(
         || {
             let (report, program) = check::check(sources);
-            let report = with_constants(sources, &program, report);
+            let (report, _) = with_constants(sources, &program, report);
             if report.errors.is_empty() && report.skipped.is_empty() { Ok(work(&program)) } else { Err(report) }
         },
         || {},
     )
 }
 
-/// Adds what is wrong with values that consist of constants, if the program has no other mistakes.
-fn with_constants<'a>(sources: &'a Sources, program: &'a check::Program<'a>, mut report: Report) -> Report {
-    if report.errors.is_empty() && report.skipped.is_empty() && !program.certain.is_empty() {
-        let (link, _ends) = ui::connect(tasks::Hub::new());
-        let mut nowhere = std::io::sink();
-        let out: &mut (dyn Write + Send) = &mut nowhere;
-        report.errors = run::Machine::new(sources, program, Vec::new(), Arc::new(Mutex::new(out)), link).check_certain();
-        report.errors.sort_by_key(|d| d.span.start);
+/// Runs what can be computed while compiling, if the program has no other mistakes, and adds what goes wrong there.
+fn with_constants<'a>(sources: &'a Sources, program: &'a check::Program<'a>, mut report: Report) -> (Report, run::Computed<'a>) {
+    let has_any = !program.certain.is_empty() || !program.asserts.is_empty() || !program.constants.is_empty();
+    if !has_any || !report.errors.is_empty() || !report.skipped.is_empty() {
+        return (report, run::Computed::default());
     }
-    report
+    let (link, _ends) = ui::connect(tasks::Hub::new());
+    let mut nowhere = std::io::sink();
+    let out: &mut (dyn Write + Send) = &mut nowhere;
+    let (mut errors, computed) = run::Machine::new(sources, program, Vec::new(), Arc::new(Mutex::new(out)), link).compute();
+    // One mistake can stop several constants.
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
+    errors.sort_by_key(|d| d.span.start);
+    report.errors = errors;
+    (report, computed)
 }
 
 /// Checks a program and runs it. The first of `args` is the program's name.
@@ -146,11 +152,12 @@ fn start<T: Send>(
     with_stack(
         || {
             let (report, program) = check::check(sources);
-            let report = with_constants(sources, &program, report);
+            let (report, computed) = with_constants(sources, &program, report);
             if !report.errors.is_empty() || !report.skipped.is_empty() {
                 return Err(report);
             }
             let mut machine = run::Machine::new(sources, &program, args, Arc::new(Mutex::new(out)), link);
+            machine.use_computed(computed);
             Ok(work(sources, &mut machine))
         },
         || ui::serve(ends, frontend),

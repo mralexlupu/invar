@@ -21,6 +21,11 @@ impl Drop for Guard<'_> {
 impl<'a, 'o> Machine<'a, 'o> {
     /// Stops here if the task was cancelled.
     pub(super) fn go_on(&self) -> Eval<'a, ()> {
+        match self.steps.get() {
+            None => {}
+            Some(0) => return Err(Stop::Cancel),
+            Some(left) => self.steps.set(Some(left - 1)),
+        }
         // An action happens completely or not at all, and it never waits, so it is left to finish.
         if !self.is_cleaning && self.marks.is_empty() && self.token.is_cancelled() { Err(Stop::Cancel) } else { Ok(()) }
     }

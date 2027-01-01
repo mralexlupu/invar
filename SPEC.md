@@ -86,6 +86,24 @@ pub {
   unless they start with `_`. Your own names may replace those of the standard library.
 - Ignoring a returned value is an error, except for a `Task` or the result of an action. Discard with `_ = f()`.
 
+### Module constants
+```
+const Int[] PRIMES = primes_below(1000)
+const String HELP = embed_text("help.txt")
+assert PRIMES.contains(997)
+```
+- The compiler computes a `const` while compiling, and may call any pure function. There is no separate kind of constant
+  function. A `pub` function must be marked `pure`.
+- A panic there is a compile error, and so is a computation that takes more than a million calls and rounds of loops. A
+  function can compute such a value while the program runs.
+- Constants that hold an entity, a function, `Buffer`, `Mutex`, `Atomic` or anything else that can change are still made while the
+  program runs, when it first uses them.
+- An `assert` outside any function that uses only constants is checked while compiling. In the entry file, an `assert` can also
+  use variables, and then it runs in its turn like the other statements. In other files it cannot.
+- `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text, which must be UTF-8. Both work only in a
+  `const`. The path is written out, starts at the folder of the entry file and cannot leave it. `invar build` puts the file in
+  the executable.
+
 ## 3. Types
 - `Bool`, `String`, `Char`, `Int` (64-bit), `Float` (64-bit), and sized numbers such as `Int32`, `UInt8`.
 - `Decimal` is an exact decimal number, for prices, weights and rates. It holds about 38 digits, with at most 28 decimals.
@@ -1057,15 +1075,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 
 ### More collections
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
-
-### Constants
-- The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
-  A panic there is a compile error, and so is a computation that takes too many steps.
-- Any pure function can be used; there is no separate kind of constant function. A `pub` function must be marked `pure`.
-- Constants that hold an entity, `Buffer`, `Mutex` or `Atomic` are still made while the program runs.
-- `assert RATES.contains(DEFAULT_RATE)` outside any function is checked while compiling. It may use only constants.
-- `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text. Both work only in a `const`. The path
-  is written out, starts at the folder of the entry file and cannot leave it. `invar build` puts the file in the executable.
 
 ### After an action
 ```

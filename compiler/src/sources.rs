@@ -26,6 +26,8 @@ pub struct Sources {
     pub folder: std::path::PathBuf,
     /// What is wrong with how the files are written, or with finding them.
     pub(crate) errors: Vec<Diag>,
+    /// The files that constants embed, by their path from the folder of the entry file, or why one cannot be read.
+    pub files: std::collections::BTreeMap<String, Result<std::sync::Arc<[u8]>, String>>,
 }
 
 /// Gives the text of a file such as `notes/storage.invar`, or says why it cannot be read.
@@ -37,7 +39,7 @@ impl Sources {
         let entry = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let entry = entry.strip_suffix(".invar").unwrap_or(entry).to_string();
         let folder = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
-        let mut sources = Sources { modules: Vec::new(), versions, folder: folder.into(), errors: Vec::new() };
+        let mut sources = Sources { modules: Vec::new(), versions, folder: folder.into(), errors: Vec::new(), files: Default::default() };
         sources.add(entry.clone(), path.into(), text);
         let mut next = 0;
         while next < sources.modules.len() {
@@ -94,6 +96,22 @@ impl Sources {
         sources
     }
 
+    /// Reads the files that constants embed. `read` starts from the folder of the entry file.
+    pub fn embed(&mut self, read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) {
+        for module in &self.modules {
+            for item in &module.file.items {
+                let ItemKind::Const { value, .. } = &item.kind else { continue };
+                value.visit(&mut |e| {
+                    let Some(path) = e.embedded() else { return };
+                    if !self.files.contains_key(path) {
+                        let found = if is_inside(path) { read(path).map(Into::into) } else { Err("the path starts at the folder of the program's first file and cannot leave it; write it as in `images/icon.png`".into()) };
+                        self.files.insert(path.into(), found);
+                    }
+                });
+            }
+        }
+    }
+
     fn add(&mut self, name: String, path: String, text: String) -> usize {
         let base = self.modules.last().map_or(0, |m| m.base + m.text.len() + 1);
         let (file, errors) = crate::with_stack(|| crate::parser::parse_at(&text, base), || {});
@@ -122,6 +140,11 @@ impl Sources {
         let module = self.module_at(span.start);
         module.text.get(span.start - module.base..span.end - module.base).unwrap_or_default()
     }
+}
+
+/// Whether a path stays in the folder it starts from, on every system.
+fn is_inside(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 /// A program that is a single file.

@@ -163,6 +163,12 @@ pub(crate) struct Program<'a> {
     pub certain: Vec<Expr>,
     /// Where `map` or `filter` is called on an optional, by the place of its name.
     pub optionals: HashSet<Span>,
+    /// For each constant, its name and whether the compiler computes it. Others hold something that can change.
+    pub constant_names: Vec<(String, bool)>,
+    /// The `assert`s outside functions that use only constants.
+    pub asserts: Vec<&'a Stmt>,
+    /// Each `embed(...)` and `embed_text(...)`.
+    pub embeds: HashSet<Span>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
     /// The calls with which a function ends by calling itself.
@@ -232,8 +238,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, defaults, kinds, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, defaults, kinds, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts, embeds, defaults, kinds, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts: asserts.into_iter().map(|(_, stmt)| stmt).collect(), embeds, defaults, kinds, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -593,6 +599,16 @@ struct Checker<'a> {
     ruled_headers: HashMap<usize, &'a [Param]>,
     certain: Vec<Expr>,
     optionals: HashSet<Span>,
+    constant_names: Vec<(String, bool)>,
+    asserts: Vec<(usize, &'a Stmt)>,
+    embeds: HashSet<Span>,
+    files: Option<&'a Sources>,
+    /// Checking the value of a module constant.
+    in_const: bool,
+    /// Code that the compiler runs, which may use a `pub` function only if that is marked `pure`.
+    runs_early: Vec<usize>,
+    /// Checking an `assert` of the entry file: how many names there are around it, and whether it uses one.
+    uses_outer: Option<(usize, bool)>,
     /// Rules of `data`, which may not read entities.
     must_read_own: Vec<(usize, Span)>,
     defaults: HashMap<Span, usize>,
@@ -654,6 +670,13 @@ impl<'a> Checker<'a> {
             ruled_headers: HashMap::new(),
             certain: Vec::new(),
             optionals: HashSet::new(),
+            constant_names: Vec::new(),
+            asserts: Vec::new(),
+            embeds: HashSet::new(),
+            files: None,
+            in_const: false,
+            runs_early: Vec::new(),
+            uses_outer: None,
             must_read_own: Vec::new(),
             defaults: HashMap::new(),
             saved_names: HashMap::new(),
@@ -731,6 +754,7 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ Declarations
 
     fn program(&mut self, sources: &'a Sources) {
+        self.files = Some(sources);
         let files: Vec<&'a File> = sources.modules.iter().map(|m| &m.file).collect();
         self.module_names = sources.modules.iter().map(|m| m.name.clone()).collect();
         self.scopes = vec![self.names.clone(); files.len()];
@@ -747,7 +771,7 @@ impl<'a> Checker<'a> {
             }
         }
         for file in &files[1..] {
-            if let Some(item) = file.items.iter().find(|i| matches!(i.kind, ItemKind::Stmt(_))) {
+            if let Some(item) = file.items.iter().find(|i| matches!(&i.kind, ItemKind::Stmt(s) if !matches!(s.kind, StmtKind::Assert { .. }))) {
                 let help = "an imported file only declares things; put this in a function";
                 self.error_help(item.span, "only the program's first file has statements", help);
             }
@@ -2250,6 +2274,28 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a value of this type can change, or holds something that can.
+    fn can_change(&self, ty: &Ty, open: &mut Vec<Ty>) -> bool {
+        let mut named = Vec::new();
+        let direct = ty.any(&mut |t| {
+            named.extend(t.id().map(|_| t.clone()));
+            self.entity_of(t).is_some()
+                || matches!(t, Ty::Buffer(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Actor(_) | Ty::Shared(..) | Ty::File | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Pointer | Ty::Generic(ITERATE, _))
+                // A function can hold anything, and so can what is known only by its trait.
+                || matches!(t, Ty::Func { .. })
+                || t.id().is_some_and(|id| matches!(self.types[id].kind, TypeKindInfo::Trait(_)))
+        });
+        direct
+            || named.into_iter().any(|ty| {
+                if open.contains(&ty) || open.len() > MAX_INSIDE {
+                    return false;
+                }
+                let parts = self.held(&ty);
+                open.push(ty);
+                parts.iter().any(|t| self.can_change(t, open))
+            })
+    }
+
     fn holds_entity(&self, ty: &Ty, open: &mut Vec<Ty>) -> bool {
         let mut named = Vec::new();
         let direct = ty.any(&mut |t| {
@@ -2550,10 +2596,25 @@ impl<'a> Checker<'a> {
     fn check_item(&mut self, item: &'a Item) {
         let node = self.node();
         match &item.kind {
-            ItemKind::Const { ty, value, .. } => {
+            ItemKind::Const { ty, name, value } => {
                 let ty = self.resolve(ty);
                 self.must_be_pure.push((node, value.span, "a constant".into()));
+                self.runs_early.push(node);
+                self.in_const = true;
                 self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
+                self.in_const = false;
+                if let Some(Global::Constant(id)) = self.globals.get(&name.span).copied() {
+                    let is_fixed = !self.can_change(&ty, &mut Vec::new());
+                    self.constant_names.resize(self.constants.len(), (String::new(), false));
+                    self.constant_names[id] = (name.text.clone(), is_fixed);
+                }
+            }
+            // `check_entry` looks at those of the entry file.
+            ItemKind::Stmt(stmt) if self.module != 0 && matches!(stmt.kind, StmtKind::Assert { .. }) => {
+                self.must_be_pure.push((node, stmt.span, "an `assert` outside functions".into()));
+                self.runs_early.push(node);
+                self.asserts.push((node, stmt));
+                self.fresh_body(node, None, Some(Vec::new()), |c| c.stmt(stmt));
             }
             ItemKind::Data(decl) => {
                 let generics = self.type_id(&decl.name).map_or(Vec::new(), |id| self.types[id].generics.clone());
@@ -2663,7 +2724,19 @@ impl<'a> Checker<'a> {
                 assigned_in_stmt(stmt, false, true, &mut c.body.unstable);
             }
             for stmt in statements() {
+                if !matches!(stmt.kind, StmtKind::Assert { .. }) {
+                    c.stmt(stmt);
+                    continue;
+                }
+                // One that uses only constants is checked while compiling, and any other when the program gets there.
+                let own = c.node();
+                let outer = std::mem::replace(&mut c.body.node, own);
+                c.uses_outer = Some((c.body.locals.len(), false));
                 c.stmt(stmt);
+                c.body.node = outer;
+                if let Some((_, false)) = c.uses_outer.take() {
+                    c.asserts.push((own, stmt));
+                }
             }
         });
     }
@@ -2706,9 +2779,20 @@ impl<'a> Checker<'a> {
 
     fn check_purity(&mut self) {
         self.check_asked();
+        for node in std::mem::take(&mut self.runs_early) {
+            let found: Vec<(Span, String)> = self.effects[node].calls.iter().filter(|(called, ..)| {
+                self.functions.iter().any(|f| f.node == *called && f.visibility > Visibility::Private && !f.decl.pure)
+            }).map(|(_, span, name)| (*span, name.clone())).collect();
+            for (span, name) in found {
+                let message = format!("the compiler runs this, and `{name}` is `pub` but does not promise to stay pure");
+                self.error_help(span, message, format!("mark `{name}` as `pure`"));
+            }
+        }
         self.spread(|e| &mut e.outside, "does something outside the program");
         self.spread(|e| &mut e.changes, "changes an entity");
         self.spread(|e| &mut e.reads, "reads an entity");
+        let effects = &self.effects;
+        self.asserts.retain(|(node, _)| effects[*node].outside.is_none() && effects[*node].changes.is_none());
         for (node, span) in std::mem::take(&mut self.must_read_own) {
             if let Some((_, why)) = &self.effects[node].reads {
                 let message = format!("a rule of `data` reads only the value's own fields, but this {why}");
@@ -5285,8 +5369,40 @@ impl<'a> Checker<'a> {
         self.call(signature, Known::new(), types, args, span, None)
     }
 
+    /// `embed("icon.png")` or `embed_text("help.txt")`
+    fn embed(&mut self, name: &str, args: &[Arg], span: Span) -> Ty {
+        let ty = if name == "embed" { Ty::Bytes } else { Ty::Str };
+        let path = match args {
+            [Arg { label: None, value: Expr { kind: ExprKind::Str(parts), .. } }] => match &parts[..] {
+                [StrPart::Text(path)] => Some(path),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(path) = path else {
+            self.quiet_args(args);
+            self.error_help(span, format!("`{name}` needs the path of a file, written out"), format!("write something like `{name}(\"help.txt\")`"));
+            return ty;
+        };
+        if !self.in_const {
+            self.error_help(span, format!("`{name}` works only in a module constant"), format!("write `const {} FILE = {name}(\"{path}\")` outside any function, and use that", self.show(&ty)));
+            return ty;
+        }
+        self.embeds.insert(span);
+        match self.files.and_then(|s| s.files.get(path)) {
+            Some(Ok(bytes)) if name == "embed_text" && std::str::from_utf8(bytes).is_err() => self.error_help(span, format!("`{path}` is not text in UTF-8"), "use `embed` for its bytes"),
+            Some(Ok(_)) => {}
+            Some(Err(problem)) => self.error(span, format!("cannot embed `{path}`: {problem}")),
+            None => self.error_help(span, format!("cannot embed `{path}` here"), "`embed` cannot be inside a block; give it a constant of its own"),
+        }
+        ty
+    }
+
     fn call_expr(&mut self, function: &Expr, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> (Ty, bool) {
         match &function.kind {
+            ExprKind::Name(name) if matches!(name.as_str(), "embed" | "embed_text") && self.local(name).is_none() && !self.names.functions.contains_key(name) && !self.takes(name, args.len()) => {
+                return (self.embed(name, args, span), false);
+            }
             ExprKind::Name(name) if self.local(name).is_none() => {
                 let older = self.older_type(name, types, expected);
                 if matches!(name.as_str(), "Duration" | "Instant") && !self.names.types.contains_key(name) {
