@@ -171,6 +171,8 @@ impl<'a> Maker<'a> {
                 let near = to_days(2000, 1, 1) + self.below(size * 400 + 1) as i64;
                 Value::Date(if size > 0 && self.below(8) == 0 { [*DAYS.start(), *DAYS.end()][self.below(2)] } else { near })
             }
+            Ty::Duration => Value::Duration(self.whole(-100_000, 100_000, size) as i64 * crate::time::SECOND / 4),
+            Ty::Instant => Value::Instant(crate::time::near() + self.whole(-1_000_000, 1_000_000, size * 10) as i64 * crate::time::SECOND),
             Ty::Char => Value::Char(self.char()),
             Ty::Str => Value::text((0..self.below(size.min(20) + 1)).map(|_| self.char()).collect::<String>()),
             Ty::List(inner) => Value::list((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<_>>()?),
@@ -272,6 +274,11 @@ fn simpler<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
             let start = to_days(2000, 1, 1);
             let steps = whole((days - start).into());
             steps.into_iter().map(|n| start + n as i64).filter(|d| DAYS.contains(d)).map(Value::Date).collect()
+        }
+        Value::Duration(n) => whole((*n).into()).into_iter().map(|n| Value::Duration(n as i64)).collect(),
+        Value::Instant(n) => {
+            let start = crate::time::near();
+            whole((n - start).into()).into_iter().map(|n| Value::Instant(start + n as i64)).collect()
         }
         Value::Char(c) if *c != 'a' => vec![Value::Char('a')],
         Value::Str(text) if !text.is_empty() => {

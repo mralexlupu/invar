@@ -101,7 +101,10 @@ impl<'a> Machine<'a, '_> {
             Ok(None) => match self.wait(Wait::Tasks, |_| actor.task.outcome()) {
                 Ok(outcome) => match &*outcome {
                     Outcome::Crashed(diag) => Err(Stop::Crash(diag.clone())),
-                    _ => crash(span, "this actor has ended, so it cannot answer"),
+                    _ => {
+                        self.go_on()?;
+                        crash(span, "this actor has ended, so it cannot answer")
+                    }
                 },
                 Err(halt) => self.halted(halt, span),
             },

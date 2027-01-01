@@ -75,6 +75,14 @@ The name is a working name until a trademark check is done. So far a parser, mos
   - Zeros at the end are not kept: `12.50` is written `12.5`. `.to_text(decimals: 2)` gives `"12.50"`.
   - `n.to_decimal()` converts a whole number.
 - `Date` is a calendar date: `Date(2027, 1, 15)`. `Date.today()` reads the clock.
+- `Duration` is a length of time: `Duration.seconds(5)`, and the same with `millis`, `minutes`, `hours` and `days`, where a day
+  is 24 hours. `Instant` is a moment, the same everywhere: `Instant.now()` reads the clock.
+  - Durations can be added, subtracted and multiplied by a whole number. `Instant - Instant` gives a `Duration`, which can be
+    added to an `Instant` or taken from it. Both count in microseconds.
+  - `d.to_seconds()` and so on give whole units and drop the rest. In a string, a duration is written `1 h 30 min`.
+  - A moment is written `2027-01-15T09:30:00Z`, in UTC, and `Instant.parse(text)` reads that. JSON and saved files hold a duration
+    as `PT90S`.
+  - Types of your own that are named `Duration` or `Instant` take the place of these.
 - Number literals take the type the context expects, including `Decimal`.
 - No other implicit conversions and no truthiness. Conversions that can fail return an optional.
 - Integer overflow and dividing by zero panic. Whole-number division drops the remainder: `-7 / 2` is `-3`. Wrapping arithmetic is explicit: `+%`, `-%`, `*%`.
@@ -573,6 +581,28 @@ parallel for page in pages {
     value. If it fails, the value stays as it was. Other keys can be changed meanwhile, also by `change`.
   - `to_map()` gives a `Map` of one moment, and `length()` the number of keys.
 
+### Waiting and repeating
+```
+Page page = try within(Duration.seconds(5), () => try load(url))
+Page again = try retry(() => try load(url), times: 3, wait: Duration.seconds(1))
+
+scope s {
+    s.start(() => every(Duration.minutes(5), () => { refresh() catch return }))
+    for text in typed.debounce(Duration.millis(300)) { search(text) }
+}
+```
+- `wait(time)` suspends the task, so other tasks run meanwhile. An action cannot use it.
+- `within(limit, work)` gives the result of `work`, or cancels it and fails with `TimedOut`. `work` runs in the same domain, so it
+  may use entities.
+  - It stops like a cancelled task: at its next loop, call or wait, after its `defer` blocks, and never within an action. Tasks
+    that it started stop too. C code and file access that is running finishes first.
+- `retry(work)` tries again after an error, three times in all unless `times` says otherwise. The last error leaves the call.
+- `every(pause, work)` repeats, and `pause` counts from start to start. Runs never overlap: if one takes longer, the next starts at
+  once. It ends only if `work` fails or the code around it is cancelled.
+- `receiver.debounce(time)` gives a receiver of only those values that nothing follows for that long, and of the last one.
+  `receiver.throttle(time)` leaves out what comes within that time after a value. Both measure while someone receives, and
+  cannot be put on top of each other.
+
 ### Pipelines
 ```
 Saved[] saved = try photos.pipeline()
@@ -854,23 +884,11 @@ T twice<T: Number>(T x) => x + x
   follows the user's language.
 
 ### Different work at the same time
-- `retry(times: 3, wait: Duration.seconds(1), work)` tries again after an error. The last error leaves the call.
-- `every(Duration.minutes(5), work)` repeats until its task is cancelled or `work` fails. Runs never overlap.
 - `s.spawn(work, priority: .Low)` runs only while no task of normal priority is waiting for a processor core.
-
-### More channels
-- `receiver.debounce(Duration.millis(300))` gives a receiver of only those values that are followed by a pause of that length.
-  `receiver.throttle(d)` lets at most one value through in that time and drops the others.
 
 ### How tasks run
 - A task that waits still keeps a thread of the system. Later it gives its thread to others, so that a program can have
   hundreds of thousands of tasks.
-
-### Time limits
-- `within(Duration.seconds(5), () => try load(url))` gives the result of the function, or cancels it and fails with `TimedOut`.
-  The function runs in the same domain, so it may use entities.
-- It stops like a cancelled task: at its next loop, call or wait, after its `defer` blocks, and never within an action.
-  C code that is running finishes first.
 
 ### Regular expressions
 ```
@@ -885,17 +903,13 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 |---|---|---|
 | `Time` | Time of day | `Time(9, 30)` |
 | `DateTime` | Date and time on a clock, in no particular zone | `DateTime(Date(2027, 1, 15), opens)` |
-| `Instant` | A moment, the same everywhere | `Instant.now()` |
-| `Duration` | A length of time | `Duration.minutes(5)`, `Duration.millis(300)` |
 
-- `Instant - Instant` gives a `Duration`, which can be added to an `Instant` or another `Duration`.
 - `saved.at(Zone.local())` gives the `DateTime` of a moment, and `meeting.instant(zone)` the moment of a `DateTime`. The zone is
   always written. `Zone.named("Asia/Tokyo")` can fail.
 - The list of zones comes from the system, which updates keep current. If it has none, the copy in the program is used. So
   two computers can disagree for a while about a rule that has just changed.
 - When clocks change, a time that occurs twice means the first one, and a time that is skipped moves on by the gap.
-- `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
-- `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
+- `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
 
 ### Optionals
 - Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
@@ -1091,7 +1105,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 ### Order of work on the new generics and tasks
 1. `Result`, joining functions and lazy sequences.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-3. `Duration`, and then `retry`, `every`, `within`, `debounce` and `throttle`.
+3. `Time`, `DateTime` and time zones.
 
 ## 15. Open questions
 None at the moment.

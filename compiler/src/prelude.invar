@@ -38,6 +38,14 @@ trait Global {
     X[] generate<X>(Int count, (Int) => X make)
     @io (Sender<X>, Receiver<X>) channel<X>(Int capacity)
     @io Broadcast<X> broadcast<X>(Int capacity)
+    // Other tasks run meanwhile.
+    @io void wait(Duration time)
+    // Tries again after an error. The last error leaves the call.
+    @io @called X retry<X>(() => X work, Int times = 3, Duration wait = none)
+    // From start to start. Ends only with an error, or when the code around it is cancelled.
+    @io @called void every(Duration pause, () => void work)
+    // Cancels `work` if it takes longer.
+    @io @called X within<X>(Duration limit, () => X work) fails TimedOut
     // The result or error of the first one to finish. The checker works out its type and the errors.
     @io @called X race<X>((() => X)[] works)
     // The first result. If all fail, the error of the last one in the list.
@@ -130,6 +138,10 @@ trait Sender {
 trait Receiver {
     // `none` once the channel has closed and nothing is left in it.
     @io T? receive()
+    // Only values that nothing follows for this long.
+    @called Receiver<T> debounce(Duration quiet)
+    // Leaves out what comes within this time after a value.
+    @called Receiver<T> throttle(Duration pause)
     @called @parallel Pipeline<T> pipeline()
 }
 
@@ -349,6 +361,18 @@ trait Decimal {
     Decimal percent(Int percent)
     // With exactly this many decimals: `12.50`.
     String to_text(Int decimals)
+}
+
+// Whole units. The rest is dropped.
+trait Duration {
+    Int to_millis()
+    Int to_seconds()
+    Int to_minutes()
+    Int to_hours()
+    Int to_days()
+}
+
+trait Instant {
 }
 
 trait Day {

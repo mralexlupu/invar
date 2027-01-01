@@ -15,7 +15,7 @@ use std::sync::Arc;
 impl<'a> Machine<'a, '_> {
     /// Calls a library function. `ty` is its result type where the call was checked.
     pub fn call_library(&mut self, group: &str, name: &str, this: Value<'a>, args: Vec<Value<'a>>, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
-        let all = if matches!(this, Value::Pipeline(_)) || name.starts_with("parallel_") { args.clone() } else { Vec::new() };
+        let all = if matches!(this, Value::Pipeline(_)) || name.starts_with("parallel_") || name == "retry" { args.clone() } else { Vec::new() };
         if let Some(result) = self.global_function(group, name, &args, span)? {
             return Ok(result);
         }
@@ -45,6 +45,13 @@ impl<'a> Machine<'a, '_> {
                 ("walk", Value::Str(folder), _) => self.walk(&folder),
                 ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Arc::from(&sha2::Sha256::digest(&*bytes)[..]))),
                 ("race" | "first_success", Value::List(works), _) => self.race(&works, name == "race", span),
+                ("wait", Value::Duration(time), _) => self.wait_for(time, span),
+                ("every", Value::Duration(pause), work) => self.every(pause, &work, span),
+                ("within", Value::Duration(limit), work) => self.within(limit, &work, span),
+                ("retry", work, Value::Int(times)) => match all.get(2) {
+                    Some(Value::Duration(pause)) => self.retry(&work, times, *pause, span),
+                    _ => self.retry(&work, times, 0, span),
+                },
                 ("broadcast", Value::Int(capacity), _) => self.make_broadcast(capacity, span),
                 ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
                 ("write_text", Value::Str(path), Value::Str(text)) => match self.blocking({
@@ -71,6 +78,7 @@ impl<'a> Machine<'a, '_> {
             (_, source @ (Value::List(_) | Value::Receiver(_))) if name == "pipeline" => Ok(crate::run::Pipeline::from(source)),
             (_, Value::Pipeline(pipeline)) => self.call_pipeline(&pipeline, name, all, span),
             (_, Value::Task(task)) => self.call_task(&task, name, span),
+            (_, Value::Receiver(end)) if matches!(name, "debounce" | "throttle") => self.filtered(&end, name, &first, span),
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
             (_, Value::File(file)) => self.call_file(&file, name, &first, span),
             (_, Value::Buffer(buffer)) if name == "sort_by" => {
@@ -91,6 +99,10 @@ impl<'a> Machine<'a, '_> {
             (_, Value::Int(n)) if name == "to_decimal" => Ok(Value::Decimal(Decimal::whole(n.into()))),
             (_, Value::Sized(_, n)) if name == "to_decimal" => Ok(Value::Decimal(Decimal::whole(n))),
             (_, Value::Decimal(n)) => decimal_method(n, name, &first, &second, span)?.map_or_else(|| missing(name), Ok),
+            (_, Value::Duration(micros)) => match crate::time::UNITS.iter().find(|(unit, _)| name.strip_prefix("to_") == Some(unit)) {
+                Some((_, size)) => Ok(Value::Int(micros / size)),
+                None => missing(name),
+            },
             (_, Value::Date(days)) => match (name, first) {
                 ("year", _) => Ok(Value::Int(from_days(days).0)),
                 ("month", _) => Ok(Value::Int(from_days(days).1)),

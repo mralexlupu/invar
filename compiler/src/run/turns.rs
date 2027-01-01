@@ -102,6 +102,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             if is_first {
                 (self.turns.waits_outside, self.turns.alarm) = (false, None);
             }
+            if can_cancel && let Some(deadline) = self.token.deadline() {
+                self.turns.look_again_at(deadline);
+            }
             if let Some(value) = hub.look(|| ready(self)) {
                 self.turns.done += 1;
                 if self.turns.since.elapsed() > TURN {

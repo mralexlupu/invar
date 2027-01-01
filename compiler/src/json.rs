@@ -71,6 +71,8 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         // As text, because many programs read JSON numbers inexactly.
         Value::Decimal(n) => quote(&n.to_string()),
         Value::Date(days) => quote(&show_date(*days)),
+        Value::Duration(micros) => quote(&crate::time::write_duration(*micros)),
+        Value::Instant(micros) => quote(&crate::time::show_instant(*micros)),
         Value::Str(text) => quote(text),
         Value::Char(c) => quote(&c.to_string()),
         Value::List(items) | Value::Tuple(items) => format!("[{}]", all(items)?),
@@ -159,6 +161,14 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             Some(days) => Value::Date(days),
             None => return Err(format!("`{text}` is not a date such as 2027-01-15")),
         },
+        (Ty::Duration, Json::Text(text)) => match crate::time::read_duration(text) {
+            Some(micros) => Value::Duration(micros),
+            None => return Err(format!("`{text}` is not a length of time such as PT90S")),
+        },
+        (Ty::Instant, Json::Text(text)) => match crate::time::read_instant(text) {
+            Some(micros) => Value::Instant(micros),
+            None => return Err(format!("`{text}` is not a moment such as 2027-01-15T09:30:00Z")),
+        },
         (Ty::Str, Json::Text(text)) => Value::text(text.as_str()),
         (Ty::Char, Json::Text(text)) if text.chars().count() == 1 => Value::Char(text.chars().next().unwrap_or(' ')),
         (Ty::List(inner), Json::List(items)) => {
@@ -237,7 +247,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         },
         (Ty::Int | Ty::Sized(_) | Ty::Float, _) => return wrong("a number"),
         (Ty::Bool, _) => return wrong("true or false"),
-        (Ty::Str | Ty::Char | Ty::Decimal | Ty::Date, _) => return wrong("text"),
+        (Ty::Str | Ty::Char | Ty::Decimal | Ty::Date | Ty::Duration | Ty::Instant, _) => return wrong("text"),
         (Ty::List(_) | Ty::Set(_) | Ty::Tuple(_), _) => return wrong("a list"),
         (Ty::Map(..), _) => return wrong("an object"),
         _ => return Err("this type cannot be read from JSON".into()),

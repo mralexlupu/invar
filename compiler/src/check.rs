@@ -509,7 +509,7 @@ impl<'a> Checker<'a> {
             saved_names: HashMap::new(),
             body: Body::default(),
         };
-        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "UiError"] {
+        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "TimedOut", "UiError"] {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
             checker.types.push(TypeInfo { name: name.into(), version: None, generics: Vec::new(), module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
             checker.names.types.insert(name.into(), Some(checker.types.len() - 1));
@@ -1440,7 +1440,7 @@ impl<'a> Checker<'a> {
             return self.parallel_type(name, args, span);
         }
         if let Some(kind) = SharedKind::named(name)
-            && !self.names.types.contains_key(name)
+            && (self.in_library || !self.names.types.contains_key(name))
         {
             return self.shared_type(kind, args, span);
         }
@@ -1496,6 +1496,9 @@ impl<'a> Checker<'a> {
             "Char" => return Ty::Char,
             "Decimal" => return Ty::Decimal,
             "Date" => return Ty::Date,
+            // A program may have types of its own with these names.
+            "Duration" if self.in_library || !self.names.types.contains_key(name) => return Ty::Duration,
+            "Instant" if self.in_library || !self.names.types.contains_key(name) => return Ty::Instant,
             "Pointer" => return Ty::Pointer,
             "File" => return Ty::File,
             _ => {}
@@ -1632,7 +1635,7 @@ impl<'a> Checker<'a> {
             Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => match ty {
-                Ty::Str | Ty::Char | Ty::Date => true,
+                Ty::Str | Ty::Char | Ty::Date | Ty::Duration | Ty::Instant => true,
                 Ty::Tuple(parts) => parts.iter().all(|t| self.satisfies_inner(t, bound, open)),
                 _ => ty.is_number() || self.attached.iter().any(|a| a.ord.is_some() && self.belongs(a, ty).is_some()),
             },
@@ -4216,6 +4219,12 @@ impl<'a> Checker<'a> {
         } else if a == b && a.is_number() && (!whole_only || a.is_whole()) {
             return a.clone();
         }
+        match (op, a, b) {
+            (Add | Sub, Ty::Duration, Ty::Duration) | (Mul, Ty::Duration, Ty::Int) | (Mul, Ty::Int, Ty::Duration) => return Ty::Duration,
+            (Add | Sub, Ty::Instant, Ty::Duration) => return Ty::Instant,
+            (Sub, Ty::Instant, Ty::Instant) => return Ty::Duration,
+            _ => {}
+        }
         if op == Add
             && let (Ty::List(_), Ty::List(_)) = (a, b)
             && a == b
@@ -4312,6 +4321,8 @@ impl<'a> Checker<'a> {
             Ty::Int | Ty::Sized(_) => "Whole",
             Ty::Decimal => "Decimal",
             Ty::Date => "Day",
+            Ty::Duration => "Duration",
+            Ty::Instant => "Instant",
             Ty::List(element) => {
                 known.insert("T".into(), (**element).clone());
                 "List"
@@ -4609,6 +4620,9 @@ impl<'a> Checker<'a> {
             let signature = Signature { name, generics: Vec::new(), params, result, fails, passes_errors: false };
             return Some(self.call(signature, Known::new(), &[], args, span, None));
         }
+        if matches!(first.as_str(), "Duration" | "Instant") && !self.names.types.contains_key(first) {
+            return Some(self.time_member(first == "Instant", name, call.map(|(types, args, _)| (types, args)), span));
+        }
         if first == "Date" && name.text == "today" && call.is_some() {
             self.impure(span, "reads the clock".into());
             return Some(Ty::Date);
@@ -4668,10 +4682,42 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// `Duration.seconds(5)`, `Instant.now()` or `Instant.parse(text)`
+    fn time_member(&mut self, is_instant: bool, name: &Name, call: Option<(&[Type], &[Arg])>, span: Span) -> Ty {
+        let own = if is_instant { Ty::Instant } else { Ty::Duration };
+        let (params, result) = match name.text.as_str() {
+            "now" if is_instant => {
+                self.impure(span, "reads the clock".into());
+                (Vec::new(), own)
+            }
+            "parse" if is_instant => (vec![("value", Ty::Str)], own.optional()),
+            unit if !is_instant && crate::time::UNITS.iter().any(|(n, _)| *n == unit) => (vec![("count", Ty::Int)], own),
+            _ => {
+                self.quiet_args(call.map_or(&[], |(_, args)| args));
+                let help = if is_instant { "write `Instant.now()`" } else { "write something like `Duration.seconds(5)`" };
+                self.error_help(name.span, format!("`{}` has no `{}`", self.show(&own), name.text), help);
+                return Ty::Unknown;
+            }
+        };
+        let Some((types, args)) = call else {
+            self.error_help(span, format!("`{}` must be called", name.text), "add `()`");
+            return Ty::Unknown;
+        };
+        let params = params.into_iter().map(|(name, ty)| ParamInfo { name: name.into(), ty, has_default: false }).collect();
+        let signature = Signature { name: name.text.clone(), generics: Vec::new(), params, result, fails: Vec::new(), passes_errors: false };
+        self.call(signature, Known::new(), types, args, span, None)
+    }
+
     fn call_expr(&mut self, function: &Expr, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> (Ty, bool) {
         match &function.kind {
             ExprKind::Name(name) if self.local(name).is_none() => {
                 let older = self.older_type(name, types, expected);
+                if matches!(name.as_str(), "Duration" | "Instant") && !self.names.types.contains_key(name) {
+                    self.quiet_args(args);
+                    let help = if name == "Duration" { "write something like `Duration.seconds(5)`" } else { "write `Instant.now()` or `Instant.parse(text)`" };
+                    self.error_help(function.span, format!("`{name}` is not made this way"), help);
+                    return (Ty::Unknown, false);
+                }
                 if let Some(kind @ (SharedKind::Limit | SharedKind::SharedMap)) = SharedKind::named(name)
                     && !self.names.types.contains_key(name)
                 {
@@ -5145,7 +5191,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             // What the work for an actor or a limit gives is only passed on.
-            let may_be_none = signature.passes_errors && matches!(signature.name.as_str(), "ask" | "run");
+            let may_be_none = signature.passes_errors && matches!(signature.name.as_str(), "ask" | "run" | "retry" | "within");
             if ty.is_optional() && !may_be_none {
                 self.error_help(span, format!("`{name}` of `{}` would be `{}`, but type parameters cannot be optional", signature.name, self.show(&ty)), "remove missing values first, with `filter` or `??`");
                 known.insert(name.clone(), Ty::Unknown);
@@ -5368,6 +5414,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Char => "Char".into(),
         Ty::Decimal => "Decimal".into(),
         Ty::Date => "Date".into(),
+        Ty::Duration => "Duration".into(),
+        Ty::Instant => "Instant".into(),
         Ty::Pointer => "Pointer".into(),
         Ty::Bytes => "Bytes".into(),
         Ty::Scope => "Scope".into(),
@@ -5429,6 +5477,8 @@ fn library_group(ty: &Ty) -> &'static str {
         Ty::Buffer(_) => "Buffer",
         Ty::Decimal => "Decimal",
         Ty::Date => "Day",
+        Ty::Duration => "Duration",
+        Ty::Instant => "Instant",
         Ty::Bytes => "Bytes",
         Ty::Task(..) => "Task",
         Ty::Pipeline(..) => "Pipeline",

@@ -437,6 +437,12 @@ impl<'a> Machine<'a, '_> {
                 let chosen = &items[start..(start + chunk).min(items.len())];
                 return Ok((!chosen.is_empty()).then(|| ((start / chunk) as u64, chosen.to_vec())));
             }
+            // Which worker gets which value is settled only afterwards, but each number is still used once.
+            Feed::Receiver(end, given) if end.source().is_some() => self.next_parcel(end).map(|item| {
+                let mut given = locked(given);
+                *given += u64::from(item.is_some());
+                item.map(|item| (*given - 1, item))
+            }),
             Feed::Receiver(end, given) => self.wait(Wait::Tasks, |_| {
                 let item = end.receive()?;
                 let mut given = locked(given);

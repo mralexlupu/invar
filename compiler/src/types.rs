@@ -32,6 +32,9 @@ pub enum Ty {
     Char,
     Decimal,
     Date,
+    Duration,
+    /// A moment.
+    Instant,
     /// An address that C code gave out. Only C code can do something with it.
     Pointer,
     Bytes,

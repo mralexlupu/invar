@@ -110,19 +110,29 @@ impl<'a> Parcel<'a> {
 /// Says whether some work should stop. It also stops when the work around it does.
 pub(crate) struct Token {
     cancelled: AtomicBool,
+    /// When it stops by itself.
+    until: Option<Instant>,
     outer: Option<Arc<Token>>,
 }
 
 impl Token {
     pub fn new(outer: Option<Arc<Token>>) -> Arc<Token> {
-        Arc::new(Token { cancelled: AtomicBool::new(false), outer })
+        Arc::new(Token { cancelled: AtomicBool::new(false), until: None, outer })
+    }
+    pub fn until(outer: Arc<Token>, until: Instant) -> Arc<Token> {
+        Arc::new(Token { cancelled: AtomicBool::new(false), until: Some(until), outer: Some(outer) })
+    }
+    /// The first moment at which this stops by itself.
+    pub fn deadline(&self) -> Option<Instant> {
+        let outer = self.outer.as_ref().and_then(|t| t.deadline());
+        self.until.map_or(outer, |own| Some(outer.map_or(own, |o| o.min(own))))
     }
     /// Whether this belongs to work that `other` stands for, or to something inside it.
     pub fn is_inside(&self, other: &Token) -> bool {
         std::ptr::eq(self, other) || self.outer.as_ref().is_some_and(|t| t.is_inside(other))
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || self.outer.as_ref().is_some_and(|t| t.is_cancelled())
+        self.cancelled.load(Ordering::Acquire) || self.until.is_some_and(|until| Instant::now() >= until) || self.outer.as_ref().is_some_and(|t| t.is_cancelled())
     }
 }
 
@@ -556,12 +566,27 @@ struct Line<'a> {
 
 /// All copies of a sender are one of these. The channel ends once they are gone.
 pub(crate) struct SenderEnd<'a>(Arc<Channel<'a>>);
-pub(crate) struct ReceiverEnd<'a>(Arc<Channel<'a>>);
+pub(crate) enum ReceiverEnd<'a> {
+    Channel(ChannelEnd<'a>),
+    /// Leaves out some of what another one gives.
+    Filtered(Arc<ReceiverEnd<'a>>, Filter),
+}
+
+/// Ends the channel for its senders once it is gone.
+pub(crate) struct ChannelEnd<'a>(Arc<Channel<'a>>);
+
+/// Times are in microseconds.
+pub(crate) enum Filter {
+    /// Only values that nothing follows for this long.
+    Debounce(i64),
+    /// Nothing for this long after a value, and when that is over.
+    Throttle(i64, Mutex<Option<Instant>>),
+}
 
 pub(crate) fn channel<'a>(hub: Arc<Hub>, capacity: usize) -> (Arc<SenderEnd<'a>>, Arc<ReceiverEnd<'a>>) {
     let line = Line { waiting: VecDeque::new(), closed: false, has_senders: true, has_receivers: true };
     let channel = Arc::new(Channel { hub, capacity, inner: Mutex::new(line) });
-    (Arc::new(SenderEnd(channel.clone())), Arc::new(ReceiverEnd(channel)))
+    (Arc::new(SenderEnd(channel.clone())), Arc::new(ReceiverEnd::Channel(ChannelEnd(channel))))
 }
 
 impl<'a> SenderEnd<'a> {
@@ -594,9 +619,20 @@ impl<'a> SenderEnd<'a> {
 }
 
 impl<'a> ReceiverEnd<'a> {
+    pub fn filtered(source: Arc<ReceiverEnd<'a>>, filter: Filter) -> Self {
+        ReceiverEnd::Filtered(source, filter)
+    }
+    /// What it leaves values out of, if it does. `Machine::next_parcel` does that.
+    pub fn source(&self) -> Option<(&ReceiverEnd<'a>, &Filter)> {
+        if let ReceiverEnd::Filtered(source, filter) = self { Some((source, filter)) } else { None }
+    }
     /// Takes the next value, if there is one. Gives `Some(None)` if there will be no more.
     pub fn receive(&self) -> Option<Option<Parcel<'a>>> {
-        let mut line = locked(&self.0.inner);
+        let end = match self {
+            ReceiverEnd::Channel(end) => end,
+            ReceiverEnd::Filtered(source, _) => return source.receive(),
+        };
+        let mut line = locked(&end.0.inner);
         let next = line.waiting.pop_front();
         if next.is_none() && !line.closed && line.has_senders { None } else { Some(next) }
     }
@@ -608,7 +644,7 @@ impl Drop for SenderEnd<'_> {
     }
 }
 
-impl Drop for ReceiverEnd<'_> {
+impl Drop for ChannelEnd<'_> {
     fn drop(&mut self) {
         // What is left is dropped after the lock is gone, because it may hold other ends.
         let _left = self.0.hub.update(|| {

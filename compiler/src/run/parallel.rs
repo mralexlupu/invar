@@ -124,7 +124,11 @@ impl<'a, 'o> Machine<'a, 'o> {
                     Some(result) => result.map_err(Stop::Fail),
                     None => crash(span, "this task lost its result; this is a bug in Invar"),
                 },
-                Outcome::Cancelled => crash(span, "this task was cancelled, so it has no result"),
+                Outcome::Cancelled => {
+                    // Maybe a time limit ended both this code and the task.
+                    self.go_on()?;
+                    crash(span, "this task was cancelled, so it has no result")
+                }
                 Outcome::Crashed(diag) => Err(Stop::Crash(diag.clone())),
             },
             Err(halt) => self.halted(halt, span),
@@ -132,7 +136,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn receive(&mut self, end: &ReceiverEnd<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
-        match self.wait(Wait::Tasks, |_| end.receive()) {
+        match self.next_parcel(end) {
             Ok(parcel) => Ok(parcel.map(|p| p.unpack())),
             Err(halt) => self.halted(halt, span),
         }

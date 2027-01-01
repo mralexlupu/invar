@@ -4,6 +4,7 @@
 
 mod actors;
 mod circles;
+mod clock;
 mod parallel;
 mod pipelines;
 mod shared;
@@ -1229,7 +1230,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             };
         }
         let sized = SIZED.iter().find(|(n, ..)| n == first);
-        if sized.is_none() && !["Int", "Float", "Decimal", "Date"].contains(&first.as_str()) {
+        if sized.is_none() && !["Int", "Float", "Decimal", "Date", "Duration", "Instant"].contains(&first.as_str()) {
             return Ok(None);
         }
         let arg = match list {
@@ -1238,6 +1239,15 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         let present = |value: Option<Value<'a>>| Ok(Some(value.unwrap_or(Value::None)));
         match (first.as_str(), name.text.as_str(), arg) {
+            ("Instant", "now", _) => present(Some(Value::Instant(crate::time::now()))),
+            ("Instant", "parse", Value::Str(text)) => present(crate::time::read_instant(&text).map(Value::Instant)),
+            ("Duration", unit, Value::Int(count)) => {
+                let size = crate::time::UNITS.iter().find(|(name, _)| *name == unit).map_or(0, |(_, size)| *size);
+                match count.checked_mul(size) {
+                    Some(micros) => present(Some(Value::Duration(micros))),
+                    None => crash(span, "this is too long for a `Duration`"),
+                }
+            }
             ("Date", "today", _) => present(Some(Value::Date(today()))),
             ("Int", "min", _) => present(Some(Value::Int(i64::MIN))),
             ("Int", "max", _) => present(Some(Value::Int(i64::MAX))),
@@ -2127,6 +2137,18 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
         (Value::Decimal(a), Value::Sized(_, b)) => decimal(a, Decimal::whole(*b))?,
         (Value::Int(a), Value::Decimal(b)) => decimal(Decimal::whole(a.into()), *b)?,
         (Value::Sized(_, a), Value::Decimal(b)) => decimal(Decimal::whole(a), *b)?,
+        (Value::Duration(a), Value::Duration(b)) => Value::Duration(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64),
+        (Value::Duration(a), Value::Int(b)) | (Value::Int(a), Value::Duration(b)) => {
+            Value::Duration(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64)
+        }
+        (Value::Instant(a), Value::Instant(b)) => Value::Duration(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64),
+        (Value::Instant(a), Value::Duration(b)) => {
+            let moment = whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64;
+            if !crate::time::is_moment(moment) {
+                return crash(span, "this moment is not in the years 0 to 9999");
+            }
+            Value::Instant(moment)
+        }
         (Value::List(mut a), Value::List(b)) => {
             Arc::make_mut(&mut a).extend(b.iter().cloned());
             Value::List(a)
@@ -2152,6 +2174,8 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Int(_) | Value::Sized(..) => "Whole",
         Value::Decimal(_) => "Decimal",
         Value::Date(_) => "Day",
+        Value::Duration(_) => "Duration",
+        Value::Instant(_) => "Instant",
         Value::List(_) => "List",
         Value::Range(_) => "Range",
         Value::Map(_) => "Map",

@@ -27,6 +27,10 @@ pub(crate) enum Value<'a> {
     Decimal(Decimal),
     /// Days since 1970-01-01.
     Date(i64),
+    /// In microseconds.
+    Duration(i64),
+    /// In microseconds since 1970 began in UTC.
+    Instant(i64),
     Str(Arc<str>),
     Bytes(Arc<[u8]>),
     Char(char),
@@ -264,7 +268,7 @@ fn is_plain(value: &Value) -> bool {
 fn is_simple(value: &Value) -> bool {
     match value {
         Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => true,
-        Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Range(_) | Value::Id(..) => true,
+        Value::Date(_) | Value::Duration(_) | Value::Instant(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Range(_) | Value::Id(..) => true,
         // Made to be shared.
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
@@ -369,7 +373,7 @@ impl PartialEq for Value<'_> {
             (Sized(_, a), Sized(_, b)) => a == b,
             (Float(a), Float(b)) => a == b,
             (Decimal(a), Decimal(b)) => a == b,
-            (Date(a), Date(b)) => a == b,
+            (Date(a), Date(b)) | (Duration(a), Duration(b)) | (Instant(a), Instant(b)) => a == b,
             (Str(a), Str(b)) => a == b,
             (Char(a), Char(b)) => a == b,
             (List(a), List(b)) | (Tuple(a), Tuple(b)) => a == b,
@@ -410,7 +414,7 @@ impl Hash for Value<'_> {
         match self {
             Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Shared(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
-            Int(a) | Date(a) => a.hash(state),
+            Int(a) | Date(a) | Duration(a) | Instant(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
             Decimal(a) => a.hash(state),
             Str(a) => a.hash(state),
@@ -453,7 +457,7 @@ impl<'a> Value<'a> {
     pub fn order(&self, other: &Self) -> Option<Ordering> {
         use Value::*;
         match (self, other) {
-            (Int(a), Int(b)) | (Date(a), Date(b)) => Some(a.cmp(b)),
+            (Int(a), Int(b)) | (Date(a), Date(b)) | (Duration(a), Duration(b)) | (Instant(a), Instant(b)) => Some(a.cmp(b)),
             (Sized(_, a), Sized(_, b)) => Some(a.cmp(b)),
             (Decimal(a), Decimal(b)) => Some(a.cmp(b)),
             (Float(a), Float(b)) => a.partial_cmp(b),
@@ -467,7 +471,7 @@ impl<'a> Value<'a> {
     pub fn has_type(&self, ty: &Ty) -> bool {
         match (self, ty) {
             (Value::Void, Ty::Void) | (Value::Bool(_), Ty::Bool) | (Value::Int(_), Ty::Int) => true,
-            (Value::Float(_), Ty::Float) | (Value::Decimal(_), Ty::Decimal) | (Value::Date(_), Ty::Date) => true,
+            (Value::Float(_), Ty::Float) | (Value::Decimal(_), Ty::Decimal) | (Value::Date(_), Ty::Date) | (Value::Duration(_), Ty::Duration) | (Value::Instant(_), Ty::Instant) => true,
             (Value::Str(_), Ty::Str) | (Value::Char(_), Ty::Char) | (Value::Pointer(_), Ty::Pointer) | (Value::Bytes(_), Ty::Bytes) => true,
             (Value::Sized(a, _), Ty::Sized(b)) => a == b,
             (Value::None, Ty::Optional(_)) => true,
@@ -517,6 +521,8 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Float(n) => format!("{n:?}"),
         Value::Decimal(n) => n.to_string(),
         Value::Date(days) => show_date(*days),
+        Value::Duration(micros) => crate::time::show_duration(*micros),
+        Value::Instant(micros) => crate::time::show_instant(*micros),
         Value::Str(text) if quoted => format!("{text:?}"),
         Value::Str(text) => text.to_string(),
         Value::Char(c) if quoted => format!("{c:?}"),

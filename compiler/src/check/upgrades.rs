@@ -298,6 +298,9 @@ impl TypeReader<'_> {
                 "Char" => Ty::Char,
                 "Decimal" => Ty::Decimal,
                 "Date" => Ty::Date,
+                // The program can have types with these names.
+                "Duration" if !self.names.contains_key(&word) => Ty::Duration,
+                "Instant" if !self.names.contains_key(&word) => Ty::Instant,
                 "Map" | "Entry" => {
                     self.eat("<").then_some(())?;
                     let key = Box::new(self.read()?);
