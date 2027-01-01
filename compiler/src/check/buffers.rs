@@ -12,9 +12,20 @@ pub(super) struct Private {
     pub shared: bool,
     /// Where it is first used, and by which function.
     pub used: Option<(Span, usize)>,
+    /// It is an `Iterate`, which is used up by going over it.
+    pub is_sequence: bool,
+}
+
+/// What is known about a type that `for` can go over because it has `next`.
+pub(super) struct Iterated {
+    pub element: Ty,
+    pub fails: Vec<Ty>,
+    /// The type's own `next`.
+    next: Option<usize>,
 }
 
 const SHARED: &str = "uses a `Buffer` that other code can change";
+const USED_UP: &str = "goes over an `Iterate` that other code can use too";
 
 impl Checker<'_> {
     /// `Buffer()` or `Buffer(list)`
@@ -73,8 +84,57 @@ impl Checker<'_> {
 
     /// Once all uses of a local are known.
     pub(super) fn close_buffer(&mut self, private: Private) {
-        if let Private { shared: true, used: Some((span, node)) } = private {
-            self.effects[node].outside.get_or_insert((span, SHARED.into()));
+        if let Private { shared: true, used: Some((span, node)), is_sequence } = private {
+            let why = if is_sequence { USED_UP } else { SHARED };
+            self.effects[node].outside.get_or_insert((span, why.into()));
+        }
+    }
+
+    /// The type's own `next` among these members.
+    pub(super) fn next_of(&self, attached: &Attached) -> Option<usize> {
+        attached.functions.iter().copied().find(|f| self.functions[*f].decl.name.text == "next")
+    }
+
+    pub(super) fn iterated(&self, ty: &Ty) -> Option<Iterated> {
+        if ty.id() == Some(ITERATE) || matches!(ty, Ty::Param(_)) {
+            let element = self.trait_of(ty, ITERATE)?.remove(0);
+            return Some(Iterated { element, fails: Vec::new(), next: None });
+        }
+        self.attached.iter().find_map(|a| {
+            let (found, _) = a.traits.iter().find(|(t, _)| t.id() == Some(ITERATE))?;
+            let (known, next) = (self.belongs(a, ty)?, self.next_of(a)?);
+            let fails = self.functions[next].signature.as_ref().map_or(Vec::new(), |s| fill_errors(&s.fails, &known));
+            Some(Iterated { element: found.args()[0].fill(&known), fails, next: Some(next) })
+        })
+    }
+
+    /// Whether an expression makes an `Iterate` that nothing else knows, or names one that only this function has.
+    pub(super) fn is_fresh(&mut self, expr: &Expr) -> bool {
+        let ExprKind::Call { function, args, .. } = &expr.kind else { return self.private(expr).is_some() };
+        // Checking an argument again, without what is expected of it, could read it wrongly. Only `zip` takes an `Iterate`.
+        let is_zip = matches!(&function.kind, ExprKind::Member { name, .. } if name.text == "zip");
+        let others = !is_zip || args.iter().all(|a| self.is_fresh(&a.value));
+        others
+            && match &function.kind {
+                ExprKind::Name(name) => ["iterate", "unfold"].contains(&name.as_str()) && !self.names.functions.contains_key(name),
+                ExprKind::Member { object, .. } => match self.peek(object) {
+                    ty if ty.id() == Some(ITERATE) => self.is_fresh(object),
+                    ty => matches!(ty, Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Range),
+                },
+                _ => false,
+            }
+    }
+
+    /// Notes that this takes elements out of something with `next`.
+    pub(super) fn goes_over(&mut self, object: &Expr, ty: &Ty, span: Span) {
+        if let Some(Iterated { next: Some(next), .. }) = self.iterated(ty) {
+            return self.calls(next, span);
+        }
+        let node = self.body.node;
+        if let Some(private) = self.private(object) {
+            private.used.get_or_insert((span, node));
+        } else if !self.is_fresh(object) {
+            self.impure(span, USED_UP.into());
         }
     }
 

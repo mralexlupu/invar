@@ -8,6 +8,7 @@
 //   @ordered   only for lists whose elements have an order
 //   @lists     only for lists of lists
 //   @pairs     only for lists of pairs; A and B are their types
+//   @lazy      calls its closure later, so the closure cannot fail
 //   @keeps_errors  turns the errors of a closure into part of its result
 //   @combine   only for lists whose elements have `Combine`
 //   @numeric   the result must be a number
@@ -24,6 +25,35 @@ trait Order {
     T reverse()
 }
 
+// What a type needs for `: Iterate<T>`. `none` is the end.
+trait Next {
+    T? next()
+}
+
+// T is the type of the elements. Each function with @lazy does its work only when elements are asked for, so its
+// closure cannot fail.
+trait Iterate {
+    T? next()
+    @lazy Iterate<U> map<U>((T) => U change)
+    @lazy Iterate<T> filter((T) => Bool keep)
+    @lazy Iterate<T> take(Int count)
+    @lazy Iterate<T> drop(Int count)
+    @lazy Iterate<T> take_while((T) => Bool test)
+    @lazy Iterate<(Int, T)> enumerate()
+    @lazy Iterate<(T, U)> zip<U>(Iterate<U> other)
+    @lazy Iterate<U> flat_map<U>((T) => U[] change)
+    // The last one may be shorter.
+    @lazy Iterate<T[]> chunks(Int size)
+    // Starts again at the end, without end unless there are no elements.
+    @lazy Iterate<T> cycle()
+    T[] to_list()
+    U fold<U>(U start, (U, T) => U step)
+    T? find((T) => Bool test)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+    Int count((T) => Bool test)
+}
+
 // A `Result`. T is the type of its value, and E that of its error.
 trait Result {
     T get() fails E
@@ -36,6 +66,10 @@ trait Global {
     @keeps_errors Result<X, F> attempt<X, F>(() => X fails F work)
     Order compare<X: Ord>(X a, X b)
     @io void print(String text)
+    // `start`, then `next(start)` and so on, without end.
+    @lazy Iterate<X> iterate<X>(X start, (X) => X next)
+    // `step` gives an element and the next state, or `none` at the end.
+    @lazy Iterate<X> unfold<S, X>(S start, (S) => (X, S)? step)
     // The first one, if they are equal.
     X min<X: Ord>(X a, X b)
     X max<X: Ord>(X a, X b)
@@ -237,6 +271,7 @@ trait List {
     T[] drop(Int count)
     T[] reverse()
     T[] remove_at(Int index)
+    Iterate<T> iterate()
     (Int, T)[] enumerate()
     U[] map<U>((T) => U change)
     T[] filter((T) => Bool keep)
@@ -312,6 +347,7 @@ trait Map {
     K[] keys()
     V[] values()
     Entry<K, V>[] entries()
+    Iterate<Entry<K, V>> iterate()
     Map<K, V> remove(K key)
     Map<K, U> map_values<U>((V) => U change)
     Map<K, V> filter((K, V) => Bool keep)
@@ -326,6 +362,7 @@ trait Range {
     // Every `by`th number, beginning with the first.
     T step(Int by)
     T reverse()
+    Iterate<Int> iterate()
 }
 
 // T is the element type. `+` joins two sets, and `-` leaves out what the second one has.
@@ -339,6 +376,7 @@ trait Set {
     Bool is_subset_of(Set<T> other)
     // In the order in which the elements were added.
     T[] to_list()
+    Iterate<T> iterate()
     Set<U> map<U: Hash>((T) => U change)
     Set<T> filter((T) => Bool keep)
     Bool any((T) => Bool test)

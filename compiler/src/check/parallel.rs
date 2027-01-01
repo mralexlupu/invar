@@ -449,6 +449,12 @@ impl Checker<'_> {
             let message = format!("this can fail with `{}`", self.show_all(fails));
             self.error_help(items.span, message, "write `try` before it, as in `for x in try ...`");
         }
+        if let (false, Some(iterated)) = (is_tried, self.iterated(&ty))
+            && !iterated.fails.is_empty()
+        {
+            let message = format!("this can fail with `{}`", self.show_all(&iterated.fails));
+            self.error_help(items.span, message, "write `try` before it, as in `for x in try ...`");
+        }
         ty
     }
 
@@ -655,12 +661,13 @@ impl Checker<'_> {
     pub(super) fn declare_carried(&mut self, name: &Name, ty: Ty, kind: Kind, value: Option<&Expr>) {
         let is_plain = matches!(ty.present(), Ty::Func { sendable: false, .. });
         let carried = value.filter(|_| is_plain).and_then(|v| self.carried_by(v));
+        let is_sequence = ty.id() == Some(ITERATE) && value.is_some_and(|v| self.is_fresh(v));
         let is_new = matches!(&ty, Ty::Buffer(_))
             && matches!(value.map(|v| &v.kind), Some(ExprKind::Call { function, .. }) if function.kind == ExprKind::Name("Buffer".into()));
         self.declare(name, ty, kind);
         let local = self.body.locals.last_mut().expect("just declared");
         local.carried = carried;
-        local.buffer = is_new.then(buffers::Private::default);
+        local.buffer = (is_new || is_sequence).then(|| buffers::Private { is_sequence, ..Default::default() });
     }
 
     /// The type of a function where a `sendable` one is expected: marked if it can go to a parallel task.
