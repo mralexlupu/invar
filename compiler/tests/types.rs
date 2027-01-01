@@ -522,6 +522,29 @@ fn entities_with_type_parameters() {
     }
 }
 
+#[test]
+fn list_functions_need_fitting_elements() {
+    accepts(&[
+        "T? f<T: Ord>(T[] a) => a.sort().first",
+        "T? f<T: Ord>(T[] a) => max(a.min() ?? return none, a.max() ?? return none)",
+        "Map<String, Int> f((String, Int)[] a) => a.to_map()",
+        "Float f(Float x) => max(0, x) + clamp(x, 0, 1)",
+        "pure Int f(Int[] a) => a.sum_by(x => x) + abs(a.length)",
+    ]);
+    rejects(&[
+        ("data P(Int x)\nP[] f(P[] a) => a.sort()", "`sort` does not work on `P[]`"),
+        ("Int[] f(Int[] a) => a.flatten()", "`flatten` does not work on `Int[]`"),
+        ("func f(Int[] a) => a.unzip()", "`unzip` does not work on `Int[]`"),
+        ("func f((Float, Int)[] a) => a.to_map()", "cannot be a key"),
+        ("func f(Float[] a) => a.unique()", "`unique` does not work on `Float[]`"),
+        ("func f(Int[] a) => a.sum_by(x => \"{x}\")", "works on numbers, and this is `String`"),
+        ("func f(String a) => abs(a)", "works on numbers, and this is `String`"),
+        ("data P(Int x)\nP f(P a) => max(a, a)", "has no order"),
+        ("Int f(Int a) => max(a, \"b\")", "expected `Int`"),
+        ("Int f(Int[] a) => a.max()", "may be `none`"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

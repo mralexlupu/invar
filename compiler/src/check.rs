@@ -4245,7 +4245,14 @@ impl<'a> Checker<'a> {
             Ty::Entry(_, value) if name == "value" => return Found::Value { ty: (**value).clone(), computed: true },
             _ => return Found::Nothing,
         };
-        library(group, name).map_or(Found::Nothing, |f| Found::Library(f, known))
+        let Some(function) = library(group, name) else { return Found::Nothing };
+        if let (true, Ty::List(item)) = (has_attribute(function, "pairs"), ty)
+            && let Ty::Tuple(pair) = &**item
+            && let [a, b] = &pair[..]
+        {
+            known.extend([("A".to_string(), a.clone()), ("B".to_string(), b.clone())]);
+        }
+        Found::Library(function, known)
     }
 
     fn no_member(&mut self, ty: &Ty, name: &Name) {
@@ -4559,6 +4566,12 @@ impl<'a> Checker<'a> {
                     }
                     return (self.make_value(name, types, args, function.span, span, expected), false);
                 }
+                if !self.names.constants.contains_key(name)
+                    && !self.names.functions.contains_key(name)
+                    && let Some(own) = self.own_library(name, function.span)
+                {
+                    return self.call_expr(&own, types, args, span, expected);
+                }
                 let found = match self.body.this.clone().map(|this| self.member(&this, name)) {
                     Some(found @ (Found::Function(..) | Found::TraitFunction(..))) => found,
                     Some(Found::Value { .. }) => Found::Nothing,
@@ -4583,11 +4596,6 @@ impl<'a> Checker<'a> {
                     let ty = self.call_found(found, name, types, args, span, expected);
                     self.check_channel(&ty, span);
                     return (ty, false);
-                }
-                if !self.names.constants.contains_key(name)
-                    && let Some(own) = self.own_library(name, function.span)
-                {
-                    return self.call_expr(&own, types, args, span, expected);
                 }
             }
             ExprKind::Member { object, name, optional } => {
@@ -4649,6 +4657,9 @@ impl<'a> Checker<'a> {
                         let element = if let Ty::List(element) = &ty { element.present().clone() } else { Ty::Unknown };
                         let wrong = (has_attribute(function, "number") && !element.is_number() && element != Ty::Unknown)
                             || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown))
+                            || (has_attribute(function, "ordered") && !self.satisfies(&element, &Bound::Ord))
+                            || (has_attribute(function, "lists") && !matches!(element, Ty::List(_) | Ty::Unknown))
+                            || (has_attribute(function, "pairs") && !matches!(&element, Ty::Tuple(pair) if pair.len() == 2) && element != Ty::Unknown)
                             || (has_attribute(function, "hash") && !self.satisfies(&element, &Bound::Hash));
                         if wrong {
                             let message = format!("`{}` does not work on `{}`", name.text, self.show(&ty));
@@ -4771,7 +4782,17 @@ impl<'a> Checker<'a> {
                 if has_attribute(function, "parallel") || has_attribute(function, "stage") {
                     return self.pipeline_call(function, known, types, args, span, expected);
                 }
-                (self.bare_signature(function, true), known)
+                let signature = self.bare_signature(function, true);
+                if has_attribute(function, "numeric") {
+                    let ty = self.call(signature, known, types, args, span, expected);
+                    if !ty.is_number() && !ty.is_unknown() {
+                        let message = format!("`{name}` works on numbers, and this is `{}`", self.show(&ty));
+                        self.error(span, message);
+                        return Ty::Unknown;
+                    }
+                    return ty;
+                }
+                (signature, known)
             }
             Found::Value { .. } | Found::Nothing => return Ty::Unknown,
         };
@@ -4948,6 +4969,8 @@ impl<'a> Checker<'a> {
                 let wanted_turn = match &value.kind {
                     ExprKind::Closure { .. } => 2,
                     _ if is_short_variant(value) && matches!(param.ty.present(), Ty::Generic(..)) => 1,
+                    // In `max(0, price)`, the other argument says what kind of number this is.
+                    _ if is_flexible(value) && matches!(param.ty, Ty::Param(_)) && signature.params.iter().zip(&chosen).any(|(p, v)| p.ty == param.ty && v.is_some_and(|v| !is_literal(v))) => 1,
                     _ => 0,
                 };
                 if turn != wanted_turn {
@@ -5352,6 +5375,10 @@ fn is_flexible(expr: &Expr) -> bool {
         ExprKind::Binary { left, right, .. } => is_flexible(left) && is_flexible(right),
         _ => false,
     }
+}
+
+fn is_literal(expr: &Expr) -> bool {
+    is_flexible(expr) || matches!(expr.kind, ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_))
 }
 
 /// Whether a type mentions a type parameter that is still being worked out.

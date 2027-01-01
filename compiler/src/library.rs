@@ -15,6 +15,9 @@ impl<'a> Machine<'a, '_> {
     /// Calls a library function. `ty` is its result type where the call was checked.
     pub fn call_library(&mut self, group: &str, name: &str, this: Value<'a>, args: Vec<Value<'a>>, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
         let all = if matches!(this, Value::Pipeline(_)) || name.starts_with("parallel_") { args.clone() } else { Vec::new() };
+        if let Some(result) = self.global_function(group, name, &args, span)? {
+            return Ok(result);
+        }
         let mut args = args.into_iter();
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
@@ -68,6 +71,14 @@ impl<'a> Machine<'a, '_> {
             (_, Value::Task(task)) => self.call_task(&task, name, span),
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
             (_, Value::File(file)) => self.call_file(&file, name, &first, span),
+            (_, Value::Buffer(buffer)) if name == "sort_by" => {
+                // `key` must not meet a borrowed buffer, in case it reads this one.
+                let items = buffer.items.borrow().clone();
+                if let Some(Value::List(sorted)) = self.list_method(items, name, first, second, ty, span)? {
+                    *buffer.items.borrow_mut() = sorted;
+                }
+                Ok(Value::Void)
+            }
             (_, Value::Buffer(buffer)) => call_buffer(&buffer, name, first, second, span),
             (_, Value::Actor(actor)) => self.call_actor(&actor, name, first, span),
             (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),
@@ -94,6 +105,7 @@ impl<'a> Machine<'a, '_> {
                 ("reverse", _) => Ok(Value::Range(Arc::new(range.reverse()))),
                 _ => missing(name),
             },
+            (_, Value::Map(map)) if ["map_values", "filter", "merge", "update"].contains(&name) => self.map_method(map, name, first, second, span),
             (_, Value::Map(map)) => Ok(match name {
                 "length" => Value::Int(map.entries().len() as i64),
                 "is_empty" => Value::Bool(map.entries().is_empty()),
@@ -108,6 +120,13 @@ impl<'a> Machine<'a, '_> {
                 }
                 _ => return missing(name),
             }),
+            (_, Value::Set(items)) if ["map", "filter", "any", "all"].contains(&name) => {
+                let list = parts(items.keys().cloned().collect());
+                match self.list_method(list, name, first, second, ty, span)? {
+                    Some(Value::List(found)) => Ok(Value::set(found.iter().cloned())),
+                    found => found.map_or_else(|| missing(name), Ok),
+                }
+            }
             (_, Value::Set(mut items)) => Ok(match (name, first) {
                 ("length", _) => Value::Int(items.entries().len() as i64),
                 ("is_empty", _) => Value::Bool(items.entries().is_empty()),
@@ -127,6 +146,95 @@ impl<'a> Machine<'a, '_> {
             (_, Value::List(items)) => self.list_method(items, name, first, second, ty, span)?.map_or_else(|| missing(name), Ok),
             _ => missing(name),
         }
+    }
+
+    /// Functions such as `max(a, b)` that belong to no value.
+    fn global_function(&mut self, group: &str, name: &str, args: &[Value<'a>], span: Span) -> Eval<'a, Option<Value<'a>>> {
+        if group != "Global" {
+            return Ok(None);
+        }
+        let length = |count: i64| match usize::try_from(count) {
+            Ok(count) => Ok(count),
+            Err(_) => crash(span, format!("`{name}` needs a count of 0 or more, and this is {count}")),
+        };
+        let too_large = || crash(span, "there is not enough memory for a list of this length");
+        Ok(Some(match (name, args) {
+            ("min", [a, b]) => if total_order(b, a).is_lt() { b } else { a }.clone(),
+            ("max", [a, b]) => if total_order(b, a).is_gt() { b } else { a }.clone(),
+            ("clamp", [value, low, high]) => {
+                if total_order(low, high).is_gt() {
+                    return crash(span, format!("`clamp` needs `low` to be at most `high`, and these are {} and {}", self.show(low), self.show(high)));
+                }
+                if total_order(value, low).is_lt() { low } else if total_order(value, high).is_gt() { high } else { value }.clone()
+            }
+            ("abs", [Value::Float(n)]) => Value::Float(n.abs()),
+            ("sign", [Value::Float(n)]) => Value::Float(if *n == 0.0 || n.is_nan() { *n } else { n.signum() }),
+            ("abs", [n]) => {
+                let zero = zero_like(n);
+                if total_order(n, &zero).is_lt() { arithmetic(BinaryOp::Sub, zero, n, span)? } else { n.clone() }
+            }
+            ("sign", [n]) => {
+                let sign = total_order(n, &zero_like(n)) as i64;
+                match n {
+                    Value::Sized(kind, _) => Value::Sized(kind, sign.into()),
+                    Value::Decimal(_) => Value::Decimal(Decimal::whole(sign.into())),
+                    _ => Value::Int(sign),
+                }
+            }
+            ("repeat", [item, Value::Int(count)]) => {
+                let count = length(*count)?;
+                let mut out = Vec::new();
+                if out.try_reserve_exact(count).is_err() {
+                    return too_large();
+                }
+                out.resize(count, item.clone());
+                Value::list(out)
+            }
+            ("generate", [Value::Int(count), make]) => {
+                let mut out = Vec::new();
+                for i in 0..length(*count)? {
+                    out.push(self.call_value(make, vec![Value::Int(i as i64)], span)?);
+                }
+                Value::list(out)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn map_method(&mut self, map: Arc<Table<'a>>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
+        let mut out = Table::default();
+        match (name, first) {
+            ("map_values", change) => {
+                for (key, value) in map.entries() {
+                    out.set(key.clone(), self.call_value(&change, vec![value.clone()], span)?);
+                }
+            }
+            ("filter", keep) => {
+                for (key, value) in map.entries() {
+                    if self.call_value(&keep, vec![key.clone(), value.clone()], span)?.is_true() {
+                        out.set(key.clone(), value.clone());
+                    }
+                }
+            }
+            ("merge", Value::Map(other)) => {
+                out = (*map).clone();
+                for (key, theirs) in other.entries() {
+                    let value = match map.get(key) {
+                        Some(ours) => self.call_value(&second, vec![ours.clone(), theirs.clone()], span)?,
+                        None => theirs.clone(),
+                    };
+                    out.set(key.clone(), value);
+                }
+            }
+            ("update", key) => {
+                let old = map.get(&key).cloned().unwrap_or(Value::None);
+                let new = self.call_value(&second, vec![old], span)?;
+                out = (*map).clone();
+                out.set(key, new);
+            }
+            _ => return unsupported(span, "this"),
+        }
+        Ok(Value::Map(Arc::new(out)))
     }
 
     fn list_method(&mut self, mut items: Arc<Parts<'a>>, name: &str, arg: Value<'a>, second: Value<'a>, ty: Option<&'a Ty>, span: Span) -> Eval<'a, Option<Value<'a>>> {
@@ -210,6 +318,159 @@ impl<'a> Machine<'a, '_> {
                 }
                 result
             }
+            "reduce" => {
+                let Some(mut result) = items.first().cloned() else { return Ok(Some(Value::None)) };
+                for item in items.iter().skip(1) {
+                    result = self.call_value(&arg, vec![result, item.clone()], span)?;
+                }
+                result
+            }
+            "running_fold" => {
+                let mut result = arg;
+                for item in items.iter() {
+                    result = self.call_value(&second, vec![result, item.clone()], span)?;
+                    chosen.push(result.clone());
+                }
+                Value::list(chosen)
+            }
+            "sum_by" => {
+                let mut total = ty.and_then(Value::default_of).unwrap_or(Value::Int(0));
+                for item in items.iter() {
+                    let value = call(item)?;
+                    total = arithmetic(BinaryOp::Add, total, &value, span)?;
+                }
+                total
+            }
+            "filter_map" => {
+                for item in items.iter() {
+                    let value = call(item)?;
+                    if !value.is_none() {
+                        chosen.push(value);
+                    }
+                }
+                Value::list(chosen)
+            }
+            "flatten" => {
+                for item in items.iter() {
+                    let Value::List(more) = item else { return Ok(None) };
+                    chosen.extend(more.iter().cloned());
+                }
+                Value::list(chosen)
+            }
+            "unzip" => {
+                let mut rest = Vec::new();
+                for item in items.iter() {
+                    let Value::Tuple(pair) = item else { return Ok(None) };
+                    chosen.push(pair[0].clone());
+                    rest.push(pair[1].clone());
+                }
+                Value::Tuple(parts(vec![Value::list(chosen), Value::list(rest)]))
+            }
+            "to_map" => {
+                let mut map = Table::default();
+                for item in items.iter() {
+                    let Value::Tuple(pair) = item else { return Ok(None) };
+                    map.set(pair[0].clone(), pair[1].clone());
+                }
+                Value::Map(Arc::new(map))
+            }
+            "insert_at" => {
+                let Value::Int(i) = arg else { return Ok(None) };
+                match usize::try_from(i).ok().filter(|i| *i <= items.len()) {
+                    Some(i) => Arc::make_mut(&mut items).insert(i, second),
+                    None => return crash(span, format!("there is no place {i} to insert at; the list has {}, counted from 0", items.len())),
+                }
+                Value::List(items)
+            }
+            "take_while" | "drop_while" => {
+                let mut end = items.len();
+                for (i, item) in items.iter().enumerate() {
+                    if !call(item)?.is_true() {
+                        end = i;
+                        break;
+                    }
+                }
+                Value::list(if name == "take_while" { &items[..end] } else { &items[end..] }.to_vec())
+            }
+            "unique" | "unique_by" => {
+                let mut seen = Table::default();
+                for item in items.iter() {
+                    let key = if name == "unique" { item.clone() } else { call(item)? };
+                    if seen.get(&key).is_none() {
+                        seen.set(key, Value::Void);
+                        chosen.push(item.clone());
+                    }
+                }
+                Value::list(chosen)
+            }
+            "find_last" => {
+                for item in items.iter().rev() {
+                    if call(item)?.is_true() {
+                        return Ok(Some(item.clone()));
+                    }
+                }
+                Value::None
+            }
+            "find_index" => {
+                for (i, item) in items.iter().enumerate() {
+                    if call(item)?.is_true() {
+                        return Ok(Some(Value::Int(i as i64)));
+                    }
+                }
+                Value::None
+            }
+            "index_of" => items.iter().position(|v| *v == arg).map_or(Value::None, |i| Value::Int(i as i64)),
+            "count_by" => {
+                let mut counts = Table::default();
+                for item in items.iter() {
+                    let key = call(item)?;
+                    match counts.get_mut(&key) {
+                        Some(Value::Int(n)) => *n += 1,
+                        _ => counts.set(key, Value::Int(1)),
+                    }
+                }
+                Value::Map(Arc::new(counts))
+            }
+            "index_by" => {
+                let mut map = Table::default();
+                for item in items.iter() {
+                    map.set(call(item)?, item.clone());
+                }
+                Value::Map(Arc::new(map))
+            }
+            "chunks" | "windows" => {
+                let Value::Int(size) = arg else { return Ok(None) };
+                if size < 1 {
+                    return crash(span, format!("`{name}` needs a size of 1 or more, and this is {size}"));
+                }
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                let list = |part: &[Value<'a>]| Value::list(part.to_vec());
+                Value::list(if name == "chunks" { items.chunks(size).map(list).collect() } else { items.windows(size).map(list).collect() })
+            }
+            "chunk_by" => {
+                let mut last = None;
+                let mut run = Vec::new();
+                for item in items.iter() {
+                    let key = call(item)?;
+                    if last.as_ref().is_some_and(|last| *last != key) {
+                        chosen.push(Value::list(std::mem::take(&mut run)));
+                    }
+                    last = Some(key);
+                    run.push(item.clone());
+                }
+                if !run.is_empty() {
+                    chosen.push(Value::list(run));
+                }
+                Value::list(chosen)
+            }
+            "sort" => {
+                Arc::make_mut(&mut items).sort_by(total_order);
+                Value::List(items)
+            }
+            "is_sorted" => Value::Bool(items.is_sorted_by(|a, b| total_order(a, b).is_le())),
+            "min" => items.iter().min_by(|a, b| total_order(a, b)).cloned().unwrap_or(Value::None),
+            // `max_by` in Rust gives the last of equal ones, which nobody can tell apart here.
+            "max" => items.iter().max_by(|a, b| total_order(a, b)).cloned().unwrap_or(Value::None),
             "filter" => {
                 for item in items.iter() {
                     if call(item)?.is_true() {
@@ -247,7 +508,8 @@ impl<'a> Machine<'a, '_> {
                 for item in items.iter() {
                     keyed.push((call(item)?, item.clone()));
                 }
-                keyed.sort_by(|(a, _), (b, _)| total_order(a, b));
+                // Equal ones stay in the order they had, in both directions.
+                keyed.sort_by(|(a, _), (b, _)| if second.is_true() { total_order(b, a) } else { total_order(a, b) });
                 Value::list(keyed.into_iter().map(|(_, item)| item).collect())
             }
             "group_by" => {
@@ -330,6 +592,14 @@ fn call_buffer<'a>(buffer: &Buffer<'a>, name: &str, first: Value<'a>, second: Va
             items.resize(wanted, item);
             Value::Void
         }
+        ("reverse", ..) => {
+            Arc::make_mut(&mut held).reverse();
+            Value::Void
+        }
+        ("fill", item, _) => {
+            Arc::make_mut(&mut held).fill(item);
+            Value::Void
+        }
         ("clear", ..) => {
             *held = Arc::default();
             Value::Void
@@ -384,6 +654,14 @@ fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>
         "lines" => list(text.lines()),
         _ => return Ok(None),
     }))
+}
+
+fn zero_like<'a>(n: &Value<'a>) -> Value<'a> {
+    match n {
+        Value::Sized(kind, _) => Value::Sized(kind, 0),
+        Value::Decimal(_) => Value::Decimal(Decimal::default()),
+        _ => Value::Int(0),
+    }
 }
 
 /// Like `<`, but also places the `Float` that is not a number.
