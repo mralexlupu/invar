@@ -8,10 +8,23 @@
 //   @ordered   only for lists whose elements have an order
 //   @lists     only for lists of lists
 //   @pairs     only for lists of pairs; A and B are their types
+//   @combine   only for lists whose elements have `Combine`
 //   @numeric   the result must be a number
 //   @called    cannot be passed around, only called
 
+// How two values of a type become one. T is the type itself, so a type only says `: Combine`.
+trait Combine {
+    pure T combine(T other)
+}
+
+// T is `Order`. `then` decides when this is `.Equal`.
+trait Order {
+    T then(T other)
+    T reverse()
+}
+
 trait Global {
+    Order compare<X: Ord>(X a, X b)
     @io void print(String text)
     // The first one, if they are equal.
     X min<X: Ord>(X a, X b)
@@ -210,6 +223,7 @@ trait List {
     Bool all((T) => Bool test)
     T[] sort_by<U: Ord>((T) => U key, Bool descending = false)
     @ordered T[] sort()
+    T[] sort_with((T, T) => Order compare)
     @ordered Bool is_sorted()
     @ordered T? min()
     @ordered T? max()
@@ -233,6 +247,7 @@ trait List {
     @called @parallel Pipeline<T> pipeline()
     // As `fold`, starting with the first element.
     T? reduce((T, T) => T combine)
+    @combine T? combine_all()
     // The result after each element.
     U[] running_fold<U>(U start, (U, T) => U step)
     @numeric U sum_by<U>((T) => U value)

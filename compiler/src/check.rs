@@ -24,6 +24,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
+/// The places in the list of types of `Order` and `Combine`, after the built-in errors.
+pub(crate) const ORDER: usize = 6;
+const COMBINE: usize = 7;
+
 /// How many types inside each other are looked at. A type such as `data Nest<T>(Nest<T[]>? inner)` has no end.
 const MAX_INSIDE: usize = 64;
 
@@ -314,6 +318,8 @@ pub(crate) struct Attached<'a> {
     generics: Generics,
     pub ty: Ty,
     pub traits: Vec<(Ty, Span)>,
+    /// Where it says `: Ord`.
+    pub ord: Option<Span>,
     pub computed: Vec<Computed<'a>>,
     pub functions: Vec<usize>,
 }
@@ -508,6 +514,18 @@ impl<'a> Checker<'a> {
             checker.types.push(TypeInfo { name: name.into(), version: None, generics: Vec::new(), module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
             checker.names.types.insert(name.into(), Some(checker.types.len() - 1));
         }
+        let variants = ["Less", "Equal", "Greater"].map(|n| (n.to_string(), Vec::new())).to_vec();
+        let combine = prelude().items.iter().find_map(|item| match &item.kind {
+            ItemKind::Trait { name, functions, .. } if name.text == "Combine" => Some(&functions[..]),
+            _ => None,
+        });
+        for (name, generics, kind) in [
+            ("Order", Vec::new(), TypeKindInfo::Enum(variants)),
+            ("Combine", vec![("T".to_string(), Vec::new())], TypeKindInfo::Trait(combine.expect("in the prelude"))),
+        ] {
+            checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, public: true, kind, foreign: None });
+        }
+        checker.names.types.insert("Order".into(), Some(ORDER));
         checker
     }
 
@@ -630,7 +648,8 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let is_twin = self.names.imported.contains(name);
-                    let is_own = self.names.has(name) && !is_twin;
+                    // The built-in `Order` gives way, as for one that is declared here.
+                    let is_own = self.names.has(name) && !is_twin && self.names.types.get(name) != Some(&Some(ORDER));
                     let mut spellings = vec![full.clone()];
                     if is_twin {
                         // Neither wins, and later ones do not either.
@@ -769,7 +788,8 @@ impl<'a> Checker<'a> {
         if let Some(id) = id {
             self.export(name, item.public, Global::Type(id));
         }
-        if self.names.types.insert(name.text.clone(), id).is_some() {
+        // `Order` is a common name for other things, so a program can have its own.
+        if self.names.types.insert(name.text.clone(), id).is_some_and(|old| old != Some(ORDER)) {
             self.error(name.span, format!("there is already a type named `{}`", name.text));
         }
     }
@@ -1129,8 +1149,21 @@ impl<'a> Checker<'a> {
 
     fn attach(&mut self, ty: Ty, traits: &'a [Type], members: &'a [Member]) {
         let generics = self.body.generics.clone();
-        let mut attached = Attached { module: self.module, generics: generics.clone(), ty: ty.clone(), traits: Vec::new(), computed: Vec::new(), functions: Vec::new() };
+        let mut attached = Attached { module: self.module, generics: generics.clone(), ty: ty.clone(), traits: Vec::new(), ord: None, computed: Vec::new(), functions: Vec::new() };
         for written in traits {
+            if matches!(&written.kind, TypeKind::Named { path, args } if path.len() == 1 && path[0].text == "Ord" && args.is_empty()) {
+                attached.ord = Some(written.span);
+                if !matches!(self.types.get(ty.id().unwrap_or(usize::MAX)).map(|t| &t.kind), Some(TypeKindInfo::Data(_) | TypeKindInfo::Enum(_) | TypeKindInfo::Distinct(_))) {
+                    let message = format!("`{}` cannot be given an order", self.show(&ty));
+                    self.error_help(written.span, message, "only `data`, enums and distinct types can have `: Ord`");
+                    attached.ord = None;
+                }
+                continue;
+            }
+            if self.is_combine(written) {
+                attached.traits.push((Ty::Generic(COMBINE, vec![ty.clone()]), written.span));
+                continue;
+            }
             match self.resolve(written) {
                 ty @ (Ty::Named(id) | Ty::Generic(id, _)) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => {
                     attached.traits.push((ty, written.span));
@@ -1174,6 +1207,10 @@ impl<'a> Checker<'a> {
                 MemberKind::Function(function) => {
                     let id = self.add_function(function, false, Some(attached.ty.clone()), None);
                     self.functions[id].in_trait = !traits.is_empty();
+                    let is_law = (function.name.text == "compare" && attached.ord.is_some()) || (function.name.text == "combine" && attached.traits.iter().any(|(t, _)| t.id() == Some(COMBINE)));
+                    if is_law {
+                        self.must_be_pure.push((self.functions[id].node, function.name.span, format!("`{}`", function.name.text)));
+                    }
                     self.functions[id].outer = generics.clone();
                     attached.functions.push(id);
                     &function.name
@@ -1530,7 +1567,7 @@ impl<'a> Checker<'a> {
         let found: Generics = generics
             .iter()
             .map(|g| {
-                let mut bounds: Vec<Bound> = g.bounds.iter().filter_map(|b| self.bound(b)).collect();
+                let mut bounds: Vec<Bound> = g.bounds.iter().filter_map(|b| self.bound(&g.name.text, b)).collect();
                 if errors.contains(&g.name.text) {
                     bounds.push(Bound::Error);
                 }
@@ -1545,7 +1582,16 @@ impl<'a> Checker<'a> {
         found
     }
 
-    fn bound(&mut self, ty: &Type) -> Option<Bound> {
+    /// `Combine` without types in `< >`, unless the program has its own type with that name.
+    fn is_combine(&self, ty: &Type) -> bool {
+        matches!(&ty.kind, TypeKind::Named { path, args } if path.len() == 1 && path[0].text == "Combine" && args.is_empty()) && !self.names.types.contains_key("Combine")
+    }
+
+    /// `of` is the type parameter that gets the bound.
+    fn bound(&mut self, of: &str, ty: &Type) -> Option<Bound> {
+        if self.is_combine(ty) {
+            return Some(Bound::Trait(COMBINE, vec![Ty::Param(of.into())]));
+        }
         if let TypeKind::Named { path, .. } = &ty.kind {
             match path[0].text.as_str() {
                 "Eq" => return Some(Bound::Eq),
@@ -1585,7 +1631,11 @@ impl<'a> Checker<'a> {
             Bound::Trait(id, args) => self.trait_of(ty, *id).is_some_and(|found| found == *args || found.iter().chain(args).any(Ty::is_unknown)),
             Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
-            Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char | Ty::Date),
+            Bound::Ord => match ty {
+                Ty::Str | Ty::Char | Ty::Date => true,
+                Ty::Tuple(parts) => parts.iter().all(|t| self.satisfies_inner(t, bound, open)),
+                _ => ty.is_number() || self.attached.iter().any(|a| a.ord.is_some() && self.belongs(a, ty).is_some()),
+            },
             Bound::Eq | Bound::Hash => {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
@@ -1978,7 +2028,13 @@ impl<'a> Checker<'a> {
             self.in_library = true;
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
+            // The library means its own `Order`, even if the program has another.
+            let own = self.names.types.insert("Order".into(), Some(ORDER));
             let signature = self.bare_signature_inner(function, true);
+            match own {
+                Some(own) => drop(self.names.types.insert("Order".into(), own)),
+                None => drop(self.names.types.remove("Order")),
+            }
             self.in_library = false;
             self.notes = notes;
             return signature;
@@ -2016,6 +2072,9 @@ impl<'a> Checker<'a> {
             self.enter(module);
             let ty = self.attached[i].ty.clone();
             self.body.generics = self.attached[i].generics.clone();
+            if let Some(span) = self.attached[i].ord {
+                self.check_order(i, &ty, span);
+            }
             for (written, span) in self.attached[i].traits.clone() {
                 let Some(id) = written.id() else { continue };
                 let TypeKindInfo::Trait(wanted) = self.types[id].kind else { continue };
@@ -2053,6 +2112,28 @@ impl<'a> Checker<'a> {
         self.body.generics.clear();
     }
 
+    /// Checks a type that says `: Ord`.
+    fn check_order(&mut self, i: usize, ty: &Ty, span: Span) {
+        let name = self.show(ty);
+        let written = self.attached[i].functions.iter().copied().find(|f| self.functions[*f].decl.name.text == "compare");
+        let Some(written) = written else {
+            if let Some(part) = self.held(ty).into_iter().find(|t| !self.satisfies(t, &Bound::Ord)) {
+                let message = format!("`{name}` cannot have an order, because `{}` in it has none", self.show(&part));
+                self.error_help(span, message, format!("write `Order compare({name} other)`, which decides"));
+            }
+            return;
+        };
+        if !self.satisfies(ty, &Bound::Eq) {
+            return self.error_help(span, format!("`{name}` cannot have an order, because its values cannot be compared"), "leave out what holds a function or a running task");
+        }
+        let signature = self.signature(written, span);
+        let fits = matches!(&signature.params[..], [p] if p.ty == *ty) && signature.result == Ty::Named(ORDER) && signature.fails.is_empty() && signature.generics.is_empty();
+        if !fits && !signature.result.is_unknown() {
+            let at = self.functions[written].decl.name.span;
+            self.error_help(at, "`compare` does not fit `Ord`", format!("write `Order compare({name} other)`"));
+        }
+    }
+
     /// The signature of a trait's function as the trait writes it.
     fn trait_function(&mut self, function: &Function) -> Signature {
         let is_it = |t: &TypeInfo| matches!(t.kind, TypeKindInfo::Trait(all) if all.iter().any(|f| std::ptr::eq(f, function)));
@@ -2065,7 +2146,15 @@ impl<'a> Checker<'a> {
         let Some(id) = of.id() else { return self.bare_signature(function, false) };
         // It mentions the trait's own type parameters, and not those of the code that uses it.
         let outer = std::mem::replace(&mut self.body.generics, self.types[id].generics.clone());
-        let signature = self.bare_signature(function, false);
+        let signature = if id == COMBINE {
+            // Places in the prelude mean nothing in the user's file.
+            let notes = std::mem::take(&mut self.notes);
+            let signature = self.bare_signature(function, false);
+            self.notes = notes;
+            signature
+        } else {
+            self.bare_signature(function, false)
+        };
         self.body.generics = outer;
         fill_signature(signature, &self.types[id].known(of.args()))
     }
@@ -3612,6 +3701,16 @@ impl<'a> Checker<'a> {
         (ty, error)
     }
 
+    /// Whether the value whose member this is has something with this name that can take so many values.
+    fn takes(&self, name: &str, count: usize) -> bool {
+        match self.body.this.as_ref().map(|this| self.member(this, name)) {
+            Some(Found::Function(id, _)) => self.functions[id].decl.params.len() == count,
+            Some(Found::TraitFunction(function, _) | Found::Library(function, _)) => function.params.len() == count,
+            Some(Found::Value { .. }) => true,
+            Some(Found::Nothing) | None => false,
+        }
+    }
+
     /// `self.name` for a name alone, if it is something that the library gives this type.
     fn own_library(&mut self, name: &str, span: Span) -> Option<Expr> {
         let this = self.body.this.clone()?;
@@ -4056,7 +4155,9 @@ impl<'a> Checker<'a> {
                 self.error_help(span, "this may be `none`, so it has no order", "add `?? ...` or check it first");
             } else {
                 let message = if a == b { format!("`{}` has no order", self.show(&a)) } else { self.differ(&a, &b) };
-                self.error(span, message);
+                let diag = Diag::new(span, message);
+                let is_own = a == b && a.id().is_some_and(|id| matches!(self.types[id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_)));
+                self.errors.push(if is_own { diag.help(format!("give it one with `: Ord` where `{}` is declared", self.show(&a))) } else { diag });
             }
         }
         Ty::Bool
@@ -4203,6 +4304,10 @@ impl<'a> Checker<'a> {
         }
         let mut known = Known::new();
         let group = match ty {
+            Ty::Named(ORDER) => {
+                known.insert("T".into(), ty.clone());
+                "Order"
+            }
             Ty::Str => "Text",
             Ty::Int | Ty::Sized(_) => "Whole",
             Ty::Decimal => "Decimal",
@@ -4581,13 +4686,16 @@ impl<'a> Checker<'a> {
                     }
                     return (self.make_value(name, types, args, function.span, span, expected), false);
                 }
-                if !self.names.constants.contains_key(name)
+                // Inside `Order compare(T other)`, `compare(a, b)` is the library's function, which takes two values.
+                let is_global = library("Global", name).is_some_and(|f| f.params.len() == args.len()) && !self.takes(name, args.len()) && !self.names.functions.contains_key(name);
+                if !is_global
+                    && !self.names.constants.contains_key(name)
                     && !self.names.functions.contains_key(name)
                     && let Some(own) = self.own_library(name, function.span)
                 {
                     return self.call_expr(&own, types, args, span, expected);
                 }
-                let found = match self.body.this.clone().map(|this| self.member(&this, name)) {
+                let found = match self.body.this.clone().filter(|_| !is_global).map(|this| self.member(&this, name)) {
                     Some(found @ (Found::Function(..) | Found::TraitFunction(..))) => found,
                     Some(Found::Value { .. }) => Found::Nothing,
                     _ => match self.names.functions.get(name) {
@@ -4599,7 +4707,7 @@ impl<'a> Checker<'a> {
                     },
                 };
                 if !matches!(found, Found::Nothing) {
-                    if let Some(this) = self.body.this.clone() {
+                    if let Some(this) = self.body.this.clone().filter(|_| !is_global) {
                         if !matches!(self.member(&this, name), Found::Nothing | Found::Library(..)) {
                             self.uses_self(function.span);
                         }
@@ -4672,6 +4780,7 @@ impl<'a> Checker<'a> {
                         let element = if let Ty::List(element) = &ty { element.present().clone() } else { Ty::Unknown };
                         let wrong = (has_attribute(function, "number") && !element.is_number() && element != Ty::Unknown)
                             || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown))
+                            || (has_attribute(function, "combine") && !self.satisfies(&element, &Bound::Trait(COMBINE, vec![element.clone()])))
                             || (has_attribute(function, "ordered") && !self.satisfies(&element, &Bound::Ord))
                             || (has_attribute(function, "lists") && !matches!(element, Ty::List(_) | Ty::Unknown))
                             || (has_attribute(function, "pairs") && !matches!(&element, Ty::Tuple(pair) if pair.len() == 2) && element != Ty::Unknown)
@@ -5297,6 +5406,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
             format!("{mark}({}) => {}{fails}", list(params, ", "), write_type(result, name))
         }
         Ty::Named(id) => name(*id),
+        Ty::Generic(COMBINE, _) => "Combine".into(),
         Ty::Generic(id, args) => format!("{}<{}>", name(*id), list(args, ", ")),
         Ty::Param(param) => param.clone(),
         Ty::Errors(ts) => list(ts, " | "),
@@ -5309,6 +5419,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
 /// The group in the prelude with the members of a built-in type, or `""`.
 fn library_group(ty: &Ty) -> &'static str {
     match ty {
+        Ty::Named(ORDER) => "Order",
         Ty::Str => "Text",
         Ty::Int | Ty::Sized(_) => "Whole",
         Ty::List(_) => "List",

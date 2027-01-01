@@ -419,7 +419,8 @@ fn all_list_functions() {
         ("Decimal! price = 2.5\nprint(\"{max(0, price)} {min(price, 1)} {abs(-price)} {sign(-price)} {[price, 1].sum_by(p => p * 2)}\")", "2.5 1 2.5 -1 7"),
         ("var! b = Buffer([3, 1, 2])\nb.sort_by(x => x + b.length)\nvar! sorted = [b[0], b[1], b[2]]\nb.sort_by(x => x, descending: true)\nvar! down = [b[0], b[1], b[2]]\nb.reverse()\nvar! up = b[0]\nb.fill(7)\nprint(\"{sorted} {down} {up} {b.freeze()}\")", "[1, 2, 3] [3, 2, 1] 1 [7, 7, 7]"),
         // Inside `extend`, the list's own `max` comes before the function with that name.
-        ("extend<T: Ord> T[] {\n    T? top() => max()\n}\nInt max2(Int a, Int b) => max(a, b)\nprint(\"{[1, 5].top()} {max2(1, 2)}\")", "5 2"),
+        ("data F((Int, Int) => Int max) {\n    Int f() => max(1, 2)\n}\nprint(\"{F((a, b) => a * 10 + b).f()}\")", "12"),
+        ("extend<T: Ord> T[] {\n    T? top() => max()\n    Int two() => max(1, 2)\n}\nInt max2(Int a, Int b) => max(a, b)\nprint(\"{[1, 5].top()} {[0].two()} {max2(1, 2)}\")", "5 2 2"),
         ("Int max(Int a, Int b) => 42\nprint(\"{max(1, 2)}\")".replace("Int a, Int b", "Int _a, Int _b").as_str(), "42"),
         ("data Bad(Int n)\nInt f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{[1, 2].sum_by(x => try f(x)) catch -1} {generate(3, i => try f(i)) catch []}\")", "-1 []"),
     ]);
@@ -429,6 +430,24 @@ fn all_list_functions() {
         ("print(\"{clamp(1, 5, 2)}\")", "`low` to be at most `high`"),
         ("print(\"{repeat(1, -1)}\")", "count of 0 or more"),
         ("print(\"{abs(Int.min)}\")", "too large"),
+    ]);
+}
+
+#[test]
+fn types_with_an_order() {
+    prints(&[
+        ("data V(Int a, String b): Ord\nvar! all = [V(2, \"a\"), V(1, \"b\"), V(1, \"a\")]\nprint(\"{all.sort().map(v => \"{v.a}{v.b}\")} {all.max()?.a} {all.is_sorted()} {V(1, \"a\") < V(1, \"b\")} {V(1, \"a\") >= V(1, \"a\")}\")", "[\"1a\", \"1b\", \"2a\"] 2 false true true"),
+        ("enum S: Ord {\n    Low\n    High(Int n)\n}\nprint(\"{[S.High(2), S.Low, S.High(1)].sort()} {S.Low < S.High(0)}\")", "[Low, High(1), High(2)] true"),
+        // Its own order, in which two different values can be equal. They stay as they were.
+        ("data T(Int rank, String name): Ord {\n    Order compare(T other) => compare(other.rank, rank)\n}\nvar! all = [T(1, \"a\"), T(2, \"b\"), T(1, \"c\")]\n\
+          print(\"{all.sort().map(t => t.name)} {all.sort_by(t => t, descending: true).map(t => t.name)} {all.min()?.name} {T(1, \"x\") <= T(1, \"y\")} {T(1, \"x\") == T(1, \"y\")}\")", "[\"b\", \"a\", \"c\"] [\"a\", \"c\", \"b\"] b true false"),
+        ("var! p = [(\"b\", 1), (\"a\", 2), (\"a\", 1)]\nprint(\"{p.sort()} {p.sort_by(x => match x { (name, n) => (-n, name) })}\")", "[(\"a\", 1), (\"a\", 2), (\"b\", 1)] [(\"a\", 2), (\"a\", 1), (\"b\", 1)]"),
+        ("type Level = distinct Int\nextend Level: Ord { }\nprint(\"{[Level(2), Level(1)].sort().map(l => l.value)}\")", "[1, 2]"),
+        ("print(\"{compare(1, 2)} {compare(2, 2).then(.Greater)} {compare(1, 2).then(.Greater)} {compare(1, 2).reverse()} {[3, 4, 1, 2].sort_with((a, b) => compare(a % 2, b % 2).then(compare(a, b)))}\")", "Less Greater Less Greater [2, 4, 1, 3]"),
+        ("print(\"{max((1, \"a\"), (1, \"b\"))} {clamp((5, 5), (0, 0), (5, 4))}\")", "(1, \"b\") (5, 4)"),
+        ("data M(Int n): Combine {\n    M combine(M other) => M(n * 10 + other.n)\n}\nT join<T: Combine>(T a, T b) => a.combine(b)\nprint(\"{[M(1), M(2), M(3)].combine_all()} {[M(1)].drop(1).combine_all()} {join(M(4), M(5))}\")", "M(n: 123) none M(n: 45)"),
+        // An order that contradicts itself gives some list, and no crash.
+        ("data B(Int n): Ord {\n    Order compare(B _other) => .Less\n}\nprint(\"{generate(100, i => B(i)).sort().length}\")", "100"),
     ]);
 }
 
