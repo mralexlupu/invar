@@ -124,7 +124,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - `data Payment(Decimal amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
   default: `data Todo(String text, Bool done = false)`.
 - An optional body holds computed properties and functions.
-- `config with { size: 14 }` makes a changed copy.
+- `config with { size: 14 }` makes a changed copy. It reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
 - `Decimal total => net + vat` is a computed property. It states its type and is read without parentheses.
 - Where the type is known, a variant can be written `.Circle(2.0)`.
 - `==` compares `data` and enums by content, and entities by identity.
@@ -231,6 +231,16 @@ comparisons, which cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
 entity state. `pub pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
 A trait's function counts as impure unless the trait marks it `pure`.
+
+`memo Int paths(Int x, Int y) { ... }` remembers the results of a function, which must be pure. Its parameters must be usable as
+keys, and cannot be or hold entities, because those can change. Each domain remembers up to 10,000 results and forgets the
+oldest; `memo(most: 100)` changes that. Errors are not remembered.
+
+### Calls that need no stack
+A function that ends by calling itself needs no extra stack, so it can repeat any number of times:
+`Int sum(Int n, Int total) => if n == 0 { total } else { sum(n - 1, total + n) }`. This also works with `try` before the call.
+It does not hold inside a block with `defer`, `use` or `scope`, in a `memo` function, or if the call is only part of the
+result, as in `n * f(n - 1)`.
 
 ## 5. Errors
 - `Config load(String path) fails IoError | JsonError`. Any `data` or `enum` value can be an error: `fail BadSize(3)`.
@@ -980,13 +990,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - In a `BiMap`, a value belongs to one key. Setting it for another key removes the first pair.
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
 
-### Functional programming
-- `with` reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
-- `memo Int paths(Int x, Int y) { ... }` remembers the results of a pure function. Its parameters must be usable as keys. Each
-  domain remembers up to 10,000 results and forgets the oldest; `memo(most: 100)` changes that.
-- A function that ends by returning a call of itself needs no extra stack, so it can repeat any number of times. This does not
-  hold inside a block with `defer`, `use` or `scope`, or if the call is only part of the result, as in `n * f(n - 1)`.
-
 ### Constants
 - The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
   A panic there is a compile error, and so is a computation that takes too many steps.
@@ -1119,9 +1122,8 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. `with` inside `data`, `memo` and calls that need no stack.
-2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-3. `Time`, `DateTime` and time zones.
+1. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+2. `Time`, `DateTime` and time zones.
 
 ## 15. Open questions
 None at the moment.

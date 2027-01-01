@@ -5,6 +5,7 @@
 mod buffers;
 mod parallel;
 mod saving;
+mod tails;
 mod upgrades;
 mod views;
 
@@ -73,6 +74,8 @@ pub(crate) struct Program<'a> {
     pub for_tables: HashSet<Span>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
+    /// The calls with which a function ends by calling itself.
+    pub tails: HashSet<Span>,
 }
 
 #[derive(Default)]
@@ -132,13 +135,14 @@ pub(crate) enum Target<'a> {
 pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut checker = Checker::new();
     checker.program(sources);
+    let tails = tails::find(&checker);
     let mut errors = checker.errors;
     // A type may be looked up more than once, so drop repeats.
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
     let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window })
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -1918,6 +1922,9 @@ impl<'a> Checker<'a> {
         let generics = self.generics_of(decl);
         self.body.generics.extend(generics.clone());
         let params = self.params(&decl.params, "parameter");
+        if decl.memo.is_some() {
+            self.check_memo(decl, &params);
+        }
         self.functions[id].params = params.clone();
         let stated = match &decl.result {
             ResultType::Inferred => None,
@@ -1995,6 +2002,37 @@ impl<'a> Checker<'a> {
         self.functions[id].signature = Some(signature);
         self.functions[id].state = State::Done;
         self.enter(module);
+    }
+
+    /// Checks that the results of a function can be remembered.
+    fn check_memo(&mut self, decl: &Function, params: &[ParamInfo]) {
+        let this = self.body.this.clone();
+        let all = params.iter().zip(&decl.params).map(|(info, p)| (format!("`{}`", p.name.text), info.ty.clone(), p.name.span));
+        for (name, ty, span) in all.chain(this.map(|ty| ("the value that this belongs to".to_string(), ty, decl.name.span))) {
+            if self.holds_entity(&ty, &mut Vec::new()) {
+                self.error_help(span, format!("{name} is or holds an entity, which can change, so old results could be wrong"), "pass the values that it needs instead");
+            } else if !self.satisfies(&ty, &Bound::Hash) {
+                let message = format!("{name} is `{}`, which cannot be a key, so its results cannot be remembered", self.show(&ty));
+                self.error(span, message);
+            }
+        }
+    }
+
+    fn holds_entity(&self, ty: &Ty, open: &mut Vec<Ty>) -> bool {
+        let mut named = Vec::new();
+        let direct = ty.any(&mut |t| {
+            named.extend(t.id().map(|_| t.clone()));
+            self.entity_of(t).is_some()
+        });
+        direct
+            || named.into_iter().any(|ty| {
+                if open.contains(&ty) || open.len() > MAX_INSIDE {
+                    return false;
+                }
+                let parts = self.held(&ty);
+                open.push(ty);
+                parts.iter().any(|t| self.holds_entity(t, open))
+            })
     }
 
     /// Checks the body of a function or closure. `self.body.exits` says what is expected.
@@ -4082,30 +4120,52 @@ impl<'a> Checker<'a> {
         Ty::Map(Box::new(found_key), Box::new(found_value))
     }
 
-    fn with_value(&mut self, object: &Expr, changes: &[(Name, Expr)]) -> Ty {
+    fn with_value(&mut self, object: &Expr, changes: &[(Vec<Name>, Expr)]) -> Ty {
         let ty = self.expr(object, None);
-        let fields = self.data_fields(&ty);
-        if fields.is_none() && ty != Ty::Unknown {
+        if self.data_fields(&ty).is_none() && ty != Ty::Unknown {
             let message = format!("`with` copies `data` values, and this is `{}`", self.show(&ty));
             self.error(object.span, message);
+            changes.iter().for_each(|(_, value)| drop(self.expr(value, None)));
+            return ty;
         }
-        for (i, (name, value)) in changes.iter().enumerate() {
-            let Some(fields) = &fields else {
-                self.expr(value, None);
-                continue;
-            };
-            if changes[..i].iter().any(|(n, _)| n.text == name.text) {
-                self.error(name.span, format!("`{}` is given twice", name.text));
+        fn text(path: &[Name]) -> Vec<&str> {
+            path.iter().map(|n| n.text.as_str()).collect()
+        }
+        for (i, (path, value)) in changes.iter().enumerate() {
+            let (this, last) = (text(path), &path[path.len() - 1]);
+            if let Some((other, _)) = changes[..i].iter().find(|(p, _)| text(p).starts_with(&this) || this.starts_with(&text(p))) {
+                let message = if other.len() == path.len() { format!("`{}` is given twice", this.join(".")) } else { format!("`{}` and `{}` are both given", text(other).join("."), this.join(".")) };
+                self.error(last.span, message);
             }
-            match fields.iter().find(|f| f.name == name.text) {
-                Some(field) => self.check(value, &field.ty.clone()),
-                None => {
-                    self.expr(value, None);
-                    self.no_member(&ty, name);
-                }
+            match self.field_at(&ty, path) {
+                Some(field) => self.check(value, &field),
+                None => drop(self.expr(value, None)),
             }
         }
         ty
+    }
+
+    /// The type of a field inside `data` inside `data`.
+    fn field_at(&mut self, ty: &Ty, path: &[Name]) -> Option<Ty> {
+        let mut ty = ty.clone();
+        for (i, name) in path.iter().enumerate() {
+            if ty.is_unknown() {
+                return None;
+            }
+            let Some(fields) = self.data_fields(&ty) else {
+                let help = if ty.is_optional() { "it may be `none`; check it first" } else { "only a field of `data` can be changed in a copy" };
+                self.error_help(path[i - 1].span, format!("`{}` is `{}`, so `with` cannot change a part of it", path[i - 1].text, self.show(&ty)), help);
+                return None;
+            };
+            match fields.into_iter().find(|f| f.name == name.text) {
+                Some(field) => ty = field.ty,
+                None => {
+                    self.no_member(&ty, name);
+                    return None;
+                }
+            }
+        }
+        Some(ty)
     }
 
     fn closure(&mut self, params: &[Name], written: &[Type], body: &Body_, expected: Option<&Ty>, span: Span) -> Ty {

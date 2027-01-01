@@ -98,7 +98,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
                 Err(Stop::Fail(error) | Stop::Leave(error, _)) => Parcel::pack(&error).map_or_else(lost, |e| Outcome::Failed(e, span)),
                 Err(Stop::Crash(diag)) => Outcome::Crashed(diag),
-                Err(Stop::Cancel | Stop::Return(_) | Stop::Break | Stop::Continue) => Outcome::Cancelled,
+                Err(Stop::Cancel | Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue) => Outcome::Cancelled,
             };
             // Saves the stores that the task opened.
             match machine.finish(None) {

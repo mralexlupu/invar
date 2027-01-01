@@ -653,6 +653,28 @@ fn iterates_are_used_up() {
     ]);
 }
 
+#[test]
+fn nested_with_and_memo() {
+    let start = "data City(String name)\ndata Address(City city, City? old)\ndata Person(String name, Address address)\n";
+    for (bad, expected) in [
+        ("Person f(Person p) => p with { address.city.nam: \"a\" }", "`City` has no `nam`"),
+        ("Person f(Person p) => p with { address.city.name: 1 }", "expected `String`"),
+        ("Person f(Person p) => p with { address.old.name: \"a\" }", "it may be `none`"),
+        ("Person f(Person p) => p with { name.length: 1 }", "cannot change a part of it"),
+        ("Person f(Person p) => p with { address.city.name: \"a\", address.city.name: \"b\" }", "`address.city.name` is given twice"),
+        ("Person f(Person p, Address a) => p with { address: a, address.city.name: \"b\" }", "`address` and `address.city.name` are both given"),
+        ("memo Int f(Int x) {\n print(\"\")\n return x\n}", "`f` must be pure"),
+        ("memo Int f(Float _x) => 1", "`_x` is `Float`, which cannot be a key"),
+        ("entity E(Int n)\nmemo Int f(E e) => e.n", "`e` is or holds an entity"),
+        ("entity E(Int n)\ndata D(E e)\nmemo Int f(D[] d) => d.length", "`d` is or holds an entity"),
+        ("entity E(Int n) {\n memo Int f(Int x) => x + n\n}", "the value that this belongs to"),
+    ] {
+        rejects(&[(&format!("{start}{bad}"), expected)]);
+    }
+    let (_, errors) = invar::parse("memo(most: 0) Int f(Int x) => x");
+    assert!(errors[0].message.contains("at least 1"), "{errors:?}");
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

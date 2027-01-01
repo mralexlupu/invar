@@ -133,6 +133,8 @@ pub enum ChangeKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub pure: bool,
+    /// For `memo`: how many results are remembered.
+    pub memo: Option<usize>,
     /// Attributes such as `@blocking`.
     pub attributes: Vec<Name>,
     pub result: ResultType,
@@ -293,7 +295,8 @@ pub enum ExprKind {
     Member { object: Box<Expr>, name: Name, optional: bool },
     Index { object: Box<Expr>, index: Box<Expr> },
     Call { function: Box<Expr>, types: Vec<Type>, args: Vec<Arg> },
-    With { object: Box<Expr>, fields: Vec<(Name, Expr)> },
+    /// Each field can be inside another one, as in `person with { address.city: "Cluj" }`.
+    With { object: Box<Expr>, fields: Vec<(Vec<Name>, Expr)> },
     /// `a..<b` or `a..=b`. Only inside `[ ]` can one end be missing.
     Range { start: Option<Box<Expr>>, end: Option<Box<Expr>>, inclusive: bool },
     Unary { op: UnaryOp, value: Box<Expr> },

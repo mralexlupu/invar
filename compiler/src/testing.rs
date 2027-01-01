@@ -50,7 +50,7 @@ pub(crate) fn problem<'a>(machine: &Machine<'a, '_>, stop: Stop<'a>, whose: &str
         Stop::Crash(diag) => Some(*diag),
         Stop::Leave(error, span) => Some(Diag::new(span, format!("{whose} failed with {}", machine.show(&error)))),
         Stop::Fail(error) => Some(Diag::new(Span::default(), format!("{whose} failed with {}", machine.show(&error)))),
-        Stop::Return(_) | Stop::Break | Stop::Continue | Stop::Cancel => None,
+        Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue | Stop::Cancel => None,
     }
 }
 

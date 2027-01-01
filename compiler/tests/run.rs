@@ -509,6 +509,53 @@ fn lazy_sequences() {
 }
 
 #[test]
+fn calls_at_the_end_need_no_stack() {
+    let many = "50000";
+    for (code, expected) in [
+        ("Int sum(Int n, Int total) => if n == 0 { total } else { sum(n - 1, total + n) }\nprint(\"{sum(MANY, 0)}\")", "1250025000"),
+        ("Int down(Int n) {\n    if n == 0 { return 7 }\n    while true { return down(n - 1) }\n}\nprint(\"{down(MANY)}\")", "7"),
+        ("Int down(Int n) => match n {\n    0 => 8\n    _ => down(n: n - 1)\n}\nprint(\"{down(MANY)}\")", "8"),
+        ("data Bad(Int n)\nInt down(Int n) fails Bad {\n    if n == 0 { fail Bad(9) }\n    return try down(n - 1)\n}\nprint(\"{down(MANY) catch e { e.n }}\")", "9"),
+        ("void down(Int n) {\n    if n == 0 {\n        print(\"done\")\n    } else {\n        down(n - 1)\n    }\n}\ndown(MANY)", "done"),
+        ("data C(Int by) {\n    Int down(Int n) => if n <= 0 { by } else { down(n - by) }\n}\nprint(\"{C(1).down(MANY)}\")", "1"),
+        ("Int down(Int n, Int step = 1) => if n <= 0 { n } else { down(n - step) }\nprint(\"{down(MANY)}\")", "0"),
+    ] {
+        prints(&[(&code.replace("MANY", many), expected)]);
+    }
+    stops(&[(&"Int sum(Int n) => if n == 0 { 0 } else { n + sum(n - 1) }\nprint(\"{sum(MANY)}\")".replace("MANY", many), "call each other too deeply")]);
+    prints(&[
+        // Each round has values of its own.
+        ("(() => Int)[] all(Int n, (() => Int)[] out) => if n == 0 { out } else { all(n - 1, out + [() => n]) }\nprint(\"{all(3, []).map(f => f())}\")", "[3, 2, 1]"),
+        // Something is left to do after these calls, so they are ordinary ones.
+        ("void down(Int n) {\n    defer print(\"{n}\")\n    if n == 0 { return }\n    down(n - 1)\n}\ndown(2)", "0\n1\n2"),
+        ("data Bad()\nInt f(Int n) fails Bad {\n    if n == 0 { fail Bad() }\n    return f(n - 1) catch n * 10\n}\nprint(\"{f(2) catch 0}\")", "10"),
+        ("Int fact(Int n) => if n < 2 { 1 } else { n * fact(n - 1) }\nprint(\"{fact(5)}\")", "120"),
+    ]);
+}
+
+#[test]
+fn memo_functions_remember() {
+    prints(&[
+        // Without remembering, this would take longer than anyone can wait.
+        ("memo Int paths(Int x, Int y) => if x == 0 or y == 0 { 1 } else { paths(x - 1, y) + paths(x, y - 1) }\nprint(\"{paths(16, 16)} {paths(30, 30)}\")", "601080390 118264581564861424"),
+        ("memo(most: 2) Int twice(Int x) => x * 2\nprint(\"{[1, 2, 3, 1, 1].map(twice)}\")", "[2, 4, 6, 2, 2]"),
+        ("data Bad(Int n)\nmemo Int f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{f(5) catch 0} {f(5) catch 1} {f(1) catch 2}\")", "0 1 1"),
+        ("data Grid(Int size) {\n    memo Int ways(Int n) => if n < 2 { size } else { ways(n - 1) + ways(n - 2) }\n}\nprint(\"{Grid(1).ways(80)} {Grid(2).ways(3)}\")", "37889062373143906 6"),
+        ("Int memo = 5\nmemo += 1\nprint(\"{memo}\")", "6"),
+        ("void memo(Int most) { print(\"{most}\") }\nmemo(most: 3)\nmemo(4)", "3\n4"),
+    ]);
+}
+
+#[test]
+fn with_reaches_inside() {
+    prints(&[
+        ("data City(String name, Int code)\ndata Address(City city, String street)\ndata Person(String name, Address address)\n\
+          Person! a = Person(\"Ann\", Address(City(\"Oslo\", 1), \"Main\"))\nPerson! b = a with { address.city.name: \"Cluj\", address.street: \"Long\", name: \"Bo\" }\nprint(\"{b}\")\nprint(\"{a.address.city.name}\")",
+         "Person(name: \"Bo\", address: Address(city: City(name: \"Cluj\", code: 1), street: \"Long\"))\nOslo"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

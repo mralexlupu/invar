@@ -52,6 +52,8 @@ pub(crate) enum Stop<'a> {
     Fail(Value<'a>),
     /// `try` or `fail` is leaving the function with an error.
     Leave(Value<'a>, Span),
+    /// The function ends by calling itself, with these values.
+    Again(Vec<Value<'a>>),
     /// A bug in the program. Nothing catches it.
     Crash(Box<Diag>),
     /// The task was cancelled. Nothing catches it, but `defer` still runs.
@@ -149,6 +151,8 @@ pub(crate) struct Machine<'a, 'o> {
     attached: HashMap<&'a Ty, HashMap<&'a str, Attachment<'a>>>,
     /// For each function of a trait, the types that have it.
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
+    /// The results of each `memo` function.
+    memos: HashMap<usize, Memo<'a>>,
     /// The `compare` of each type that writes its own.
     pub orders: HashMap<usize, usize>,
     stores: Vec<Weak<Entity<'a>>>,
@@ -205,6 +209,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             constants: program.constants.iter().map(|value| Constant::Waiting(value)).collect(),
             attached: HashMap::new(),
             implementations: HashMap::new(),
+            memos: HashMap::new(),
             orders: HashMap::new(),
             stores: Vec::new(),
             entities: Herd::new(),
@@ -752,11 +757,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             ExprKind::With { object, fields } => {
                 let Value::Data(id, mut values) = self.expr(object, env)? else { return unsupported(span, "this `with`") };
-                for (name, value) in fields {
+                for (path, value) in fields {
                     let value = self.expr(value, env)?;
-                    if let Some(field) = self.data_field(id, &name.text) {
-                        Arc::make_mut(&mut values)[field] = value;
-                    }
+                    self.set_field(id, &mut values, path, value, span)?;
                 }
                 Value::Data(id, values)
             }
@@ -989,6 +992,18 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     // ------------------------------------------------------------ Members
+
+    /// Changes a field of a `data` value, or one inside it.
+    fn set_field(&self, id: usize, values: &mut Arc<Parts<'a>>, path: &[Name], value: Value<'a>, span: Span) -> Eval<'a, ()> {
+        let Some(field) = self.data_field(id, &path[0].text) else { return unsupported(span, "this `with`") };
+        let place = &mut Arc::make_mut(values)[field];
+        match (&path[1..], place) {
+            ([], place) => *place = value,
+            (rest, Value::Data(id, values)) => self.set_field(*id, values, rest, value, span)?,
+            _ => return unsupported(span, "this `with`"),
+        }
+        Ok(())
+    }
 
     fn data_field(&self, id: usize, name: &str) -> Option<usize> {
         match &self.program.types[id].kind {
@@ -1374,6 +1389,19 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn call(&mut self, function: &'a Expr, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        if self.program.tails.contains(&span) {
+            let id = match self.program.globals.get(&function.span) {
+                Some(Global::Function(id)) => Some(*id),
+                _ => match (&env.this, &function.kind) {
+                    (Some(this), ExprKind::Name(name)) => self.target(this, name, function.span)?.map(|(id, _)| id),
+                    _ => None,
+                },
+            };
+            if let Some(id) = id {
+                let this = env.this.clone();
+                return Err(Stop::Again(self.call_args(id, this.as_ref(), None, args, env)?));
+            }
+        }
         match &function.kind {
             ExprKind::Variant(name) => return self.variant(function.span, name, args, env).map(Some),
             ExprKind::Name(name) if local(env, name).is_none() => {
@@ -1580,12 +1608,34 @@ impl<'a, 'o> Machine<'a, 'o> {
             return unsupported(span, "this function");
         };
         let mut env = Env { vars: Vec::with_capacity(args.len() + 4), this };
+        let key = info.decl.memo.map(|most| (most, Value::Tuple(parts(env.this.iter().chain(&args).cloned().collect()))));
+        if let Some((_, key)) = &key
+            && let Some(found) = self.memos.entry(id).or_default().found.get(key)
+        {
+            return Ok(found.clone());
+        }
         for (param, value) in info.decl.params.iter().zip(args) {
             bind(&mut env, &param.name.text, value);
         }
-        match info.action {
-            Some((when, _)) => self.action(&info.decl.name.text, when, body, &mut env),
-            None => self.body(body, &mut env),
+        if let Some((when, _)) = info.action {
+            return self.action(&info.decl.name.text, when, body, &mut env);
+        }
+        loop {
+            match self.body(body, &mut env) {
+                Err(Stop::Again(args)) => {
+                    self.go_on()?;
+                    // New places for the values, because a closure may still have the old ones.
+                    env.vars.clear();
+                    for (param, value) in info.decl.params.iter().zip(args) {
+                        bind(&mut env, &param.name.text, value);
+                    }
+                }
+                Ok(value) if let Some((most, key)) = key => {
+                    self.memos.entry(id).or_default().add(key, value.clone(), most);
+                    return Ok(value);
+                }
+                result => return result,
+            }
         }
     }
 
@@ -1990,6 +2040,27 @@ impl<'a, 'o> Machine<'a, 'o> {
             holder.fields.borrow_mut()[field] = value;
         }
         Ok(())
+    }
+}
+
+/// What a `memo` function gave before, by its values.
+#[derive(Default)]
+struct Memo<'a> {
+    found: HashMap<Value<'a>, Value<'a>>,
+    /// The oldest first.
+    order: std::collections::VecDeque<Value<'a>>,
+}
+
+impl<'a> Memo<'a> {
+    fn add(&mut self, key: Value<'a>, value: Value<'a>, most: usize) {
+        if self.order.len() >= most
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.found.remove(&oldest);
+        }
+        if self.found.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        }
     }
 }
 
