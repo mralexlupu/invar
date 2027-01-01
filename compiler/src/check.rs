@@ -24,10 +24,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Real parts of the language or library that the checker does not know yet.
+/// The errors of the library. They are the first types, and the ones below follow.
+const ERRORS: &[&str] = &["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "TimedOut", "UiError"];
 /// The places in the list of types of `Order` and `Combine`, after the built-in errors.
-pub(crate) const ORDER: usize = 6;
-const COMBINE: usize = 7;
-pub(crate) const RESULT: usize = 8;
+pub(crate) const ORDER: usize = ERRORS.len();
+const COMBINE: usize = ORDER + 1;
+pub(crate) const RESULT: usize = ORDER + 2;
 
 /// Built-in types whose names a program can use for its own.
 const COMMON_NAMES: [(&str, usize); 2] = [("Order", ORDER), ("Result", RESULT)];
@@ -515,10 +517,10 @@ impl<'a> Checker<'a> {
             saved_names: HashMap::new(),
             body: Body::default(),
         };
-        for name in ["IoError", "JsonError", "NotAllowed", "RuleBroken", "StillReferenced", "TimedOut", "UiError"] {
+        for name in ERRORS {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
-            checker.types.push(TypeInfo { name: name.into(), version: None, generics: Vec::new(), module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
-            checker.names.types.insert(name.into(), Some(checker.types.len() - 1));
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics: Vec::new(), module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
+            checker.names.types.insert((*name).into(), Some(checker.types.len() - 1));
         }
         let variants = ["Less", "Equal", "Greater"].map(|n| (n.to_string(), Vec::new())).to_vec();
         let combine = prelude().items.iter().find_map(|item| match &item.kind {
