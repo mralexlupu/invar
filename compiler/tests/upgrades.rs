@@ -397,3 +397,97 @@ fn versions_released_before_decimal_still_count() {
     assert!(versions.contains("A.n: Money"), "{versions}");
     assert_eq!(errors(&source, &versions), Vec::<String>::new());
 }
+
+const GENERIC_1: &str = "
+data Page<T>(T[] items, Int total)
+data Tag(String name)
+entity Book(String title)
+entity Pick<T>(T what, Page<Int> seen, Page<Tag> tags) {
+    rule \"any\": seen.total >= 0
+}
+store S {
+    table Book books
+    table Pick<Book> picks
+    table Pick<Int> numbers
+    action make() {
+        var! b = books.add(Book(\"b\"))
+        _ = picks.add(Pick(b, Page([1, 2], total: 0), Page([Tag(\"x\")], total: 7)))
+        _ = numbers.add(Pick(5, Page([3], total: 0), Page([], total: 8)))
+    }
+}
+S! s = try S.open(\"FILE\")
+try s.make()
+";
+
+// `Page<Int>` and `Page<Tag>` change in different ways, though the type itself stays the same.
+const GENERIC_2: &str = "
+data Page<T>(T[] items, Int total)
+data Tag(String name, Int size)
+entity Book(String title)
+entity Pick<T>(T item, Page<Int> seen, Page<Tag> tags) {
+    rule \"any\": seen.total >= 0
+}
+store S version 2 {
+    upgrade 2 {
+        rename Pick<Book>.what to item
+        rename Pick<Int>.what to item
+        Page<Int>.total = old => old.items.length
+        Tag.size = old => old.name.length + 1
+    }
+    table Book books
+    table Pick<Book> picks
+    table Pick<Int> numbers
+}
+S! s = try S.open(\"FILE\")
+print(\"{s.picks.map(p => (p.item.title, p.seen, p.tags))} {s.numbers.map(p => (p.item, p.seen, p.tags))}\")
+";
+
+const GENERIC_3: &str = "
+data Sheet<T>(T[] items, Int total, String note = \"n\")
+data Tag(String name, Int size)
+entity Tome(String title)
+entity Pick<T>(T item, Sheet<Int> seen, Sheet<Tag> tags) {
+    rule \"any\": seen.total >= 0
+}
+store S version 3 {
+    upgrade 2 {
+        rename Pick<Book>.what to item
+        rename Pick<Int>.what to item
+        Page<Int>.total = old => old.items.length
+        Tag.size = old => old.name.length + 1
+    }
+    upgrade 3 {
+        rename Book to Tome
+        rename Page<Int> to Sheet<Int>
+        rename Page<Tag> to Sheet<Tag>
+        Sheet<Tag> = old => Sheet(old.items, total: old.total + 1, note: \"t\")
+    }
+    table Tome books
+    table Pick<Tome> picks
+    table Pick<Int> numbers
+}
+S! s = try S.open(\"FILE\")
+print(\"{s.picks.map(p => (p.item.title, p.seen, p.tags))} {s.numbers.map(p => (p.item, p.seen, p.tags))}\")
+";
+
+#[test]
+fn types_with_type_parameters_are_upgraded() {
+    upgrades("generic2", &[GENERIC_1, GENERIC_2], "[(\"b\", Page(items: [1, 2], total: 2), Page(items: [Tag(name: \"x\", size: 2)], total: 7))] [(5, Page(items: [3], total: 1), Page(items: [], total: 8))]");
+    upgrades(
+        "generic3",
+        &[GENERIC_1, GENERIC_2, GENERIC_3],
+        "[(\"b\", Sheet(items: [1, 2], total: 2, note: \"n\"), Sheet(items: [Tag(name: \"x\", size: 2)], total: 8, note: \"t\"))] [(5, Sheet(items: [3], total: 1, note: \"n\"), Sheet(items: [], total: 9, note: \"t\"))]",
+    );
+    let one = release(GENERIC_1, "");
+    assert!(one.contains("entity Pick<Book>") && one.contains("  Pick<Int>.what: Int") && one.contains("  rule Pick<Int>: seen.total >= 0"), "{one}");
+    for (from, to, expected) in [
+        ("        rename Pick<Int>.what to item\n", "", "the field `Pick<Int>.what` of version 1 is gone"),
+        ("Pick<Int>.what", "Pick<Float>.what", "version 1 has no `Pick<Float>.what`"),
+        ("Pick<Int>.what", "Pick.what", "version 1 has no `Pick.what`"),
+        ("        Tag.size = old => old.name.length + 1\n", "", "`Tag.size` is new in version 2"),
+        ("    table Pick<Int> numbers\n", "", "the entity `Pick<Int>` of version 1 is gone"),
+    ] {
+        let source = GENERIC_2.replace(from, to).replace(" {s.numbers.map(p => (p.item, p.seen, p.tags))}", "");
+        assert!(errors(&source, &one).iter().any(|e| e.contains(expected)), "{expected}\n{:#?}", errors(&source, &one));
+    }
+}

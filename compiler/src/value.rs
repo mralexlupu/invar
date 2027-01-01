@@ -270,6 +270,8 @@ pub(crate) struct Entity<'a> {
     pub removed: Cell<bool>,
     /// The address of the store whose table holds it, or 0.
     pub owner: Cell<usize>,
+    /// Which of that store's tables it is in, counted from 1. It is 0 for the store itself.
+    pub place: Cell<usize>,
 }
 
 impl Entity<'_> {

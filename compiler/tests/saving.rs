@@ -377,3 +377,60 @@ fn the_staff_sample_runs() {
     prints(&hire, &file, "Design: 3000.00");
     prints(&source, &file, "Design: 3000.00");
 }
+
+#[test]
+fn types_with_type_parameters_are_saved() {
+    let file = Temp::new("generic");
+    let source = r#"
+data Page<T>(T[] items, Int total = 3)
+enum Tree<T: Ord> {
+    Leaf
+    Node(Tree<T> left, T value, Tree<T> right)
+}
+data Pair<A, B>(A a, B b)
+entity Book(String title)
+entity Pick<T>(T what, Id<Pick<T>>? twin = none) {
+    Page<T> page = Page([])
+    T? spare
+    Int count = 1
+    rule "counts": count > 0
+    action again() { count += 1 }
+    action turn(T item) { page = Page([item], total: count) }
+}
+store S {
+    table Book books
+    table Pick<Book> picks
+    table Pick<Int> numbers
+    table Pick<Pair<Int, String>> pairs
+    Tree<Int> tree = .Leaf
+    Map<String, Page<Book>> pages
+    action fill() {
+        var! a = books.add(Book("a"))
+        var! b = books.add(Book("b"))
+        var! first = picks.add(Pick(a))
+        var! second = picks.add(Pick(b, twin: first.id))
+        try second.turn(a)
+        for n in 1..=3 { _ = numbers.add(Pick(n)) }
+        _ = pairs.add(Pick(Pair(1, "x")))
+        tree = .Node(.Leaf, 5, .Leaf)
+        pages["p"] = Page([a, b])
+    }
+    action change() {
+        try numbers.remove(numbers.first ?? return)
+        for p in picks { try p.again() }
+        for n in numbers { try n.turn(n.what * 10) }
+    }
+}
+S! s = try S.open("FILE")
+if s.books.is_empty() { try s.fill() } else { try s.change() }
+print("{s.picks.map(p => "{p.what.title}{p.count}{p.page.items.map(b => b.title)}{p.page.total}")} {s.picks[1].twin == s.picks[0].id}")
+print("{s.numbers.map(n => (n.what, n.page))} {s.pairs.map(p => p.what.b)} {s.tree} {s.pages["p"]?.items.map(b => b.title)}")
+"#;
+    prints(source, &file, "[\"a1[]3\", \"b1[\\\"a\\\"]1\"] true\n[(1, Page(items: [], total: 3)), (2, Page(items: [], total: 3)), (3, Page(items: [], total: 3))] [\"x\"] Node(Leaf, 5, Leaf) [\"a\", \"b\"]");
+    prints(source, &file, "[\"a2[]3\", \"b2[\\\"a\\\"]1\"] true\n[(2, Page(items: [20], total: 1)), (3, Page(items: [30], total: 1))] [\"x\"] Node(Leaf, 5, Leaf) [\"a\", \"b\"]");
+    let (out, problem) = run(source, &file);
+    assert_eq!(problem, None);
+    assert!(out.contains("[(3, Page(items: [30], total: 1))]"), "{out}");
+    // Without a version, a change that would lose data is refused and names the type in full.
+    fails(&source.replace("Int count = 1", "Int amount = 1").replace("count", "amount"), &file, "`Pick<Book>.count`");
+}

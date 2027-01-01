@@ -25,7 +25,7 @@ impl<'a> Machine<'a, '_> {
         }
         let mut rows = Rows::new();
         for step in &upgrades.steps[done].entities {
-            let table: Table = stores::table_of(program, step.ty);
+            let table: Table = stores::table_of(program, &Ty::Named(step.ty));
             rows.insert(table.name.clone(), file.rows(&table).map_err(|p| self.open_problem(path, &p))?);
         }
         for step in &upgrades.steps[done..] {
@@ -49,6 +49,7 @@ impl<'a> Machine<'a, '_> {
                     stored: true.into(),
                     removed: false.into(),
                     owner: 0.into(),
+                    place: 0.into(),
                 });
                 links.insert((entity_step.ty, id), entity.clone());
                 entities.push((entity, cells));
@@ -56,7 +57,7 @@ impl<'a> Machine<'a, '_> {
             all.push((entity_step, entities));
         }
         for (entity, cells) in all.iter_mut().flat_map(|(_, entities)| entities) {
-            let fields = self.read_row(entity, std::mem::take(cells), &links, span)?;
+            let fields = self.read_row(entity, &Ty::Named(entity.ty), std::mem::take(cells), &links, span)?;
             let fields = fields.map_err(|p| self.open_problem(path, &format!("it is damaged: {p}")))?;
             *entity.fields.borrow_mut() = Parts::from(fields);
         }

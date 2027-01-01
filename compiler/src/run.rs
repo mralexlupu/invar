@@ -1631,6 +1631,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             stored: info.is_store.into(),
             removed: false.into(),
             owner: 0.into(),
+            place: 0.into(),
         });
         if info.is_store {
             entity.owner.set(key(&entity));
@@ -1850,6 +1851,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Arc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
             item.stored.set(true);
             item.owner.set(key(&store));
+            item.place.set(table + 1);
             self.log.push(Change::Added(store.clone(), table, item.clone()));
             return Ok(value);
         }
