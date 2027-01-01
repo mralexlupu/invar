@@ -15,6 +15,16 @@ The name is a working name until a trademark check is done. So far a parser, mos
 
 ## 1. Files and names
 - Source is UTF-8. A file is a module. Items are private unless marked `pub`.
+- `pub { ... }` makes every declaration in it `pub`. Use it for several in a row. The block is not a scope: its names are
+  visible in the whole file, as if each had `pub` before it. It cannot contain imports, statements or another `pub`.
+
+```
+pub {
+    enum Shelf { Novels, Other }
+    data Place(Shelf shelf, Int row)
+    Bool is_near(Place place) => place.row < 3
+}
+```
 - The entry file may contain statements, which run from top to bottom. Their names are not visible inside
   functions. Other files contain only declarations.
 - `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.

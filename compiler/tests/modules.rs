@@ -229,6 +229,25 @@ fn mistakes_with_imports_are_explained() {
 }
 
 #[test]
+fn a_pub_block_makes_everything_in_it_pub() {
+    let m = "pub { }\npub {\n    const Int LIMIT = helper(4)\n    enum Shape { Dot, Line(Int n) }\n\n    data Box(Shape shape) {\n        Int size() => LIMIT\n    }\n    Int twice(Int n) {\n        return helper(n)\n    }\n    extern \"C\" {\n        data Pair(Int32 a, Int32 b)\n        Int32 abs(Int32 n)\n    }\n}\nInt helper(Int n) => n * 2\npub Int old(Box b) => b.size() + twice(1)";
+    let app = "import m\nBox b = Box(.Dot)\nPair p = Pair(1, 2)\nprint(\"{b.size()} {twice(3)} {m.old(b)} {LIMIT} {p.b} {unsafe { abs(-5) }}\")";
+    prints(&[("app.invar", app), ("m.invar", m)], "8 6 10 8 2 5");
+    let import = "import m\nprint(\"{f()}\")";
+    rejects(&[
+        (&[("app.invar", "import m\nprint(\"{g()}\")"), ("m.invar", "pub {\n    Int f() => 1\n}\nInt g() => 2")], "`g` is private to `m`"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    pub Int f() => 1\n}")], "m.invar:2: everything in this block is already `pub` | remove"),
+        (&[("app.invar", "import m"), ("m.invar", "pub {\n    pub {\n        Int f() => 1\n    }\n}")], "m.invar:2: everything in this block is already `pub`"),
+        (&[("app.invar", "import m"), ("m.invar", "pub {\n    import n\n}"), ("n.invar", "")], "m.invar:2: an import cannot be `pub`"),
+        (&[("app.invar", "pub {\n    print(\"x\")\n}")], "app.invar:2: expected a declaration after `pub`"),
+        (&[("app.invar", "import m"), ("m.invar", "pub {\n    Int f() => 1")], "m.invar:1: this `{` is never closed"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    Int f() => 1\n} Int g() => 2")], "m.invar:3: expected a new line"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    Int g( => 1\n    Int f() => 1\n}")], "m.invar:2: "),
+        (&[("app.invar", import), ("m.invar", "data Hidden(Int n)\npub {\n    Int f(Int n = 1) => n\n    Int g(Hidden h) => h.n\n}")], "m.invar:4: `g` is `pub`, but `Hidden` in it is not"),
+    ]);
+}
+
+#[test]
 fn views_work_across_files() {
     let app = "import m\nentity Screen(Int n) {\n    view { Column {\n        m.card(n)\n        card(2)\n    } }\n}\nvar! s = Screen(1)\nui.run(\"t\", s) catch _e { print(\"no window\") }";
     let files = [("app.invar", app), ("m.invar", "pub view card(Int n) {\n    Text(double(n))\n    inner()\n}\nview inner() { Text(\"in\") }\nString double(Int n) => \"{n * 2}\"")];
