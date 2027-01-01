@@ -1434,6 +1434,13 @@ impl<'a> Checker<'a> {
             Some(a.clone())
         } else if *a == Ty::None || *b == Ty::None {
             Some(if *a == Ty::None { b.clone() } else { a.clone() }.optional())
+        } else if let (Ty::Func { sendable: sa, params: pa, result: ra, fails: fa }, Ty::Func { sendable: sb, params: pb, result: rb, fails: fb }) = (a, b)
+            && pa == pb
+        {
+            // Functions that differ in their errors, as in a list of them.
+            let more = fb.iter().filter(|f| !fa.contains(f));
+            let fails = fa.iter().chain(more).cloned().collect();
+            Some(Ty::Func { sendable: *sa && *sb, params: pa.clone(), result: Box::new(self.join(ra, rb)?), fails })
         } else {
             None
         }

@@ -675,3 +675,14 @@ fn generated_inputs_find_the_simplest_failure() {
     assert!(results[4].contains("too large") && results[4].contains("x = 9223372036854775807"), "{}", results[4]);
     assert_eq!(results[5], "ok");
 }
+
+#[test]
+fn a_list_can_hold_functions_with_different_errors() {
+    let shared = "data Bad(Int n)\ndata Worse(String why)\n\
+        Int load(Int n) fails Bad { if n > 2 { fail Bad(n) }\n return n }\n\
+        Int parse(Int n) fails Worse { if n == 2 { fail Worse(\"two\") }\n return n }\n\
+        T pick<T, E>((() => T fails E)[] works, Int i) fails E => try works[i]()\n\
+        for i in [0, 1, 2] {\n var! n = pick([() => try load(3), () => try parse(2), () => 7], i) catch e {\n\
+        match e {\n Bad b => b.n * 10\n Worse w => w.why.length\n }\n }\n print(\"{n}\")\n}";
+    prints(&[(shared, "30\n3\n7")]);
+}
