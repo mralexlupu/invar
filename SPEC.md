@@ -1049,48 +1049,68 @@ sign = "signtool sign /fd SHA256 /a {file}"
 6. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
-Desktop, web, cloud and mobile are all targets. How the last three work is not decided. Each question has a proposal.
+Decided: desktop, web, cloud and mobile are all targets, programs are compiled and not interpreted, web apps also work offline,
+and a service can have millions of users. How to get there is open. Each question has a proposal.
+
+### What does the compiler produce?
+- **Proposal:** machine code for desktop, servers and phones, and WebAssembly for browsers, from one intermediate form.
+- The compiler knows which functions can suspend (section 8). It turns those into steps that can stop and go on, so tasks need
+  no stacks of their own, which WebAssembly does not offer in every browser.
+- The runtime library is compiled for each target. In a browser it cannot call C libraries, and it needs another place to
+  save stores than a file on disk.
+- The interpreter can stay for `invar test`, and to check that compiled programs give the same results.
 
 ### Where does a web app run?
-- **Proposal:** on the server. The browser shows the screen and sends back what the user does. The interpreter already
-  passes screens and events to the window as plain data, so a browser can become another way to show them.
-- Rules and actions then run where a visitor cannot change them, and web and cloud are one piece of work.
-- The cost: it needs a connection, and every click travels to the server. Running in the browser itself would work offline,
-  but the interpreter needs threads and switches stacks, and both would have to be replaced there.
+- **Proposal:** in the browser, like a mobile app on a phone. Both have their own copy of the stores they use, so they
+  open and work without a connection.
 - The browser shows real HTML widgets, not a drawing, so that its screen readers and input methods work.
 
-### How do several users share a store?
-- **Proposal:** every visitor gets an own window entity, in the domain of the store: `web.serve(user => Screen(books, user))`.
-  Views and actions keep working as they are, and actions of different users never run at the same time.
-- The cost: one process, and mostly one processor core, serves each store. Together with the size limit in section 6, this
-  suits the app of a business, not a service for millions of people.
-- Today an action can be lost in a power cut after the user saw it succeed. A server should show success only once the
-  action is on disk.
+### How do copies of a store stay the same?
+- **Proposal:** the server has the store that counts. A device runs an action on its copy at once and keeps the call in a
+  queue. When there is a connection, the server runs the same calls in the order they arrive and sends back the changes.
+- This works because an action cannot do input or output, read the clock or suspend, and is undone as a whole. So it can
+  run again elsewhere. Devices send calls and not changed fields, so every `when` and `rule` is checked on the server.
+- If the server refuses a call, because someone else was first, the device undoes it and tells the user. Until the server
+  has answered, an action is provisional, and a view must be able to show that.
+- A second run can give another result. An invoice issued offline may get another number, so numbers that leave the app,
+  as on paper, must wait for the server.
+- Entities made offline need an `id` that the server replaces or accepts.
+- The server cannot trust the arguments of a call, such as today's date.
+- A device can return after weeks with an older version of the program and a full queue. The server must still know that
+  version's actions, or refuse them and say so.
+
+### How does a service grow to millions of users?
+- **Proposal:** many small stores and not one large one, such as one for each company, family or user. The limit in section 6
+  applies to each. A server loads a store when someone uses it, and stores are spread over many servers.
+- Each store is a domain on one server at a time, so its actions still run one by one and its rules still hold.
+- The cost: no link, rule or action reaches across stores. What concerns several of them, such as a message to another
+  company, is sent and arrives later. An app where everybody shares the same data, such as a public marketplace, has to be
+  divided up, and searching all of it needs something else.
+- Today an action can be lost in a power cut after it succeeded. A server must answer only once the action is on disk, and
+  on more than one machine if losing a server may not lose data.
 
 ### Who is the user?
-- A server needs to know who is asking, and which data and actions they may use. `when` can refuse an action if the user is
-  passed in, but nothing limits what a view shows, and there is no way to sign in. There is no proposal yet.
+- **Proposal:** access belongs to a store. Whoever may open it gets a copy of all of it, so what some of its users must not see
+  belongs in another store. The server passes the user to each action, so that `when` can refuse it.
+- How people sign in is open.
 
 ### How do other programs call a cloud service?
-- **Proposal:** `http.serve` takes a function from a request to a reply, with `data` types as JSON. Each request is a task in
-  the domain that serves it, so it can use the store.
-
-### Where does a mobile app keep its data?
-- **Proposal:** the program runs on the phone, with its own store, and works offline. To share data, it calls a cloud service.
-- Merging changes made offline on several devices is left out at first: each device can obey every rule while the merged
-  result breaks one.
-- A phone can end an app in the background without warning, so everything queued must be saved when the app leaves the
-  screen.
+- **Proposal:** `http.serve` takes a function from a request to a reply, with `data` types as JSON.
 
 ### How does one view fit every screen?
 - **Proposal:** the same widgets everywhere, and a view can read the width of its window, as it reads `ui.today`.
 - Widgets need sizes that suit touch. Shortcuts do nothing without a keyboard. The dialogs for files need a counterpart
   on the web, where files are uploaded and downloaded, and on phones.
+- A phone or browser can end an app without warning, so everything queued must be saved when the app leaves the screen.
 
 ### What if a target lacks something?
 - **Proposal:** `invar build --target` names the target, and using something that it lacks, such as a C library that is not
   there, is a compile error and not a failure while running.
 
 ### In what order?
-- **Proposal:** web and cloud together, then Android, then iOS. Building for iOS needs a Mac, and macOS itself is not supported
-  yet (section 12).
+- **Proposal:**
+  1. Machine code for desktop.
+  2. WebAssembly, with a web app that works offline and has no server.
+  3. A server with one store, and copies that follow it.
+  4. Many stores on many servers.
+  5. Android, then iOS. Building for iOS needs a Mac, and macOS itself is not supported yet (section 12).
