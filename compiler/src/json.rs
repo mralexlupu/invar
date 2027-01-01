@@ -1,6 +1,6 @@
 //! `json.encode` and `json.decode`.
 
-use crate::check::{HASH_MAP, HASH_SET, SORTED_MAP, Program, TypeKindInfo};
+use crate::check::{BIT_SET, BI_MAP, GRID, MULTI_MAP, HASH_MAP, HASH_SET, SORTED_MAP, Program, TypeKindInfo};
 use crate::types::Ty;
 use crate::decimal::Decimal;
 use crate::value::{Entity, Table, Value, parse_date, parts, show_date, sized_range};
@@ -90,8 +90,13 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
             }
             format!("[{}]", written.join(","))
         }
-        Value::Ordered(SORTED_MAP, items) => {
-            let map = Table::of(items.iter().filter_map(|v| if let Value::Entry(e) = v { Some((**e).clone()) } else { None }));
+        Value::Ordered(GRID, items) => {
+            let rows: Result<Vec<String>, String> = crate::value::grid_rows(items).into_iter().map(|row| Ok(format!("[{}]", all(row)?))).collect();
+            format!("[{}]", rows?.join(","))
+        }
+        Value::Ordered(MULTI_MAP, items) => write(program, &items[0], stored)?,
+        Value::Ordered(kind @ (SORTED_MAP | BI_MAP), items) => {
+            let map = Table::of(crate::value::in_order(*kind, items).iter().filter_map(|v| if let Value::Entry(e) = v { Some((**e).clone()) } else { None }));
             write(program, &Value::Map(Arc::new(map)), stored)?
         }
         Value::Ordered(kind, items) => format!("[{}]", all(&crate::value::in_order(*kind, items))?),
@@ -192,9 +197,32 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             Value::set(out)
         }
         // The machine puts the elements in order afterwards, because a type can have an order of its own.
-        (Ty::Generic(id @ (HASH_MAP | SORTED_MAP), args), _) => {
+        (Ty::Generic(GRID, args), _) => {
+            let Value::List(rows) = build(program, json, &Ty::List(Box::new(Ty::List(Box::new(args[0].clone())))), links, defaults)? else { return wrong("a list of rows") };
+            let length = |row: &Value| if let Value::List(row) = row { row.len() } else { 0 };
+            let columns = rows.first().map_or(0, length);
+            if rows.iter().any(|row| length(row) != columns) {
+                return Err("the rows of a `Grid` have the same length".into());
+            }
+            let mut out = vec![Value::Int(rows.len() as i64), Value::Int(columns as i64)];
+            out.extend(rows.iter().flat_map(|row| if let Value::List(row) = row { row.to_vec() } else { Vec::new() }));
+            Value::Ordered(GRID, parts(out))
+        }
+        (Ty::Generic(MULTI_MAP, args), _) => {
+            let lists = Ty::Map(Box::new(args[0].clone()), Box::new(Ty::List(Box::new(args[1].clone()))));
+            let Value::Map(map) = build(program, json, &lists, links, defaults)? else { return wrong("an object") };
+            crate::value::stored_as(MULTI_MAP, crate::value::entries_of_lists(&map))
+        }
+        (Ty::Named(BIT_SET), _) => {
+            let Value::List(items) = build(program, json, &Ty::List(Box::new(Ty::Int)), links, defaults)? else { return wrong("a list") };
+            if items.iter().any(|v| !matches!(v, Value::Int(n) if (0..=crate::value::MOST_BITS).contains(n))) {
+                return Err(format!("a `BitSet` holds numbers from 0 to {}", crate::value::MOST_BITS));
+            }
+            crate::value::stored_as(BIT_SET, items.to_vec())
+        }
+        (Ty::Generic(id @ (HASH_MAP | SORTED_MAP | BI_MAP), args), _) => {
             match (*id, build(program, json, &Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())), links, defaults)?) {
-                (SORTED_MAP, Value::Map(map)) => Value::Ordered(SORTED_MAP, parts(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect())),
+                (kind @ (SORTED_MAP | BI_MAP), Value::Map(map)) => crate::value::stored_as(kind, map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                 (_, map) => map,
             }
         }

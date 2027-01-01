@@ -1,7 +1,7 @@
 //! Values of a running program.
 
 use crate::ast::{Body, Name};
-use crate::check::{DEQUE, HASH_MAP, HASH_SET, PRIORITY_QUEUE, SORTED_MAP, collection_name, Captures, FunctionInfo, Program, TypeKindInfo};
+use crate::check::{BAG, BIT_SET, BI_MAP, DEQUE, GRID, MULTI_MAP, HASH_MAP, HASH_SET, PRIORITY_QUEUE, SORTED_MAP, collection_name, Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
@@ -247,14 +247,149 @@ pub(crate) fn stored_as(kind: usize, mut items: Vec<Value<'_>>) -> Value<'_> {
     match kind {
         DEQUE => items.insert(0, Value::Int(0)),
         PRIORITY_QUEUE => items.reverse(),
+        MULTI_MAP | BAG | BI_MAP => {
+            let mut out = Value::Ordered(kind, compound_start(kind));
+            if let Value::Ordered(_, held) = &mut out {
+                let held = Arc::make_mut(held);
+                items.into_iter().for_each(|item| compound_add(kind, held, item, 1));
+            }
+            return out;
+        }
+        BIT_SET => {
+            let numbers = items.iter().filter_map(|v| if let Value::Int(n) = v { usize::try_from(*n).ok() } else { None });
+            return bits_value(&numbers.fold(Vec::new(), |mut bits, n| {
+                set_bit(&mut bits, n, true);
+                bits
+            }));
+        }
         _ => {}
     }
     Value::Ordered(kind, parts(items))
 }
 
+// `MultiMap` holds a map from each key to a list, and how many values there are. `Bag` holds a map from each element to how
+// often it has it, and how many there are in all. `BiMap` holds a map for each direction. `BitSet` holds its bits as `Bytes`,
+// without empty bytes at the end, so that equal sets hold the same. `Grid` holds the numbers of rows and columns, and then
+// its elements row by row.
+
+fn compound_start<'a>(kind: usize) -> Arc<Parts<'a>> {
+    let second = if kind == BI_MAP { Value::Map(Arc::default()) } else { Value::Int(0) };
+    parts(vec![Value::Map(Arc::default()), second])
+}
+
+pub(crate) fn inner_map<'v, 'a>(held: &'v [Value<'a>], i: usize) -> &'v Table<'a> {
+    match &held[i] {
+        Value::Map(map) => map,
+        _ => unreachable!("a collection that is made wrongly"),
+    }
+}
+
+fn inner_map_mut<'v, 'a>(held: &'v mut [Value<'a>], i: usize) -> &'v mut Table<'a> {
+    match &mut held[i] {
+        Value::Map(map) => Arc::make_mut(map),
+        _ => unreachable!("a collection that is made wrongly"),
+    }
+}
+
+pub(crate) fn inner_number(held: &[Value], i: usize) -> i64 {
+    if let Value::Int(n) = held[i] { n } else { 0 }
+}
+
+/// Adds an entry, or for a `Bag` an element so many times.
+pub(crate) fn compound_add<'a>(kind: usize, held: &mut Parts<'a>, item: Value<'a>, times: i64) {
+    if kind == BAG {
+        let counts = inner_map_mut(held, 0);
+        let old = if let Some(Value::Int(n)) = counts.get(&item) { *n } else { 0 };
+        let new = old.saturating_add(times).max(0);
+        if new == 0 { counts.remove(&item) } else { counts.set(item, Value::Int(new)) }
+        held[1] = Value::Int(inner_number(held, 1).saturating_add(new - old));
+        return;
+    }
+    let Value::Entry(entry) = item else { return };
+    let (key, value) = (*entry).clone();
+    if kind == BI_MAP {
+        if let Some(other) = inner_map(held, 1).get(&value).cloned().filter(|other| *other != key) {
+            compound_remove(kind, held, &other);
+        }
+        // The key keeps its place, as in a `Map`.
+        if let Some(old) = inner_map(held, 0).get(&key).cloned() {
+            inner_map_mut(held, 1).remove(&old);
+        }
+        inner_map_mut(held, 1).set(value.clone(), key.clone());
+        inner_map_mut(held, 0).set(key, value);
+        return;
+    }
+    let lists = inner_map_mut(held, 0);
+    match lists.get_mut(&key) {
+        Some(Value::List(list)) => Arc::make_mut(list).push(value),
+        _ => lists.set(key, Value::list(vec![value])),
+    }
+    held[1] = Value::Int(inner_number(held, 1) + 1);
+}
+
+/// Removes a key of a `MultiMap` or `BiMap`.
+pub(crate) fn compound_remove<'a>(kind: usize, held: &mut Parts<'a>, key: &Value<'a>) {
+    let Some(old) = inner_map(held, 0).get(key).cloned() else { return };
+    inner_map_mut(held, 0).remove(key);
+    match old {
+        Value::List(list) if kind == MULTI_MAP => held[1] = Value::Int(inner_number(held, 1) - list.len() as i64),
+        value => inner_map_mut(held, 1).remove(&value),
+    }
+}
+
+/// The largest number that a `BitSet` can hold, which then takes 128 MB.
+pub(crate) const MOST_BITS: i64 = (1 << 30) - 1;
+
+/// The entries of a `MultiMap` that is given as a map to lists.
+pub(crate) fn entries_of_lists<'a>(map: &Table<'a>) -> Vec<Value<'a>> {
+    let all = map.entries().iter().filter_map(|(k, list)| if let Value::List(list) = list { Some((k, list)) } else { None });
+    all.flat_map(|(k, list)| list.iter().map(|v| Value::Entry(Arc::new((k.clone(), v.clone()))))).collect()
+}
+
+pub(crate) fn bits_of<'v>(held: &'v [Value]) -> &'v [u8] {
+    if let Some(Value::Bytes(bits)) = held.first() { bits } else { &[] }
+}
+
+pub(crate) fn bits_value<'a>(bits: &[u8]) -> Value<'a> {
+    let end = bits.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    Value::Ordered(BIT_SET, parts(vec![Value::Bytes(bits[..end].into())]))
+}
+
+pub(crate) fn set_bit(bits: &mut Vec<u8>, n: usize, on: bool) {
+    if on && n / 8 >= bits.len() {
+        bits.resize(n / 8 + 1, 0);
+    }
+    if let Some(byte) = bits.get_mut(n / 8) {
+        if on { *byte |= 1 << (n % 8) } else { *byte &= !(1 << (n % 8)) }
+    }
+}
+
+pub(crate) fn grid_rows<'v, 'a>(held: &'v [Value<'a>]) -> Vec<&'v [Value<'a>]> {
+    let (rows, columns) = (inner_number(held, 0) as usize, inner_number(held, 1) as usize);
+    (0..rows).map(|row| &held[2 + row * columns..2 + (row + 1) * columns]).collect()
+}
+
 /// The elements of an ordered collection, from the first to the last.
 pub(crate) fn in_order<'a>(kind: usize, items: &Parts<'a>) -> Vec<Value<'a>> {
     let held = held(kind, items);
+    let entry = |k: &Value<'a>, v: &Value<'a>| Value::Entry(Arc::new((k.clone(), v.clone())));
+    match kind {
+        MULTI_MAP => {
+            let lists = inner_map(held, 0).entries().iter();
+            return lists.flat_map(|(k, all)| if let Value::List(all) = all { all.iter().map(|v| entry(k, v)).collect() } else { Vec::new() }).collect();
+        }
+        BI_MAP => return inner_map(held, 0).entries().iter().map(|(k, v)| entry(k, v)).collect(),
+        BAG => {
+            let counts = inner_map(held, 0).entries().iter();
+            return counts.flat_map(|(item, n)| std::iter::repeat_n(item.clone(), if let Value::Int(n) = n { *n as usize } else { 0 })).collect();
+        }
+        BIT_SET => {
+            let bits = bits_of(held).iter().enumerate();
+            return bits.flat_map(|(i, byte)| (0..8).filter(move |b| byte & (1 << b) != 0).map(move |b| Value::Int((i * 8 + b) as i64))).collect();
+        }
+        GRID => return held[2..].to_vec(),
+        _ => {}
+    }
     // The first element of a queue is the last one here, where it can go without moving the others.
     if kind == PRIORITY_QUEUE { held.iter().rev().cloned().collect() } else { held.to_vec() }
 }
@@ -554,7 +689,7 @@ impl<'a> Value<'a> {
             }
             // The checker lets nothing depend on what type parameters stand for while the program runs.
             (_, Ty::Param(_)) => true,
-            (Value::Ordered(kind, _), Ty::Generic(id, _)) => kind == id,
+            (Value::Ordered(kind, _), Ty::Generic(id, _) | Ty::Named(id)) => kind == id,
             (Value::Data(id, _) | Value::Enum(id, ..) | Value::Distinct(id, _), Ty::Named(ty) | Ty::Generic(ty, _)) => id == ty,
             (Value::Entity(entity), Ty::Named(ty) | Ty::Generic(ty, _)) => entity.ty == *ty,
             (Value::Id(id, _), Ty::Id(ty, _)) => id == ty,
@@ -575,7 +710,7 @@ impl<'a> Value<'a> {
             Ty::Map(..) => Value::Map(Arc::default()),
             Ty::Set(_) | Ty::Generic(HASH_SET, _) => Value::Set(Arc::default()),
             Ty::Generic(HASH_MAP, _) => Value::Map(Arc::default()),
-            Ty::Generic(id, _) if collection_name(*id).is_some() => Value::Ordered(*id, Arc::default()),
+            Ty::Generic(id, _) | Ty::Named(id) if *id != GRID && collection_name(*id).is_some() => stored_as(*id, Vec::new()),
             Ty::Optional(_) | Ty::None => Value::None,
             _ => return Option::None,
         })
@@ -621,7 +756,8 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
             let entry = |(k, v): &(Value, Value)| format!("{}: {}", show(program, k, true), show(program, v, true));
             format!("[{}]", map.entries.iter().map(entry).collect::<Vec<_>>().join(", "))
         }
-        Value::Ordered(kind, items) if *kind == SORTED_MAP && items.is_empty() => "[:]".into(),
+        Value::Ordered(SORTED_MAP | BI_MAP | MULTI_MAP, items) if in_order(if let Value::Ordered(kind, _) = value { *kind } else { SORTED_MAP }, items).is_empty() => "[:]".into(),
+        Value::Ordered(GRID, items) => format!("[{}]", grid_rows(items).iter().map(|row| format!("[{}]", all(row))).collect::<Vec<_>>().join(", ")),
         Value::Ordered(kind, items) => format!("[{}]", all(&in_order(*kind, items))),
         Value::Set(items) => format!("[{}]", items.keys().map(|v| show(program, v, true)).collect::<Vec<_>>().join(", ")),
         Value::Tuple(items) => format!("({})", all(items)),

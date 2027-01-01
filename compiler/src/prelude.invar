@@ -447,6 +447,84 @@ trait Deque {
     Iterate<T> iterate()
 }
 
+// A map that keeps several values for a key. Its length counts the values.
+trait MultiMap {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    // Empty if there are none.
+    V[] get(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    Iterate<Entry<K, V>> iterate()
+    MultiMap<K, V> add(K key, V value)
+    // All values of the key.
+    MultiMap<K, V> remove(K key)
+    Map<K, V[]> to_map()
+}
+
+// A set that counts how often it has each element. Its length counts every one of them.
+trait Bag {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    Int count_of(T item)
+    Bag<T> add(T item, Int times = 1)
+    Bag<T> remove(T item, Int times = 1)
+    // The most frequent first. Of equally frequent ones, the one that was added first.
+    (T, Int)[] most_common(Int count)
+    Map<T, Int> to_map()
+    Set<T> to_set()
+    T[] to_list()
+    Iterate<T> iterate()
+}
+
+// A map in which each value belongs to one key. Setting a value for another key removes the first pair.
+trait BiMap {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    Bool contains_value(V value)
+    K? key_of(V value)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    Iterate<Entry<K, V>> iterate()
+    BiMap<K, V> remove(K key)
+    Map<K, V> to_map()
+}
+
+// A set of whole numbers from 0, with one bit for each.
+trait BitSet {
+    @property Int length()
+    @property Int? first()
+    @property Int? last()
+    Bool is_empty()
+    Bool contains(Int item)
+    BitSet add(Int item)
+    BitSet remove(Int item)
+    BitSet intersect(BitSet other)
+    Bool is_subset_of(BitSet other)
+    Int[] to_list()
+    Iterate<Int> iterate()
+}
+
+// Elements in rows and columns, both counted from 0.
+trait Grid {
+    @property Int rows()
+    @property Int columns()
+    // `none` outside the grid.
+    T? get(Int row, Int column)
+    Grid<T> set(Int row, Int column, T item)
+    T[] row(Int row)
+    T[] column(Int column)
+    Grid<U> map<U>((T) => U change)
+    // Row by row.
+    T[] to_list()
+    Iterate<T> iterate()
+}
+
 // The smallest element comes out first. Of equal ones, that is the one that was added first.
 trait PriorityQueue {
     @property Int length()

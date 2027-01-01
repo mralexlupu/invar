@@ -579,6 +579,30 @@ fn collections_with_an_order() {
 }
 
 #[test]
+fn smaller_collections() {
+    prints(&[
+        ("MultiMap<String, Int> m = [\"a\": 1, \"b\": 2, \"a\": 3]\nm = m.add(\"b\", 4)\nprint(\"{m.get(\"a\")} {m.get(\"x\")} {m.length} {m.keys()} {m.values()} {m.remove(\"a\").length} {m.to_map()} {m.contains_key(\"b\")}\")\nprint(\"{MultiMap([1: [2, 3]])} {m.entries().length} {m == m.add(\"a\", 1)} {json.encode(m)}\")", "[1, 3] [] 4 [\"a\", \"b\"] [1, 3, 2, 4] 2 [\"a\": [1, 3], \"b\": [2, 4]] true\n[1: 2, 1: 3] 4 false {\"a\":[1,3],\"b\":[2,4]}"),
+        ("Bag<String> b = [\"x\", \"y\", \"x\"]\nb = b.add(\"z\", times: 3).add(\"y\")\nprint(\"{b.length} {b.count_of(\"x\")} {b.count_of(\"q\")} {b.most_common(2)} {b.remove(\"x\").count_of(\"x\")} {b.remove(\"z\", times: 9).length} {b.to_set().length}\")\nprint(\"{Bag([1, 2, 1]).to_list()} {Bag([1, 2, 1]) == Bag([2, 1, 1])} {Bag([1]).remove(1).contains(1)}\")\nfor x in Bag([5, 5]) { print(\"{x}\") }", "7 2 0 [(\"z\", 3), (\"x\", 2)] 1 4 3\n[1, 1, 2] true false\n5\n5"),
+        ("BiMap<String, Int> m = [\"a\": 1, \"b\": 2]\nm[\"c\"] = 1\nm[\"b\"] = 5\nprint(\"{m} {m[\"a\"]} {m[\"c\"]} {m.key_of(5)} {m.key_of(2)} {m.contains_value(1)} {m.remove(\"b\").length} {m.length}\")\nm[\"b\"] = 5\nprint(\"{m} {m.key_of(5)}\")", "[\"b\": 5, \"c\": 1] none 1 b none true 1 2\n[\"b\": 5, \"c\": 1] b"),
+        ("BitSet s = [5, 1, 300]\ns += [2]\ns -= [5]\nprint(\"{s} {s.length} {s.first} {s.last} {s.contains(300)} {s.contains(-1)} {s.add(7).remove(300)} {s.intersect([2, 3])} {BitSet([1]).is_subset_of(s)} {s.remove(300).add(300) == s}\")\nfor x in BitSet([9, 8]) { print(\"{x}\") }\nBitSet none_yet\nprint(\"{none_yet.first} {none_yet.is_empty()}\")", "[1, 2, 300] 3 1 300 true false [1, 2, 7] [2] true true\n8\n9\nnone true"),
+        ("Grid<Int> g = Grid(2, 3, item: 0)\ng = g.set(0, 1, 5).set(row: 1, column: 2, item: 7)\nprint(\"{g} {g.rows} {g.columns} {g.get(0, 1)} {g.get(2, 0)} {g.row(1)} {g.column(2)} {g.map(x => x + 1).to_list()} {json.encode(g)}\")\nGrid<Int> h = try json.decode(\"[[1, 2], [3, 4]]\")\nprint(\"{h.column(0)} {h == h.set(0, 0, 1)}\")", "[[0, 5, 0], [0, 0, 7]] 2 3 5 none [0, 0, 7] [0, 7] [1, 6, 1, 1, 1, 8] [[0,5,0],[0,0,7]]\n[1, 3] true"),
+        ("MultiMap<String, Int> m = try json.decode(\"\\{\\\"a\\\": [1, 2]}\")\nBiMap<String, Int> b = try json.decode(\"\\{\\\"a\\\": 1}\")\nBag<Int> c = try json.decode(\"[1, 1]\")\nBitSet d = try json.decode(\"[3]\")\nprint(\"{m.length} {b.key_of(1)} {c.count_of(1)} {d.first} {json.encode(b)} {json.encode(c)} {json.encode(d)}\")", "2 a 2 3 {\"a\":1} [1,1] [3]"),
+        ("Grid<Int> f() => json.decode(\"[[1], [2, 3]]\") catch Grid(0, 0, 0)\nInt g() => json.decode<BitSet>(\"[-1]\").length catch 9\nprint(\"{f()} {g()}\")", "[] 9"),
+        ("BitSet s = [1]\nscope c {\n    var! t = c.spawn(() => s.add(2))\n    print(\"{t.join()} {s.iterate().map(x => x + 1).to_list()}\")\n}\nSet<Grid<Int>> all = [Grid(1, 1, 5)]\nprint(\"{all.contains(Grid(1, 1, 5))}\")", "[1, 2] [2]\ntrue"),
+    ]);
+    stops(&[
+        ("BitSet s = [-1]\nprint(\"{s}\")", "numbers from 0 to"),
+        ("print(\"{BitSet([1]).add(5000000000)}\")", "numbers from 0 to"),
+        ("print(\"{Grid(1, 2, 0).set(1, 0, 5)}\")", "there is no row 1"),
+        ("print(\"{Grid(1, 2, 0).set(0, 2, 5)}\")", "there is no column 2"),
+        ("print(\"{Grid(-1, 2, 0)}\")", "0 or more rows"),
+        ("print(\"{Grid(4000000000, 4000000000, 0)}\")", "not enough memory"),
+        ("print(\"{Bag([1]).add(1, times: -1)}\")", "0 or more"),
+    ]);
+    assert_eq!(tests("test \"t\" for MultiMap<Int, Int> m, Bag<Int> b, BiMap<Int, Int> i, BitSet s, Grid<Int> g {\n    assert m.length == m.values().length and b.length == b.to_list().length\n    for e in i.entries() { assert i.key_of(e.value) == e.key and i[e.key] == e.value }\n    assert s.to_list().length == s.length and s.to_list().is_sorted()\n    assert g.to_list().length == g.rows * g.columns\n}"), ["ok"]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

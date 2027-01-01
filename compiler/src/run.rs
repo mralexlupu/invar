@@ -20,7 +20,7 @@ pub(crate) use pipelines::Pipeline;
 pub(crate) use shared::Shared;
 
 use crate::ast::*;
-use crate::check::{DEQUE, ORDER, RESULT, SORTED_MAP, collection_name, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{BI_MAP, DEQUE, GRID, MULTI_MAP, ORDER, RESULT, SORTED_MAP, collection_name, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -743,7 +743,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
                 match self.program.notes.get(&span).map(Ty::present) {
                     Some(Ty::Set(_)) => Value::set(out),
-                    Some(Ty::Generic(id, _)) => self.collection(*id, out, span)?,
+                    Some(Ty::Generic(id, _) | Ty::Named(id)) => self.collection(*id, out, span)?,
                     _ => Value::list(out),
                 }
             }
@@ -754,6 +754,15 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Value::Range(Arc::new(Range::new(start.into(), i128::from(end) + i128::from(*inclusive))))
             }
             ExprKind::Range { .. } => return unsupported(span, "a range without an end"),
+            ExprKind::Map(entries) if matches!(self.program.notes.get(&span).map(Ty::present), Some(Ty::Generic(MULTI_MAP, _))) => {
+                // The same key can come more than once.
+                let mut out = Vec::new();
+                for (key, value) in entries {
+                    let key = self.expr(key, env)?;
+                    out.push(Value::Entry(Arc::new((key, self.expr(value, env)?))));
+                }
+                stored_as(MULTI_MAP, out)
+            }
             ExprKind::Map(entries) => {
                 let mut map = Table::default();
                 for (key, value) in entries {
@@ -761,7 +770,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     map.set(key, self.expr(value, env)?);
                 }
                 match self.program.notes.get(&span).map(Ty::present) {
-                    Some(Ty::Generic(SORTED_MAP, _)) => self.converted(SORTED_MAP, Value::Map(Arc::new(map)), span)?,
+                    Some(Ty::Generic(kind @ (SORTED_MAP | BI_MAP), _)) => self.converted(*kind, Value::Map(Arc::new(map)), span)?,
                     _ => Value::Map(Arc::new(map)),
                 }
             }
@@ -1222,6 +1231,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 }
             }
             (Value::Map(map), key) => Ok(map.get(key).cloned().unwrap_or(Value::None)),
+            (Value::Ordered(BI_MAP, items), key) => Ok(inner_map(items, 0).get(key).cloned().unwrap_or(Value::None)),
             (Value::Ordered(SORTED_MAP, items), key) => Ok(match self.find_in(items, key, span)? {
                 (i, true) => collections::entry_value(&items[i]),
                 _ => Value::None,
@@ -1771,6 +1781,18 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let values = self.header_args(args, header, env)?;
                 self.create(id, values, span)
             }
+            TypeKindInfo::Collection if id == GRID => {
+                let header = ["rows", "columns", "item"];
+                let mut found = [Value::Void, Value::Void, Value::Void];
+                for (i, arg) in args.iter().enumerate() {
+                    let value = self.expr(&arg.value, env)?;
+                    let place = arg.label.as_ref().map_or(Some(i), |l| header.iter().position(|n| *n == l.text));
+                    if let Some(place) = place.filter(|i| *i < 3) {
+                        found[place] = value;
+                    }
+                }
+                self.make_grid(&found[0], &found[1], &found[2], span)
+            }
             TypeKindInfo::Collection => {
                 let from = match args {
                     [arg] => self.expr(&arg.value, env)?,
@@ -2175,6 +2197,14 @@ fn walk<'a>(machine: &mut Machine<'a, '_>, value: &mut Value<'a>, steps: &[Step<
             let mut value = Value::Void;
             change(&mut value)?;
             map.set(key.clone(), value);
+            Ok(())
+        }
+        (Value::Ordered(BI_MAP, items), Step::Index(key, span)) => {
+            let Some(mut value) = inner_map(items, 0).get(key).cloned().or(rest.is_empty().then_some(Value::Void)) else {
+                return crash(*span, "the map has no such key");
+            };
+            walk(machine, &mut value, rest, change)?;
+            compound_add(BI_MAP, Arc::make_mut(items), Value::Entry(Arc::new((key.clone(), value))), 1);
             Ok(())
         }
         (Value::Ordered(SORTED_MAP, items), Step::Index(key, span)) => {

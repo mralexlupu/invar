@@ -147,6 +147,7 @@ impl<'a> Machine<'a, '_> {
                 }
                 Ok(Value::Map(Arc::new(out)))
             }
+            Value::Ordered(crate::check::GRID, items) => all(self, items)?.map(|v| Value::Ordered(crate::check::GRID, parts(v))),
             Value::Ordered(kind, items) => match all(self, &in_order(*kind, items))? {
                 Ok(items) => Ok(self.collection(*kind, items, span)?),
                 Err(problem) => Err(problem),

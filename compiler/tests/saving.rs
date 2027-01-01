@@ -451,12 +451,18 @@ entity Box(Int n) {
     HashMap<String, Int> ages = ["q": 1]
     HashSet<Int> seen = [4]
     Deque<Book> books = []
+    MultiMap<String, Int> many = ["a": 1, "a": 2]
+    Bag<Int> bag = [3, 3]
+    BiMap<Int, String> two = [1: "x"]
+    BitSet bits = [6]
+    Grid<K> grid = Grid(1, 2, K(0))
     action go(Book b) {
         names[0] = "z"
         keys += [K(5)]
         waiting = waiting.without_first().add_last(9)
         tasks = tasks.without_first()
         books = books.add_last(b)
+        grid = grid.set(0, 1, K(4))
     }
 }
 store S {
@@ -472,11 +478,13 @@ S! s = try S.open("FILE")
 if s.boxes.is_empty() { try s.fill() } else { try s.drop_book() }
 for b in s.boxes {
     print("{b.names} {b.keys.to_list().map(k => k.n)} {b.waiting} {b.tasks} {b.ages["q"]} {b.seen} {b.books.to_list().map(x => x.title)}")
+    print("{b.many} {b.bag} {b.two.key_of("x")} {b.bits} {b.grid.map(k => k.n)}")
 }
 "#;
+    let rest = "\n[\"a\": 1, \"a\": 2] [3, 3] 1 [6] [[0, 4]]";
     let start = "[0: \"z\", 1: \"a\", 2: \"b\"] [5, 2, 1] [8, 9] [(2, \"x\")] 1 [4]";
-    prints(source, &file, &format!("{start} [\"one\"]"));
+    prints(source, &file, &format!("{start} [\"one\"]{rest}"));
     // The link to the removed book goes from the queue, as from a list.
-    prints(source, &file, &format!("{start} []"));
-    prints(&source.replace("else { try s.drop_book() }", ""), &file, &format!("{start} []"));
+    prints(source, &file, &format!("{start} []{rest}"));
+    prints(&source.replace("else { try s.drop_book() }", ""), &file, &format!("{start} []{rest}"));
 }

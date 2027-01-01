@@ -19,6 +19,11 @@ impl<'a> Machine<'a, '_> {
         if let Some(result) = self.global_function(group, name, &args, span)? {
             return Ok(result);
         }
+        if let ("Grid", Value::Ordered(_, items)) = (group, &this)
+            && name != "iterate"
+        {
+            return self.grid_method(items.clone(), name, &args, span);
+        }
         let mut args = args.into_iter();
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));

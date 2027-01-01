@@ -700,6 +700,21 @@ fn collections_of_the_library() {
     ]);
 }
 
+#[test]
+fn smaller_collections_are_checked() {
+    accepts(&["BitSet f(BitSet a, BitSet b) => a + b - [1]", "Bag<Int> f() => [1, 1]", "entity E {\n MultiMap<Int, Int> m\n Bag<Int> b\n BiMap<Int, Int> i\n BitSet s\n}"]);
+    rejects(&[
+        ("BitSet f() => [\"a\"]", "expected `Int`"),
+        ("void f(BitSet<Int> _s) {}", "does not take types"),
+        ("void f(MultiMap<Int, Int> m) { for x in m { print(\"{x}\") } }", "use `.entries()`"),
+        ("void f(Grid<Int> g) { for x in g { print(\"{x}\") } }", "`.to_list()`"),
+        ("void f() {\n Grid<Int> g\n print(\"{g}\")\n}", "has no default"),
+        ("void f(BiMap<Int, Float> _m) {}", "`BiMap` needs `V: Hash`"),
+        ("Int? f(MultiMap<Int, Int> m) => m[1]", "has no elements"),
+        ("Grid<Int> f() => Grid(1, 2)", "still needs"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

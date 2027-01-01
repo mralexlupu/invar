@@ -139,7 +139,7 @@ impl Ty {
     /// Whether `Type name` without a value is allowed.
     pub fn has_default(&self) -> bool {
         self.is_number()
-            || self.id().is_some_and(|id| crate::check::collection_name(id).is_some())
+            || self.id().is_some_and(|id| id != crate::check::GRID && crate::check::collection_name(id).is_some())
             || matches!(self, Ty::Bool | Ty::Str | Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Optional(_) | Ty::Unknown)
     }
     pub fn any(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {

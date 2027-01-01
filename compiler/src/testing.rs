@@ -184,6 +184,15 @@ impl<'a> Maker<'a> {
                 Value::Map(Arc::new(map))
             }
             Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
+            Ty::Named(crate::check::BIT_SET) => stored_as(crate::check::BIT_SET, (0..length).map(|_| Value::Int(self.below(size * 2 + 1) as i64)).collect()),
+            Ty::Generic(crate::check::GRID, args) => {
+                let columns = self.below(4);
+                let mut items = vec![Value::Int(length as i64), Value::Int(columns as i64)];
+                for _ in 0..length * columns {
+                    items.push(self.value(&args[0], size, depth + 1)?);
+                }
+                Value::Ordered(crate::check::GRID, parts(items))
+            }
             Ty::Generic(id, args) if crate::check::collection_name(*id).is_some() => {
                 let key = args.first()?;
                 let mut items = Vec::new();

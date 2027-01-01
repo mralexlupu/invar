@@ -39,18 +39,28 @@ pub(crate) const SORTED_MAP: usize = ORDER + 6;
 pub(crate) const SORTED_SET: usize = ORDER + 7;
 pub(crate) const DEQUE: usize = ORDER + 8;
 pub(crate) const PRIORITY_QUEUE: usize = ORDER + 9;
+pub(crate) const MULTI_MAP: usize = ORDER + 10;
+pub(crate) const BAG: usize = ORDER + 11;
+pub(crate) const BI_MAP: usize = ORDER + 12;
+pub(crate) const BIT_SET: usize = ORDER + 13;
+pub(crate) const GRID: usize = ORDER + 14;
 
 /// The name of a collection, its place, and its type parameters.
 type CollectionInfo = (&'static str, usize, &'static [(&'static str, Bound)]);
 
 /// The library's collections, in the order of their places.
-pub(crate) const COLLECTIONS: [CollectionInfo; 6] = [
+pub(crate) const COLLECTIONS: [CollectionInfo; 11] = [
     ("HashMap", HASH_MAP, &[("K", Bound::Hash), ("V", Bound::Any)]),
     ("HashSet", HASH_SET, &[("T", Bound::Hash)]),
     ("SortedMap", SORTED_MAP, &[("K", Bound::Ord), ("V", Bound::Any)]),
     ("SortedSet", SORTED_SET, &[("T", Bound::Ord)]),
     ("Deque", DEQUE, &[("T", Bound::Any)]),
     ("PriorityQueue", PRIORITY_QUEUE, &[("T", Bound::Ord)]),
+    ("MultiMap", MULTI_MAP, &[("K", Bound::Hash), ("V", Bound::Any)]),
+    ("Bag", BAG, &[("T", Bound::Hash)]),
+    ("BiMap", BI_MAP, &[("K", Bound::Hash), ("V", Bound::Hash)]),
+    ("BitSet", BIT_SET, &[]),
+    ("Grid", GRID, &[("T", Bound::Any)]),
 ];
 
 /// The name of a collection, which is also its group in the library.
@@ -62,16 +72,22 @@ pub(crate) fn collection_name(id: usize) -> Option<&'static str> {
 fn map_parts(ty: &Ty) -> Option<(Ty, Ty)> {
     match ty {
         Ty::Map(key, value) => Some(((**key).clone(), (**value).clone())),
-        Ty::Generic(HASH_MAP | SORTED_MAP, args) => Some((args[0].clone(), args[1].clone())),
+        Ty::Generic(HASH_MAP | SORTED_MAP | BI_MAP, args) => Some((args[0].clone(), args[1].clone())),
         _ => None,
     }
+}
+
+/// As `map_parts`, for everything that a map literal can make.
+fn literal_parts(ty: &Ty) -> Option<(Ty, Ty)> {
+    if let Ty::Generic(MULTI_MAP, args) = ty { Some((args[0].clone(), args[1].clone())) } else { map_parts(ty) }
 }
 
 /// The type of the elements of a set, or of another collection that a list literal can make.
 fn collected(ty: &Ty) -> Option<Ty> {
     match ty {
         Ty::Set(element) => Some((**element).clone()),
-        Ty::Generic(HASH_SET | SORTED_SET | DEQUE | PRIORITY_QUEUE, args) => Some(args[0].clone()),
+        Ty::Generic(HASH_SET | SORTED_SET | DEQUE | PRIORITY_QUEUE | BAG, args) => Some(args[0].clone()),
+        Ty::Named(BIT_SET) => Some(Ty::Int),
         _ => None,
     }
 }
@@ -2788,11 +2804,11 @@ impl<'a> Checker<'a> {
                 }
                 (**element).clone()
             }
-            Ty::Generic(HASH_SET | SORTED_SET | DEQUE | PRIORITY_QUEUE, args) => {
+            ty if !matches!(ty, Ty::Set(_)) && collected(ty).is_some() => {
                 if variable {
-                    self.error_help(pattern.span, format!("the elements of `{}` cannot be changed in place", self.show(&ty)), "remove the `var`, and build a new one");
+                    self.error_help(pattern.span, format!("the elements of `{}` cannot be changed in place", self.show(ty)), "remove the `var`, and build a new one");
                 }
-                args[0].clone()
+                collected(ty).unwrap_or(Ty::Unknown)
             }
             Ty::Range => {
                 if variable {
@@ -2811,7 +2827,8 @@ impl<'a> Checker<'a> {
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
                 self.errors.push(match &ty {
-                    _ if map_parts(&ty).is_some() => diag.help("use `.entries()`, `.keys()` or `.values()`"),
+                    Ty::Generic(GRID, _) => diag.help("use `.to_list()`, or the number of `.rows` and `.columns`"),
+                    _ if literal_parts(&ty).is_some() => diag.help("use `.entries()`, `.keys()` or `.values()`"),
                     Ty::Optional(_) => diag.help("it may be `none`; add `?? []`"),
                     _ => diag.help("a list is needed"),
                 });
@@ -4169,14 +4186,14 @@ impl<'a> Checker<'a> {
 
     fn map_value(&mut self, entries: &[(Expr, Expr)], expected: Option<&Ty>, span: Span) -> Ty {
         let (key, value) = match expected.map(Ty::present) {
-            Some(ty) if let Some((key, value)) = map_parts(ty) => (Some(key), Some(value)),
+            Some(ty) if let Some((key, value)) = literal_parts(ty) => (Some(key), Some(value)),
             Some(Ty::Unknown) => (Some(Ty::Unknown), Some(Ty::Unknown)),
             _ => (None, None),
         };
         let found_key = self.common(entries.iter().map(|(k, _)| k), key.as_ref(), "a map");
         let found_value = self.common(entries.iter().map(|(_, v)| v), value.as_ref(), "a map");
         if let (Some(key), Some(value)) = (key, value) {
-            return expected.map(Ty::present).filter(|t| map_parts(t).is_some()).cloned().unwrap_or(Ty::Map(Box::new(key), Box::new(value)));
+            return expected.map(Ty::present).filter(|t| literal_parts(t).is_some()).cloned().unwrap_or(Ty::Map(Box::new(key), Box::new(value)));
         }
         if entries.is_empty() {
             self.error_help(span, "the type of this empty map is not clear", "state it, as in `Map<String, Int> counts`");
@@ -4418,7 +4435,7 @@ impl<'a> Checker<'a> {
         {
             return a.clone();
         }
-        if matches!(op, Add | Sub) && matches!(a, Ty::Set(_) | Ty::Generic(HASH_SET | SORTED_SET, _)) && a == b {
+        if matches!(op, Add | Sub) && matches!(a, Ty::Set(_) | Ty::Generic(HASH_SET | SORTED_SET, _) | Ty::Named(BIT_SET)) && a == b {
             return a.clone();
         }
         let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
@@ -4502,8 +4519,8 @@ impl<'a> Checker<'a> {
         }
         let mut known = Known::new();
         let group = match ty {
-            Ty::Generic(id, args) if let Some(name) = collection_name(*id) => {
-                known.extend(self.types[*id].known(args));
+            ty if let Some(name) = ty.id().and_then(collection_name) => {
+                known.extend(self.types[ty.id().unwrap()].known(ty.args()));
                 name
             }
             Ty::Generic(RESULT, args) => {
@@ -5347,7 +5364,15 @@ impl<'a> Checker<'a> {
             known.retain(|_, ty| !is_open(ty) && !ty.is_unknown());
         }
         let param = |n: &str| Box::new(Ty::Param(n.into()));
+        if id == GRID {
+            let part = |name: &str, ty: Ty| ParamInfo { name: name.into(), ty, has_default: false };
+            let params = vec![part("rows", Ty::Int), part("columns", Ty::Int), part("item", *param("T"))];
+            let signature = Signature { name, generics, params, result, fails: Vec::new(), passes_errors: false };
+            return self.call(signature, known, types, args, span, None);
+        }
         let from = match args {
+            _ if id == MULTI_MAP => Ty::Map(param("K"), Box::new(Ty::List(param("V")))),
+            _ if id == BIT_SET => Ty::List(Box::new(Ty::Int)),
             _ if map_parts(&result).is_some() => Ty::Map(param("K"), param("V")),
             // A set will do too. Names and calls mean the same wherever they are, so their type can be looked up first.
             [arg] if matches!(arg.value.kind, ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Member { .. }) && matches!(self.peek(&arg.value), Ty::Set(_)) => Ty::Set(param("T")),
@@ -5779,8 +5804,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
 fn library_group(ty: &Ty) -> &'static str {
     match ty {
         Ty::Generic(RESULT, _) => "Result",
-        Ty::Generic(id, _) => collection_name(*id).unwrap_or(""),
         Ty::Named(ORDER) => "Order",
+        Ty::Generic(id, _) | Ty::Named(id) => collection_name(*id).unwrap_or(""),
         Ty::Str => "Text",
         Ty::Int | Ty::Sized(_) => "Whole",
         Ty::List(_) => "List",
