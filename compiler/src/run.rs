@@ -226,8 +226,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             for &id in &attached.functions {
                 members.entry(&program.functions[id].decl.name.text).or_insert(Attachment::Function(id));
             }
-            for (id, _) in &attached.traits {
-                let TypeKindInfo::Trait(wanted) = program.types[*id].kind else { continue };
+            for id in attached.traits.iter().filter_map(|(ty, _)| ty.id()) {
+                let TypeKindInfo::Trait(wanted) = program.types[id].kind else { continue };
                 for function in wanted {
                     let found = attached.functions.iter().find(|f| program.functions[**f].decl.name.text == function.name.text);
                     if let Some(&found) = found {

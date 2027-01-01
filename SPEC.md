@@ -372,6 +372,9 @@ extend<T: Ord> T[] {
 - A written type names them all, as in `Page<Int>`. Only a pattern can leave them out: `Page([first, ..], _)`.
 - A `Page<Book>` is not accepted as a `Page<Describe>`, just as a `Book[]` is not accepted as a `Describe[]`.
 - A generic `data` or enum is sendable, comparable or usable as a key when its parts are.
+- Traits can have type parameters: `trait Source<T> { T? at(Int n) }`, and then `data Ones(Int most): Source<Int> { ... }`. A
+  type has each trait once, with one choice of types. What a trait's type parameter stands for can settle that of a
+  function, as in `T[] all<T>(Source<T> source)` or `T[] all<T, S: Source<T>>(S source)`.
 - `extend<T>` adds members to a generic type, here to every list whose elements have an order. The rules of `extend` apply, so
   `extend<T> T[]` and `extend Int[]` cannot both add the same name. `extend Page<Int>` adds members to one of the types.
 - A trait is for all types of a kind: `extend<T: Describe> Page<T>: Describe`, but not `extend Page<Int>: Describe`. A running
@@ -632,7 +635,7 @@ A single file outside a package needs no declaration.
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
 
-### Generic entities and traits
+### Generic entities
 ```
 entity Selection<T>(T[] items) {
     Int index
@@ -640,7 +643,7 @@ entity Selection<T>(T[] items) {
     action next() when index + 1 < items.length { index += 1 }
 }
 ```
-- Entities and traits can have type parameters too. Stores cannot.
+- Entities can have type parameters too. Stores cannot.
 - A table names the types: `table Selection<Book> picks`. `Selection<Book>` and `Selection<Member>` count as different
   entity types, each with its own table, its own `Id` and its own table in the file.
 - Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
@@ -1051,7 +1054,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Generic entities and traits, and saving generic `data`. Most of the rest needs them.
+1. Generic entities, and saving generic `data`. Most of the rest needs them.
 2. The pool of threads, and sharing values without copying.
 3. `parallel_map`, `parallel (...)` and pipelines.
 4. List functions, `Result`, joining functions and lazy sequences.

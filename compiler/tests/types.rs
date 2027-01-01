@@ -447,6 +447,39 @@ fn extending_types_with_type_parameters() {
     }
 }
 
+#[test]
+fn traits_with_type_parameters() {
+    let source = "trait Source<T> {\n T? at(Int n)\n T[] first(Int n)\n}\n\
+        data Ones(Int most): Source<Int> {\n Int? at(Int n) => if n < most { 1 } else { none }\n Int[] first(Int _n) => []\n}\n\
+        data Items<T>(T[] all): Source<T> {\n T? at(Int n) => all.get(n)\n T[] first(Int n) => all.take(n)\n}\n";
+    for good in [
+        "Int? f(Source<Int> s) => s.at(0)\nprint(\"{f(Ones(1))} {f(Items([2]))}\")",
+        "Source<Int>[] f() => [Ones(1), Items([1])]",
+        "T? start<T>(Source<T> s) => s.at(0)\nInt? a = start(Ones(1))\nString? b = start(Items([\"a\"]))\nprint(\"{a} {b}\")",
+        "T? start<T, S: Source<T>>(S s) => s.at(0)\nInt? a = start(Ones(1))\nprint(\"{a}\")",
+        "T[] join<T>(Source<T> a, Source<T> b) => a.first(1) + b.first(1)\nInt[] a = join(Ones(1), Items([1]))\nprint(\"{a}\")",
+        "data Twice<T, S: Source<T>>(S inner, T[] more): Source<T> {\n T? at(Int n) => inner.at(n / 2)\n T[] first(Int n) => more.take(n)\n}\nInt? f() => Twice(Ones(3), [1]).at(1)",
+        "extend<T> T[]: Source<T> {\n T? at(Int n) => get(n)\n T[] first(Int n) => take(n)\n}\nSource<Int> s = [1, 2]\nprint(\"{s.at(1)}\")",
+        "trait Work<E> {\n Int run() fails E\n}\ndata Read(String path): Work<IoError> {\n Int run() fails IoError => (try fs.read_text(path)).length\n}\nInt f<E>(Work<E> w) fails E => try w.run()\nInt g() fails IoError => try f(Read(\"a\"))",
+        "trait Change<T> {\n U[] each<U>((T) => U by)\n}\ndata L(Int[] all): Change<Int> {\n U[] each<U>((Int) => U by) => all.map(by)\n}\nString[] f(Change<Int> c) => c.each(n => \"{n}\")",
+    ] {
+        accepts(&[&format!("{source}{good}")]);
+    }
+    for (bad, expected) in [
+        ("void f(Source _s) {}", "`Source` needs 1 type"),
+        ("String? f(Source<Int> s) => s.at(0)", "expected `String?`, found `Int?`"),
+        ("Source<String> f() => Ones(1)", "expected `Source<String>`, found `Ones`"),
+        ("T? start<T, S: Source<T>>(S s) => s.at(0)\nInt? a = start(5)\nprint(\"{a}\")", "`Int` is not `Source"),
+        ("String f<S: Source<String>>(S s) => s.at(0) ?? \"\"\nprint(f(Ones(1)))", "needs `S: Source<String>`, but `Ones`"),
+        ("data Bad(): Source<Int> {\n String? at(Int _n) => none\n Int[] first(Int _n) => []\n}", "write `Int? at(Int n)`"),
+        ("data Bad(): Source<Int> {\n Int? at(Int _n) => none\n}", "add `Int[] first(Int n)`"),
+        ("data Bad(): Source<Int>, Source<String> {\n Int? at(Int _n) => none\n Int[] first(Int _n) => []\n}", "already has the trait as `Source<Int>`"),
+    ] {
+        let found = errors(&format!("{source}{bad}"));
+        assert!(found.iter().any(|e| e.contains(expected)), "{bad}\nexpected: {expected}\nfound: {found:#?}");
+    }
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

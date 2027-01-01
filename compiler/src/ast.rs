@@ -30,7 +30,7 @@ pub enum ItemKind {
     Enum { name: Name, generics: Vec<Generic>, traits: Vec<Type>, variants: Vec<Variant>, members: Vec<Member> },
     /// The version is 1 if none is written.
     Store { name: Name, version: Option<Version>, members: Vec<Member> },
-    Trait { name: Name, functions: Vec<Function> },
+    Trait { name: Name, generics: Vec<Generic>, functions: Vec<Function> },
     Extend { generics: Vec<Generic>, ty: Type, traits: Vec<Type>, members: Vec<Member> },
     /// `library` is what follows `from`.
     Extern { abi: Text, library: Option<Text>, functions: Vec<Function> },

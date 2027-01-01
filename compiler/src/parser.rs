@@ -445,8 +445,9 @@ impl Parser {
         if self.is_soft("trait") {
             self.advance();
             let name = self.type_name("a trait")?;
+            let generics = self.type_params()?;
             let open = self.expect("{")?;
-            return Ok(ItemKind::Trait { name, functions: self.signatures(open, BodyRule::Forbidden) });
+            return Ok(ItemKind::Trait { name, generics, functions: self.signatures(open, BodyRule::Forbidden) });
         }
         if self.is_soft("extend") || (self.is_word("extend") && self.ahead_is(1, "<")) {
             self.advance();

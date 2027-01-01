@@ -348,6 +348,15 @@ fn generic_types_and_extend() {
 }
 
 #[test]
+fn traits_with_type_parameters() {
+    prints(&[
+        ("trait Source<T> {\n    T? at(Int n)\n}\ndata Ones(Int most): Source<Int> {\n    Int? at(Int n) => if n < most { 1 } else { none }\n}\nextend<T> T[]: Source<T> {\n    T? at(Int n) => get(n)\n}\n\
+          T[] all<T>(Source<T> source) {\n    T[] out = []\n    while var! item = source.at(out.length) { out += [item] }\n    return out\n}\n\
+          Source<Int>[] sources = [Ones(3), [4, 5]]\nprint(\"{sources.map(s => all(s))} {all([\"a\"])}\")", "[[1, 1, 1], [4, 5]] [\"a\"]"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),
