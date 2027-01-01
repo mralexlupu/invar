@@ -371,6 +371,10 @@ impl Parser {
                 continue;
             }
             let start = self.pos;
+            if self.is_word("pub") && self.ahead_is(1, "{") {
+                items.append(&mut self.public_items());
+                continue;
+            }
             match self.item() {
                 Ok(item) => {
                     let is_late = items.last().is_some_and(|i: &Item| !matches!(i.kind, ItemKind::Import(_)));
@@ -387,6 +391,36 @@ impl Parser {
             }
         }
         File { items }
+    }
+
+    /// Reads `pub { ... }`, which is the same as `pub` before each declaration in it.
+    fn public_items(&mut self) -> Vec<Item> {
+        self.advance();
+        let open = self.advance();
+        let items = self.entries(open, |p| {
+            let start = p.span();
+            if p.is_word("import") {
+                return Err(Diag::new(start, "an import cannot be `pub`").help("move this to the top of the file"));
+            }
+            if p.is_word("pub") {
+                let diag = Diag::new(start, "everything in this block is already `pub`").help("remove this `pub`");
+                if p.ahead_is(1, "{") {
+                    return Err(diag);
+                }
+                p.diags.push(diag);
+                p.advance();
+            }
+            let kind = p.item_kind(true)?;
+            p.end_of_line()?;
+            let mut items = vec![Item { public: true, kind, span: p.since(start) }];
+            items.append(&mut p.extra);
+            Ok(items)
+        });
+        if let Err(diag) = self.end_of_line() {
+            self.diags.push(diag);
+            self.recover(self.pos);
+        }
+        items.into_iter().flatten().collect()
     }
 
     fn item(&mut self) -> Parsed<Item> {
