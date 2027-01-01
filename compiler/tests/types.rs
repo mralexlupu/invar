@@ -721,7 +721,7 @@ fn functions() {
         ("Int f() {\n while true { break }\n}", "not every path returns"),
         ("func f(Bool b) {\n if b { return 1 }\n return \"a\"\n}", "earlier `return` gives `Int`"),
         ("func f(Int n) {\n return f(n)\n}", "calls itself"),
-        ("pub ext func f() { }", "states its result"),
+        ("pub func f() { }", "states its result"),
         ("Int f(Int a) => 1", "`a` is never used"),
         ("Int f() => 1\nf()", "is not used"),
         ("Int f() => 1\nInt x = f\nprint(\"{x}\")", "add `()`"),
@@ -863,7 +863,7 @@ fn traits_and_purity() {
     accepts(&[
         &format!("{named}data P(Int x): Named {{\n String name() => \"{{x}}\"\n}}\nString f<T: Named>(T a) => a.name()\nprint(f(P(1)))"),
         &format!("{named}extend Int: Named {{\n String name() => \"int\"\n}}\nNamed n = 5\nprint(n.name())"),
-        "pub ext pure Int f(Int a) {\n Int total\n for i in [a] { total += i }\n return total\n}",
+        "pub pure Int f(Int a) {\n Int total\n for i in [a] { total += i }\n return total\n}",
     ]);
     for (rest, expected) in [
         ("data P(Int x): Named", "has no `name`"),

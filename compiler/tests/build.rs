@@ -41,7 +41,7 @@ fn start(path: &Path, args: &[&str], within: &Path) -> (Option<i32>, String, Str
 fn a_built_program_runs_alone() {
     let folder = Folder::new("alone");
     folder.write("app.invar", "import parts.greet\nString! first = env.args.get(1) ?? \"-\"\nString! second = env.args.get(2) ?? \"-\"\nprint(greet(\"{first}+{second}\"))");
-    folder.write("parts/greet.invar", "pub ext String greet(String s) => \"hi {s}\"");
+    folder.write("parts/greet.invar", "pub String greet(String s) => \"hi {s}\"");
     assert_eq!(folder.invar(&["build", "app.invar"]), (Some(0), format!("{}\n", program("app")), String::new()));
     // It needs neither its source nor Invar, and takes words that `invar` would understand as its own arguments.
     std::fs::remove_dir_all(folder.0.join("parts")).unwrap();

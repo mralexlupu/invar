@@ -9,8 +9,8 @@ type Parsed<T> = Result<T, Diag>;
 /// Words that can never be names. Others, such as `table` or `rule`, are keywords only where they make sense.
 const RESERVED: &[&str] = &[
     "and", "assert", "break", "catch", "const", "continue", "defer", "else", "fail", "false", "for", "func", "if",
-    "import", "in", "match", "none", "not", "or", "private", "pub", "return", "self", "true", "try", "unsafe", "var",
-    "void", "while", "with",
+    "import", "in", "match", "none", "not", "or", "pub", "return", "self", "true", "try", "unsafe", "var", "void",
+    "while", "with",
 ];
 
 const STANDARD_MODULES: &[&str] = &["fs", "json", "ui", "env", "hash"];
@@ -373,7 +373,7 @@ impl Parser {
             let start = self.pos;
             let words = if self.ahead_is(1, "{") { 1 } else { 2 };
             if self.is_word("pub") && self.ahead_is(words, "{") && (words == 1 || self.name_ahead(1) == Some("ext")) {
-                items.append(&mut self.external_items());
+                items.append(&mut self.public_items());
                 continue;
             }
             match self.item() {
@@ -394,30 +394,28 @@ impl Parser {
         File { items }
     }
 
-    /// Reads `pub ext { ... }`, which is the same as `pub ext` before each declaration in it.
-    fn external_items(&mut self) -> Vec<Item> {
-        self.visibility();
+    /// Reads `pub { ... }` or `pub ext { ... }`, which is the same as writing that before each declaration in it.
+    fn public_items(&mut self) -> Vec<Item> {
+        let visibility = self.visibility();
+        let word = visibility.word();
         let open = self.advance();
         let items = self.entries(open, |p| {
             let start = p.span();
             if p.is_word("import") {
-                return Err(Diag::new(start, "an import cannot be `pub ext`").help("move this to the top of the file"));
-            }
-            if p.is_word("private") {
-                return Err(Diag::new(start, "everything in this block is `pub ext`").help("move this out of the block"));
+                return Err(Diag::new(start, format!("an import cannot be `{word}`")).help("move this to the top of the file"));
             }
             if p.is_word("pub") {
-                let diag = Diag::new(start, "everything in this block is already `pub ext`").help("remove this `pub ext`");
-                p.advance();
-                p.eat_word("ext");
+                let own = p.visibility();
+                let help = if own > visibility { "move this out of the block".into() } else { format!("remove this `{}`", own.word()) };
+                let diag = Diag::new(start, format!("everything in this block is already `{word}`")).help(help);
                 if p.is("{") {
                     return Err(diag);
                 }
                 p.diags.push(diag);
             }
-            let kind = p.item_kind(Visibility::External)?;
+            let kind = p.item_kind(visibility)?;
             p.end_of_line()?;
-            let mut items = vec![Item { visibility: Visibility::External, kind, span: p.since(start) }];
+            let mut items = vec![Item { visibility, kind, span: p.since(start) }];
             items.append(&mut p.extra);
             Ok(items)
         });
@@ -428,32 +426,21 @@ impl Parser {
         items.into_iter().flatten().collect()
     }
 
-    /// Reads `pub ext` or `private`, if there is one.
+    /// Reads `pub` or `pub ext`, if there is one.
     fn visibility(&mut self) -> Visibility {
-        let start = self.span();
-        if self.eat_word("private") {
-            return Visibility::Private;
-        }
         if !self.eat_word("pub") {
-            return Visibility::Internal;
+            Visibility::Private
+        } else if self.eat_word("ext") {
+            Visibility::External
+        } else {
+            Visibility::Internal
         }
-        if !self.eat_word("ext") {
-            let help = "other files can use this without `pub`; write `pub ext` to let other packages use it too";
-            self.diags.push(Diag::new(start, "`pub` needs `ext` after it").help(help));
-        }
-        Visibility::External
     }
 
     fn item(&mut self) -> Parsed<Item> {
         let start = self.span();
         let visibility = self.visibility();
-        if visibility != Visibility::Internal && self.is_word("import") {
-            return Err(Diag::new(start, "an import has no visibility of its own").help("remove what is before `import`"));
-        }
         let kind = self.item_kind(visibility)?;
-        if visibility == Visibility::Private && matches!(kind, ItemKind::Extend { .. }) {
-            self.diags.push(Diag::new(start, "`extend` applies to the whole program").help("remove `private`"));
-        }
         self.end_of_line()?;
         Ok(Item { visibility, kind, span: self.since(start) })
     }
@@ -554,10 +541,8 @@ impl Parser {
         if let Some(function) = self.function_start(BodyRule::Required)? {
             return Ok(ItemKind::Function(function));
         }
-        match visibility {
-            Visibility::External => return Err(self.expected("a declaration after `pub ext`")),
-            Visibility::Private => return Err(self.expected("a declaration after `private`")),
-            Visibility::Internal => {}
+        if visibility != Visibility::Private {
+            return Err(self.expected(&format!("a declaration after `{}`", visibility.word())));
         }
         Ok(ItemKind::Stmt(self.stmt()?))
     }
@@ -675,8 +660,8 @@ impl Parser {
     fn member(&mut self) -> Parsed<Member> {
         let start = self.span();
         if self.eat_word("pub") {
-            self.eat_word("ext");
-            self.diags.push(Diag::new(start, "members can be used wherever their type can").help("remove `pub ext`"));
+            let word = if self.eat_word("ext") { "pub ext" } else { "pub" };
+            self.diags.push(Diag::new(start, "members can be used wherever their type can").help(format!("remove `{word}`")));
         }
         let kind = self.member_kind()?;
         self.end_of_line()?;

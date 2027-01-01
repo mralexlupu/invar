@@ -656,7 +656,7 @@ impl<'a> Checker<'a> {
                     }
                     let full = format!("{alias}.{name}");
                     if *visibility == Visibility::Private {
-                        let explain = (format!("`{name}` is private to `{}`", source_name(sources, *from)), "remove `private` from its declaration to use it here".to_string());
+                        let explain = (format!("`{name}` is private to `{}`", source_name(sources, *from)), "write `pub` before its declaration to use it here".to_string());
                         self.names.hidden.entry(name.clone()).or_insert_with(|| explain.clone());
                         self.names.hidden.insert(full, explain);
                         continue;
@@ -763,18 +763,15 @@ impl<'a> Checker<'a> {
                     if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id, _) = t
                         && self.types[*id].visibility < item.visibility
                     {
-                        hidden = Some((self.types[*id].name.clone(), self.types[*id].visibility));
+                        hidden = Some(self.types[*id].name.clone());
                     }
                     hidden.is_some()
                 });
             }
-            if let Some((hidden, visibility)) = hidden {
-                let name = &name.text;
-                let (message, help) = match (item.visibility, visibility) {
-                    (Visibility::External, Visibility::Private) => (format!("`{name}` is `pub ext`, but `{hidden}` in it is private"), format!("write `pub ext` instead of `private` before the declaration of `{hidden}`")),
-                    (Visibility::External, _) => (format!("`{name}` is `pub ext`, but `{hidden}` in it is not"), format!("write `pub ext` before the declaration of `{hidden}` too")),
-                    _ => (format!("other files can use `{name}`, but `{hidden}` in it is private"), format!("make `{name}` private too, or remove `private` from `{hidden}`")),
-                };
+            if let Some(hidden) = hidden {
+                let word = item.visibility.word();
+                let message = format!("`{}` is `{word}`, but `{hidden}` in it is not", name.text);
+                let help = format!("write `{word}` before the declaration of `{hidden}` too");
                 self.error_help(written.span, message, help);
             }
         }
@@ -1224,7 +1221,7 @@ impl<'a> Checker<'a> {
                     name
                 }
                 MemberKind::Function(function) => {
-                    let id = self.add_function(function, Visibility::Internal, Some(attached.ty.clone()), None);
+                    let id = self.add_function(function, Visibility::Private, Some(attached.ty.clone()), None);
                     self.functions[id].in_trait = !traits.is_empty();
                     let is_law = (function.name.text == "compare" && attached.ord.is_some()) || (function.name.text == "combine" && attached.traits.iter().any(|(t, _)| t.id() == Some(COMBINE)));
                     if is_law {
@@ -1235,7 +1232,7 @@ impl<'a> Checker<'a> {
                     &function.name
                 }
                 MemberKind::Action { function, when } if is_entity => {
-                    let id = self.add_function(function, Visibility::Internal, Some(attached.ty.clone()), None);
+                    let id = self.add_function(function, Visibility::Private, Some(attached.ty.clone()), None);
                     self.functions[id].outer = generics.clone();
                     let when_node = self.node();
                     self.functions[id].outer = generics.clone();
@@ -1915,8 +1912,8 @@ impl<'a> Checker<'a> {
         let node = self.functions[id].node;
         let declared_in = self.functions[id].module;
         let module = self.enter(declared_in);
-        if visibility == Visibility::External && decl.result == ResultType::Inferred {
-            self.error_help(decl.name.span, "a `pub ext` function states its result", "replace `func` with the type, or `void`");
+        if visibility != Visibility::Private && decl.result == ResultType::Inferred {
+            self.error_help(decl.name.span, format!("a `{}` function states its result", visibility.word()), "replace `func` with the type, or `void`");
         }
         let outer = std::mem::replace(&mut self.body, Body { this: owner, node, ..Body::default() });
         self.body.generics = self.functions[id].outer.clone();
