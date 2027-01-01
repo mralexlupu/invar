@@ -258,7 +258,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Err(Stop::Crash(diag)) => {
                 task.finish(Outcome::Crashed(diag));
             }
-            Err(Stop::Cancel | Stop::Return(_) | Stop::Break | Stop::Continue) => {
+            Err(Stop::Cancel | Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue) => {
                 task.finish(Outcome::Cancelled);
             }
         }

@@ -1,7 +1,7 @@
 //! Values of a running program.
 
 use crate::ast::{Body, Name};
-use crate::check::{Captures, FunctionInfo, Program, TypeKindInfo};
+use crate::check::{DEQUE, HASH_MAP, HASH_SET, PRIORITY_QUEUE, SORTED_MAP, collection_name, Captures, FunctionInfo, Program, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
@@ -39,6 +39,8 @@ pub(crate) enum Value<'a> {
     Map(Arc<Table<'a>>),
     /// The elements are the keys, and every value is `Void`.
     Set(Arc<Table<'a>>),
+    /// A collection of the library that keeps an order, by the place of its type. See `collections.rs` for what it holds.
+    Ordered(usize, Arc<Parts<'a>>),
     Buffer(Rc<Buffer<'a>>),
     /// An `Iterate`. The buffer holds its state, which each element changes.
     Sequence(Sequence, Rc<Buffer<'a>>),
@@ -203,7 +205,7 @@ impl Drop for Parts<'_> {
         while let Some(value) = waiting.pop() {
             match value {
                 // Weak references do not matter here.
-                Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+                Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) | Value::Ordered(_, parts) => {
                     if let Some(mut parts) = Arc::into_inner(parts) {
                         waiting.append(&mut parts.0);
                     }
@@ -229,6 +231,32 @@ impl<'a> From<Vec<Value<'a>>> for Parts<'a> {
 /// Shares the values inside a `data` value, tuple, list or variant.
 pub(crate) fn parts(values: Vec<Value<'_>>) -> Arc<Parts<'_>> {
     Arc::new(values.into())
+}
+
+/// What an ordered collection holds, as it is stored. A `Deque` begins with the number of empty places before its first
+/// element, so that the first element can go without moving the others.
+pub(crate) fn held<'v, 'a>(kind: usize, items: &'v Parts<'a>) -> &'v [Value<'a>] {
+    match items.first() {
+        Some(Value::Int(empty)) if kind == DEQUE => &items[1 + *empty as usize..],
+        _ => items,
+    }
+}
+
+/// An ordered collection with these elements, which are in order already or will be put in order.
+pub(crate) fn stored_as(kind: usize, mut items: Vec<Value<'_>>) -> Value<'_> {
+    match kind {
+        DEQUE => items.insert(0, Value::Int(0)),
+        PRIORITY_QUEUE => items.reverse(),
+        _ => {}
+    }
+    Value::Ordered(kind, parts(items))
+}
+
+/// The elements of an ordered collection, from the first to the last.
+pub(crate) fn in_order<'a>(kind: usize, items: &Parts<'a>) -> Vec<Value<'a>> {
+    let held = held(kind, items);
+    // The first element of a queue is the last one here, where it can go without moving the others.
+    if kind == PRIORITY_QUEUE { held.iter().rev().cloned().collect() } else { held.to_vec() }
 }
 
 /// A value that nothing can change, with everything in it: text, numbers, and lists or `data` made of them. Threads can share it.
@@ -273,7 +301,7 @@ fn is_plain(value: &Value) -> bool {
     let mut seen: Vec<&Plainness> = Vec::new();
     while let Some(value) = waiting.pop() {
         match value {
-            Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) => {
+            Value::List(parts) | Value::Tuple(parts) | Value::Data(_, parts) | Value::Enum(_, _, parts) | Value::Ordered(_, parts) => {
                 if !parts.1.is_known() {
                     seen.push(&parts.1);
                     waiting.extend(parts.0.iter().filter(|v| !is_simple(v)));
@@ -303,7 +331,7 @@ fn is_simple(value: &Value) -> bool {
         // Made to be shared.
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
-        Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
+        Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Ordered(..) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
         Value::Buffer(_) | Value::Sequence(..) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
     }
 }
@@ -360,6 +388,11 @@ pub(crate) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
+    pub fn of(entries: impl IntoIterator<Item = (Value<'a>, Value<'a>)>) -> Self {
+        let mut table = Table::default();
+        entries.into_iter().for_each(|(key, value)| table.set(key, value));
+        table
+    }
     /// In the order in which the keys were added.
     pub fn entries(&self) -> &[(Value<'a>, Value<'a>)] {
         &self.entries
@@ -415,6 +448,7 @@ impl PartialEq for Value<'_> {
             (Map(a), Map(b)) | (Set(a), Set(b)) => {
                 a.entries.len() == b.entries.len() && a.entries.iter().all(|(k, v)| b.get(k) == Some(v))
             }
+            (Ordered(s, a), Ordered(t, b)) => s == t && held(*s, a) == held(*t, b),
             (Range(a), Range(b)) => a == b,
             (Entry(a), Entry(b)) => a == b,
             (Data(s, a), Data(t, b)) => s == t && a == b,
@@ -456,6 +490,7 @@ impl Hash for Value<'_> {
             Bytes(a) => a.hash(state),
             Char(a) => a.hash(state),
             List(a) | Tuple(a) | Data(_, a) => a.hash(state),
+            Ordered(kind, a) => held(*kind, a).hash(state),
             // Equal maps and sets may differ in order.
             Map(a) | Set(a) => a.entries.len().hash(state),
             Entry(a) => a.hash(state),
@@ -519,6 +554,7 @@ impl<'a> Value<'a> {
             }
             // The checker lets nothing depend on what type parameters stand for while the program runs.
             (_, Ty::Param(_)) => true,
+            (Value::Ordered(kind, _), Ty::Generic(id, _)) => kind == id,
             (Value::Data(id, _) | Value::Enum(id, ..) | Value::Distinct(id, _), Ty::Named(ty) | Ty::Generic(ty, _)) => id == ty,
             (Value::Entity(entity), Ty::Named(ty) | Ty::Generic(ty, _)) => entity.ty == *ty,
             (Value::Id(id, _), Ty::Id(ty, _)) => id == ty,
@@ -537,7 +573,9 @@ impl<'a> Value<'a> {
             Ty::Str => Value::text(""),
             Ty::List(_) => Value::list(Vec::new()),
             Ty::Map(..) => Value::Map(Arc::default()),
-            Ty::Set(_) => Value::Set(Arc::default()),
+            Ty::Set(_) | Ty::Generic(HASH_SET, _) => Value::Set(Arc::default()),
+            Ty::Generic(HASH_MAP, _) => Value::Map(Arc::default()),
+            Ty::Generic(id, _) if collection_name(*id).is_some() => Value::Ordered(*id, Arc::default()),
             Ty::Optional(_) | Ty::None => Value::None,
             _ => return Option::None,
         })
@@ -583,6 +621,8 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
             let entry = |(k, v): &(Value, Value)| format!("{}: {}", show(program, k, true), show(program, v, true));
             format!("[{}]", map.entries.iter().map(entry).collect::<Vec<_>>().join(", "))
         }
+        Value::Ordered(kind, items) if *kind == SORTED_MAP && items.is_empty() => "[:]".into(),
+        Value::Ordered(kind, items) => format!("[{}]", all(&in_order(*kind, items))),
         Value::Set(items) => format!("[{}]", items.keys().map(|v| show(program, v, true)).collect::<Vec<_>>().join(", ")),
         Value::Tuple(items) => format!("({})", all(items)),
         Value::Entry(entry) => format!("{}: {}", show(program, &entry.0, true), show(program, &entry.1, true)),

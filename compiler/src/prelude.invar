@@ -357,6 +357,108 @@ trait Map {
     Map<K, V> update(K key, (V?) => V change)
 }
 
+// As `Map`, without a promise about the order.
+trait HashMap {
+    @property Int length()
+    Bool is_empty()
+    Bool contains_key(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    Iterate<Entry<K, V>> iterate()
+    HashMap<K, V> remove(K key)
+    HashMap<K, U> map_values<U>((V) => U change)
+    HashMap<K, V> filter((K, V) => Bool keep)
+    HashMap<K, V> merge(HashMap<K, V> other, (V, V) => V combine)
+    HashMap<K, V> update(K key, (V?) => V change)
+}
+
+// As `Set`, without a promise about the order.
+trait HashSet {
+    @property Int length()
+    Bool is_empty()
+    Bool contains(T item)
+    HashSet<T> remove(T item)
+    HashSet<T> intersect(HashSet<T> other)
+    Bool is_subset_of(HashSet<T> other)
+    T[] to_list()
+    Iterate<T> iterate()
+    HashSet<U> map<U: Hash>((T) => U change)
+    HashSet<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+}
+
+// A map whose entries are in the order of their keys.
+trait SortedMap {
+    @property Int length()
+    @property Entry<K, V>? first()
+    @property Entry<K, V>? last()
+    Bool is_empty()
+    Bool contains_key(K key)
+    K[] keys()
+    V[] values()
+    Entry<K, V>[] entries()
+    Iterate<Entry<K, V>> iterate()
+    SortedMap<K, V> remove(K key)
+    // Both ends are included.
+    SortedMap<K, V> range(K from, K to)
+    // The last entry up to the key, and the first one from it.
+    Entry<K, V>? floor(K key)
+    Entry<K, V>? ceiling(K key)
+    SortedMap<K, U> map_values<U>((V) => U change)
+    SortedMap<K, V> filter((K, V) => Bool keep)
+    SortedMap<K, V> merge(SortedMap<K, V> other, (V, V) => V combine)
+    SortedMap<K, V> update(K key, (V?) => V change)
+}
+
+trait SortedSet {
+    @property Int length()
+    @property T? first()
+    @property T? last()
+    Bool is_empty()
+    Bool contains(T item)
+    SortedSet<T> remove(T item)
+    SortedSet<T> intersect(SortedSet<T> other)
+    Bool is_subset_of(SortedSet<T> other)
+    SortedSet<T> range(T from, T to)
+    T? floor(T item)
+    T? ceiling(T item)
+    T[] to_list()
+    Iterate<T> iterate()
+    SortedSet<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
+}
+
+// A list that is fast at both ends.
+trait Deque {
+    @property Int length()
+    @property T? first()
+    @property T? last()
+    Bool is_empty()
+    T? get(Int index)
+    Bool contains(T item)
+    Deque<T> add_first(T item)
+    Deque<T> add_last(T item)
+    Deque<T> without_first()
+    Deque<T> without_last()
+    T[] to_list()
+    Iterate<T> iterate()
+}
+
+// The smallest element comes out first. Of equal ones, that is the one that was added first.
+trait PriorityQueue {
+    @property Int length()
+    @property T? first()
+    Bool is_empty()
+    PriorityQueue<T> add(T item)
+    PriorityQueue<T> without_first()
+    // In the order in which they would come out.
+    T[] to_list()
+    Iterate<T> iterate()
+}
+
 // Whole numbers. T is the type of a range, which has no name.
 trait Range {
     // Every `by`th number, beginning with the first.

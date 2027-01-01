@@ -653,6 +653,53 @@ fn iterates_are_used_up() {
     ]);
 }
 
+#[test]
+fn nested_with_and_memo() {
+    let start = "data City(String name)\ndata Address(City city, City? old)\ndata Person(String name, Address address)\n";
+    for (bad, expected) in [
+        ("Person f(Person p) => p with { address.city.nam: \"a\" }", "`City` has no `nam`"),
+        ("Person f(Person p) => p with { address.city.name: 1 }", "expected `String`"),
+        ("Person f(Person p) => p with { address.old.name: \"a\" }", "it may be `none`"),
+        ("Person f(Person p) => p with { name.length: 1 }", "cannot change a part of it"),
+        ("Person f(Person p) => p with { address.city.name: \"a\", address.city.name: \"b\" }", "`address.city.name` is given twice"),
+        ("Person f(Person p, Address a) => p with { address: a, address.city.name: \"b\" }", "`address` and `address.city.name` are both given"),
+        ("memo Int f(Int x) {\n print(\"\")\n return x\n}", "`f` must be pure"),
+        ("memo Int f(Float _x) => 1", "`_x` is `Float`, which cannot be a key"),
+        ("entity E(Int n)\nmemo Int f(E e) => e.n", "`e` is or holds an entity"),
+        ("entity E(Int n)\ndata D(E e)\nmemo Int f(D[] d) => d.length", "`d` is or holds an entity"),
+        ("entity E(Int n) {\n memo Int f(Int x) => x + n\n}", "the value that this belongs to"),
+    ] {
+        rejects(&[(&format!("{start}{bad}"), expected)]);
+    }
+    let (_, errors) = invar::parse("memo(most: 0) Int f(Int x) => x");
+    assert!(errors[0].message.contains("at least 1"), "{errors:?}");
+}
+
+#[test]
+fn collections_of_the_library() {
+    accepts(&[
+        "SortedMap<String, Int> f() => [\"a\": 1]\nDeque<Int> g() => []\nInt? h(SortedMap<String, Int> m) => m[\"a\"]",
+        "Bool f(SortedSet<Int> a, SortedSet<Int> b) => a == b",
+        "Set<Deque<Int>> f(Deque<Int> a) => [a]",
+        "pure Int[] f(SortedSet<Int> a) => a.iterate().map(x => x + 1).to_list()",
+        "data Deque(Int n)\nDeque f() => Deque(1)",
+        "extend<T> Deque<T> {\n Int twice => length * 2\n}\nInt f(Deque<Int> d) => d.twice",
+        "entity E {\n Deque<Int> d\n SortedMap<Int, Int> m\n}\nE! e = E()\nprint(\"{e.d}\")",
+    ]);
+    rejects(&[
+        ("data P(Int x)\nvoid f(SortedSet<P> _s) {}", "`SortedSet` needs `T: Ord`, but `P` has no order"),
+        ("void f(HashMap<Float, Int> _s) {}", "`HashMap` needs `K: Hash`, but `Float` cannot be a key"),
+        ("Deque<Int> f() => [\"a\"]", "expected `Int`"),
+        ("Map<Int, Int> f(SortedMap<Int, Int> m) => m", "expected `Map<Int, Int>`, found `SortedMap<Int, Int>`"),
+        ("void f(SortedMap<Int, Int> m) { for x in m { print(\"{x}\") } }", "use `.entries()`"),
+        ("void f() {\n Deque<Int> d\n for var x in d { x = x + 1 }\n}", "cannot be changed in place"),
+        ("Deque<Int> f(Deque<Int> a) => a + a", "`+` does not work with"),
+        ("void f(Deque _d) {}", "`Deque` needs 1 type"),
+        ("trait A {\n Int a()\n}\nextend<K: Hash, V> HashMap<K, V>: A {\n Int a() => 1\n}", "give the trait to `Map`"),
+        ("var! d = Deque()\nprint(\"{d}\")", "type `T` of `Deque` is not clear"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

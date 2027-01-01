@@ -28,7 +28,7 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<Ty>, S
                 variants.iter().flat_map(|(v, fields)| info.filled(fields, of.args()).iter().map(|f| part(v, f)).collect::<Vec<_>>()).collect()
             }
             TypeKindInfo::Distinct(base) => vec![(name.clone(), base.clone())],
-            TypeKindInfo::Trait(_) => Vec::new(),
+            TypeKindInfo::Trait(_) | TypeKindInfo::Collection => Vec::new(),
         };
         for (field, ty) in fields {
             let mut problem = None;
@@ -41,6 +41,10 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<Ty>, S
                     Ty::Buffer(_) => problem = Some("a `Buffer` can change outside actions; `freeze` it and keep the list".into()),
                     Ty::Bytes => problem = Some("`Bytes` cannot be saved yet".into()),
                     Ty::Named(id) | Ty::Generic(id, _) => match &types[*id].kind {
+                        TypeKindInfo::Collection => {}
+                        _ if COLLECTIONS.iter().any(|(name, ..)| *name == types[*id].name) => {
+                            problem = Some(format!("the library has a type named `{}` too, and a file knows types only by name", types[*id].name));
+                        }
                         TypeKindInfo::Trait(_) => problem = Some(format!("`{}` can be any type", show_type(types, part))),
                         TypeKindInfo::Entity(info) if info.is_store => problem = Some("it holds a store".into()),
                         TypeKindInfo::Entity(_) if !found[1..entities].contains(part) => {
@@ -110,7 +114,7 @@ pub(crate) fn describe_types(types: &[TypeInfo], saved: &[Ty]) -> Vec<(String, b
                 }
             }
             TypeKindInfo::Distinct(base) => out.push((format!("distinct {name}: {}", show_type(types, base)), true)),
-            TypeKindInfo::Trait(_) => {}
+            TypeKindInfo::Trait(_) | TypeKindInfo::Collection => {}
         }
     }
     out

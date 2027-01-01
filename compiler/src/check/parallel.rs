@@ -464,6 +464,7 @@ impl Checker<'_> {
         let item = match ty {
             Ty::List(item) | Ty::Set(item) | Ty::Receiver(item) => *item,
             Ty::Range => Ty::Int,
+            ty if let Some(item) = collected(&ty) => item,
             Ty::Unknown | Ty::Never => Ty::Unknown,
             _ => {
                 let message = format!("`parallel for` cannot go over `{}`", self.show(&ty));

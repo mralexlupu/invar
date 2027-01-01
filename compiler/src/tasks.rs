@@ -23,6 +23,7 @@ pub(crate) enum Parcel<'a> {
     List(Vec<Parcel<'a>>),
     Map(Vec<(Parcel<'a>, Parcel<'a>)>),
     Tuple(Vec<Parcel<'a>>),
+    Ordered(usize, Vec<Parcel<'a>>),
     Entry(Box<(Parcel<'a>, Parcel<'a>)>),
     Data(usize, Vec<Parcel<'a>>),
     Enum(usize, usize, Vec<Parcel<'a>>),
@@ -72,6 +73,7 @@ impl<'a> Parcel<'a> {
             Value::List(items) => Parcel::List(all(items)?),
             Value::Map(map) => Parcel::Map(map.entries().iter().map(|(k, v)| Some((Parcel::pack(k)?, Parcel::pack(v)?))).collect::<Option<_>>()?),
             Value::Tuple(items) => Parcel::Tuple(all(items)?),
+            Value::Ordered(kind, items) => Parcel::Ordered(*kind, all(items)?),
             Value::Entry(entry) => Parcel::Entry(Box::new((Parcel::pack(&entry.0)?, Parcel::pack(&entry.1)?))),
             Value::Data(id, items) => Parcel::Data(*id, all(items)?),
             Value::Enum(id, variant, items) => Parcel::Enum(*id, *variant, all(items)?),
@@ -101,6 +103,7 @@ impl<'a> Parcel<'a> {
                 Value::Map(Arc::new(map))
             }
             Parcel::Tuple(items) => Value::Tuple(all(items)),
+            Parcel::Ordered(kind, items) => Value::Ordered(*kind, all(items)),
             Parcel::Entry(entry) => Value::Entry(Arc::new((entry.0.unpack(), entry.1.unpack()))),
             Parcel::Data(id, items) => Value::Data(*id, all(items)),
             Parcel::Enum(id, variant, items) => Value::Enum(*id, *variant, all(items)),

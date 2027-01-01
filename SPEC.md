@@ -134,7 +134,7 @@ pub {
 - `data Payment(Decimal amount, Date on)`. The header lists the fields. All must be supplied unless the header gives a
   default: `data Todo(String text, Bool done = false)`.
 - An optional body holds computed properties and functions.
-- `config with { size: 14 }` makes a changed copy.
+- `config with { size: 14 }` makes a changed copy. It reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
 - `Decimal total => net + vat` is a computed property. It states its type and is read without parentheses.
 - Where the type is known, a variant can be written `.Circle(2.0)`.
 - `==` compares `data` and enums by content, and entities by identity.
@@ -194,6 +194,26 @@ pub {
 - Sets have `map`, `filter`, `any` and `all`.
 - `min(a, b)`, `max(a, b)` and `clamp(x, low, high)` work on all types with an order, and `abs(x)` and `sign(x)` on numbers.
   `repeat(item, count)` and `generate(count, i => i * i)` make lists.
+- More collections, for when a list, map or set does not fit:
+
+| Type | Order | Use for |
+|---|---|---|
+| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory, once programs are compiled |
+| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
+| `Deque<T>` | By position | `add_first`, `add_last`, `without_first()`, `without_last()` |
+| `PriorityQueue<T>` | Smallest first | `add(item)`, `first` and `without_first()` |
+
+  - All are immutable values, compared by content, and sendable, savable or usable as a key when their parts are. Functions that
+    change one give a new one: `queue = queue.add(task)`. `Map` and `Set` stay the usual choice.
+  - A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `SortedMap(map)`, `Deque(list)` and the like
+    convert. `counts[word] = 1` works for both other kinds of map, and `+` and `-` for both other kinds of set.
+  - The functions of `Map` and `Set` are there too, except that `map` on a `SortedSet` needs `iterate()` first.
+  - `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
+  - Where a type writes its own `compare`, two keys that are `.Equal` count as the same key. Of equal elements in a
+    `PriorityQueue`, the one that was added first comes out first.
+  - `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
+    pure functions stay pure.
+  - A program can have its own types with these names, but cannot save those in a store's file.
 - `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
   `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
   - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)`, `sort_by`, `reverse`, `fill(item)` and `clear` change it too. `get(i)` gives an optional.
@@ -241,6 +261,16 @@ comparisons, which cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
 entity state. `pub pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
 A trait's function counts as impure unless the trait marks it `pure`.
+
+`memo Int paths(Int x, Int y) { ... }` remembers the results of a function, which must be pure. Its parameters must be usable as
+keys, and cannot be or hold entities, because those can change. Each domain remembers up to 10,000 results and forgets the
+oldest; `memo(most: 100)` changes that. Errors are not remembered.
+
+### Calls that need no stack
+A function that ends by calling itself needs no extra stack, so it can repeat any number of times:
+`Int sum(Int n, Int total) => if n == 0 { total } else { sum(n - 1, total + n) }`. This also works with `try` before the call.
+It does not hold inside a block with `defer`, `use` or `scope`, in a `memo` function, or if the call is only part of the
+result, as in `n * f(n - 1)`.
 
 ## 5. Errors
 - `Config load(String path) fails IoError | JsonError`. Any `data` or `enum` value can be an error: `fail BadSize(3)`.
@@ -971,31 +1001,15 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 ### More collections
 | Type | Order | Use for |
 |---|---|---|
-| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory |
-| `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
 | `MultiMap<K, V>` | As added | Several values for a key |
 | `Bag<T>` | As added | Counting: `count_of(item)`, `most_common(n)` |
 | `BiMap<K, V>` | As added | Finding the key of a value: `key_of(value)` |
-| `Deque<T>` | By position | Adding and removing at both ends |
-| `PriorityQueue<T>` | Smallest first | `first` and `without_first()` |
 | `BitSet` | By number | Sets of small whole numbers |
 | `Grid<T>` | By row and column | Tables and games: `get(row, column)`, `set(row, column, item)` |
 
-- All are immutable values like `Map`, compared by content, and sendable, savable or usable as a key when their parts are.
-  Functions that change one give a new one. `Map` and `Set` stay the usual choice.
-- A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `HashMap(map)` and the like convert.
-- `HashMap` and `HashSet` can go through their elements in any order, but the same steps always lead to the same order. So
-  pure functions stay pure.
-- `floor(key)` is the last entry up to the key, and `ceiling(key)` the first one from it. `range` includes both ends.
+- All are immutable values, like the collections that exist already.
 - In a `BiMap`, a value belongs to one key. Setting it for another key removes the first pair.
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
-
-### Functional programming
-- `with` reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
-- `memo Int paths(Int x, Int y) { ... }` remembers the results of a pure function. Its parameters must be usable as keys. Each
-  domain remembers up to 10,000 results and forgets the oldest; `memo(most: 100)` changes that.
-- A function that ends by returning a call of itself needs no extra stack, so it can repeat any number of times. This does not
-  hold inside a block with `defer`, `use` or `scope`, or if the call is only part of the result, as in `n * f(n - 1)`.
 
 ### Constants
 - The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
@@ -1129,9 +1143,8 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. `with` inside `data`, `memo` and calls that need no stack.
-2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-3. `Time`, `DateTime` and time zones.
+1. The other collections: `MultiMap`, `Bag`, `BiMap`, `BitSet` and `Grid`.
+2. `Time`, `DateTime` and time zones.
 
 ## 15. Open questions
 None at the moment.

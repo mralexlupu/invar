@@ -213,7 +213,7 @@ fn is_word(c: char) -> bool {
 /// What a written type starts with: a name, with its `< >` if it has type parameters that the program declares.
 fn first_name(ty: &str) -> &str {
     let end = ty.find(|c: char| !is_word(c)).unwrap_or(ty.len());
-    if !ty[end..].starts_with('<') || ["Map", "Entry", "Set", "Id"].contains(&&ty[..end]) {
+    if !ty[end..].starts_with('<') || ["Map", "Entry", "Set", "Id"].contains(&&ty[..end]) || COLLECTIONS.iter().any(|(name, ..)| *name == &ty[..end]) {
         return &ty[..end];
     }
     let mut depth = 0;
@@ -314,6 +314,15 @@ impl TypeReader<'_> {
                     let element = Box::new(self.read()?);
                     self.eat(">").then_some(())?;
                     Ty::Set(element)
+                }
+                name if let Some((_, id, params)) = COLLECTIONS.iter().find(|(n, ..)| *n == name) => {
+                    let mut args = Vec::new();
+                    for i in 0..params.len() {
+                        self.eat(if i == 0 { "<" } else { "," }).then_some(())?;
+                        args.push(self.read()?);
+                    }
+                    self.eat(">").then_some(())?;
+                    Ty::Generic(*id, args)
                 }
                 "Id" => {
                     self.eat("<").then_some(())?;

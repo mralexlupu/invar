@@ -678,6 +678,7 @@ impl Parser {
             let when = if self.eat_word("when") { Some(self.expr()?) } else { None };
             let function = Function {
                 pure: false,
+                memo: None,
                 attributes: Vec::new(),
                 result: ResultType::Inferred,
                 name,
@@ -838,6 +839,7 @@ impl Parser {
         while self.eat("@") {
             attributes.push(self.name("an attribute")?);
         }
+        let memo = self.memo()?;
         let pure = self.is_soft("pure") || (self.is_word("pure") && matches!(self.ahead(1).tok, Tok::Word(_)));
         if pure {
             self.advance();
@@ -856,11 +858,39 @@ impl Parser {
                     self.pos = after_name - 1;
                     ResultType::Type(ty)
                 }
-                None if pure || !attributes.is_empty() => return Err(self.expected("a function")),
+                None if pure || memo.is_some() || !attributes.is_empty() => return Err(self.expected("a function")),
                 None => return Ok(None),
             }
         };
-        self.function(pure, attributes, result, rule).map(Some)
+        let function = self.function(pure || memo.is_some(), attributes, result, rule)?;
+        Ok(Some(Function { memo, ..function }))
+    }
+
+    /// Reads `memo` or `memo(most: 100)` before a function.
+    fn memo(&mut self) -> Parsed<Option<usize>> {
+        const MOST: usize = 10_000;
+        if !self.is_word("memo") || self.ahead(1).new_line {
+            return Ok(None);
+        }
+        if matches!(self.ahead(1).tok, Tok::Word(_)) {
+            self.advance();
+            return Ok(Some(MOST));
+        }
+        // Otherwise `memo` may be something of the program, such as a function that is called.
+        let most = self.attempt(|p| {
+            p.advance();
+            if !p.eat("(") || !p.eat_word("most") || !p.eat(":") {
+                return None;
+            }
+            let (Tok::Int(digits), span) = (p.token().tok.clone(), p.span()) else { return None };
+            p.advance();
+            (p.eat(")") && p.same_line() && p.word().is_some()).then_some((digits, span))
+        });
+        let Some((digits, span)) = most else { return Ok(None) };
+        match digits.parse() {
+            Ok(most) if most > 0 => Ok(Some(most)),
+            _ => Err(Diag::new(span, "this is how many results to remember, so it is at least 1").help("leave it out to remember 10,000")),
+        }
     }
 
     fn function(&mut self, pure: bool, attributes: Vec<Name>, result: ResultType, rule: BodyRule) -> Parsed<Function> {
@@ -880,7 +910,7 @@ impl Parser {
                 return Err(Diag::new(self.span(), "only the signature belongs here").help("remove the body"));
             }
             let symbol = if rule == BodyRule::Foreign && self.eat("=") { Some(self.text("the name in C")?) } else { None };
-            return Ok(Function { pure, attributes, result, name, generics, params, fails, body: None, symbol, outs });
+            return Ok(Function { pure, memo: None, attributes, result, name, generics, params, fails, body: None, symbol, outs });
         }
         let body = if self.eat("=>") {
             Body::Expr(Box::new(self.expr()?))
@@ -889,7 +919,7 @@ impl Parser {
         } else {
             return Err(self.expected("`{` or `=>`"));
         };
-        Ok(Function { pure, attributes, result, name, generics, params, fails, body: Some(body), symbol: None, outs })
+        Ok(Function { pure, memo: None, attributes, result, name, generics, params, fails, body: Some(body), symbol: None, outs })
     }
 
     fn fails(&mut self) -> Parsed<Vec<Type>> {
@@ -1529,9 +1559,12 @@ impl Parser {
                 self.advance();
                 self.expect("{")?;
                 let fields = self.list("}", |p| {
-                    let name = p.label("a field")?;
+                    let mut path = vec![p.label("a field")?];
+                    while p.eat(".") {
+                        path.push(p.label("a field")?);
+                    }
                     p.expect(":")?;
-                    Ok((name, p.expr()?))
+                    Ok((path, p.expr()?))
                 })?;
                 value = self.make(start, ExprKind::With { object: object(value), fields });
             } else {

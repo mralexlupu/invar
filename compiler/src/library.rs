@@ -24,8 +24,9 @@ impl<'a> Machine<'a, '_> {
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
         match (group, this) {
             ("Iterate", this) => self.sequence_method(&this, name, first, second, span),
-            (_, this @ (Value::List(_) | Value::Set(_) | Value::Map(_) | Value::Range(_))) if name == "iterate" => {
+            (_, this @ (Value::List(_) | Value::Set(_) | Value::Map(_) | Value::Range(_) | Value::Ordered(..))) if name == "iterate" => {
                 let items = match this {
+                    Value::Ordered(kind, items) => Value::list(in_order(kind, &items)),
                     Value::Set(set) => Value::list(set.keys().cloned().collect()),
                     Value::Map(map) => Value::list(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
                     items => items,
@@ -129,6 +130,7 @@ impl<'a> Machine<'a, '_> {
                 ("reverse", _) => Ok(Value::Range(Arc::new(range.reverse()))),
                 _ => missing(name),
             },
+            (_, Value::Ordered(kind, items)) => self.ordered_method(kind, items, name, first, second, span),
             (_, Value::Enum(RESULT, i, held)) => match name {
                 "get" if i == 0 => Ok(held[0].clone()),
                 "get" => Err(Stop::Fail(held[0].clone())),
@@ -299,7 +301,7 @@ impl<'a> Machine<'a, '_> {
         }))
     }
 
-    fn map_method(&mut self, map: Arc<Table<'a>>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
+    pub fn map_method(&mut self, map: Arc<Table<'a>>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
         let mut out = Table::default();
         match (name, first) {
             ("map_values", change) => {

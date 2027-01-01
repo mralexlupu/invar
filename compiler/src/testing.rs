@@ -50,7 +50,7 @@ pub(crate) fn problem<'a>(machine: &Machine<'a, '_>, stop: Stop<'a>, whose: &str
         Stop::Crash(diag) => Some(*diag),
         Stop::Leave(error, span) => Some(Diag::new(span, format!("{whose} failed with {}", machine.show(&error)))),
         Stop::Fail(error) => Some(Diag::new(Span::default(), format!("{whose} failed with {}", machine.show(&error)))),
-        Stop::Return(_) | Stop::Break | Stop::Continue | Stop::Cancel => None,
+        Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue | Stop::Cancel => None,
     }
 }
 
@@ -63,7 +63,7 @@ fn search<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], body: &'a Bloc
     let mut found = None;
     for case in 0..CASES {
         // The first case uses the simplest values, and later ones grow.
-        let values: Option<Vec<Value<'a>>> = types.iter().map(|ty| maker.value(ty, case, 0)).collect();
+        let values: Option<Vec<Value<'a>>> = types.iter().map(|ty| maker.value(ty, case, 0).and_then(|v| machine.tidy(v, inputs[0].ty.span).ok())).collect();
         let Some(values) = values.filter(|v| v.len() == inputs.len()) else {
             found = Some(Diag::new(inputs[0].ty.span, "inputs of this type cannot be made up"));
             break;
@@ -184,6 +184,23 @@ impl<'a> Maker<'a> {
                 Value::Map(Arc::new(map))
             }
             Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
+            Ty::Generic(id, args) if crate::check::collection_name(*id).is_some() => {
+                let key = args.first()?;
+                let mut items = Vec::new();
+                for _ in 0..length {
+                    let first = self.value(key, size, depth + 1)?;
+                    items.push(match args.get(1) {
+                        Some(value) => Value::Entry(Arc::new((first, self.value(value, size, depth + 1)?))),
+                        None => first,
+                    });
+                }
+                // `Machine::tidy` puts them in order.
+                match *id {
+                    crate::check::HASH_MAP => Value::Map(Arc::new(Table::of(items.into_iter().filter_map(|v| if let Value::Entry(e) = v { Some((*e).clone()) } else { None })))),
+                    crate::check::HASH_SET => Value::set(items),
+                    id => stored_as(id, items),
+                }
+            }
             Ty::Optional(inner) => {
                 if length == 0 || self.below(4) == 0 { Value::None } else { self.value(inner, size, depth + 1)? }
             }

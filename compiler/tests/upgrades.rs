@@ -491,3 +491,35 @@ fn types_with_type_parameters_are_upgraded() {
         assert!(errors(&source, &one).iter().any(|e| e.contains(expected)), "{expected}\n{:#?}", errors(&source, &one));
     }
 }
+
+#[test]
+fn collections_are_upgraded() {
+    let first = "
+data Tag(String name): Ord
+entity A(Int n) {
+    SortedMap<Tag, Int> m = [Tag(\"b\"): 1, Tag(\"a\"): 2]
+    Deque<Tag> d = [Tag(\"x\"), Tag(\"y\")]
+}
+store S {
+    table A all
+    action make() { _ = all.add(A(1)) }
+}
+S! s = try S.open(\"FILE\")
+try s.make()
+";
+    // The new order depends on the new field first.
+    let second = "
+data Tag(Int size, String name): Ord
+entity A(Int n) {
+    SortedMap<Tag, Int> m = [:]
+    Deque<Tag> d = []
+}
+store S version 2 {
+    upgrade 2 { Tag.size = old => if old.name == \"a\" { 9 } else { 0 } }
+    table A all
+}
+S! s = try S.open(\"FILE\")
+for a in s.all { print(\"{a.m.entries().map(e => (e.key.size, e.key.name, e.value))} {a.d.to_list().map(t => t.name)}\") }
+";
+    upgrades("collections", &[first, second], "[(0, \"b\", 1), (9, \"a\", 2)] [\"x\", \"y\"]");
+}

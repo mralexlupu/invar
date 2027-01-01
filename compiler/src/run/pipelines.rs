@@ -229,6 +229,7 @@ impl<'a> Machine<'a, '_> {
                 Value::list((0..count).map(|i| Value::Int(range.at(i as i128))).collect())
             }
             Value::Set(set) => Value::list(set.keys().cloned().collect()),
+            Value::Ordered(kind, items) => Value::list(crate::value::in_order(kind, &items)),
             source => source,
         };
         let at_once = match at_once {

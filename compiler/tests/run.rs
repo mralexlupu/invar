@@ -509,6 +509,76 @@ fn lazy_sequences() {
 }
 
 #[test]
+fn calls_at_the_end_need_no_stack() {
+    let many = "50000";
+    for (code, expected) in [
+        ("Int sum(Int n, Int total) => if n == 0 { total } else { sum(n - 1, total + n) }\nprint(\"{sum(MANY, 0)}\")", "1250025000"),
+        ("Int down(Int n) {\n    if n == 0 { return 7 }\n    while true { return down(n - 1) }\n}\nprint(\"{down(MANY)}\")", "7"),
+        ("Int down(Int n) => match n {\n    0 => 8\n    _ => down(n: n - 1)\n}\nprint(\"{down(MANY)}\")", "8"),
+        ("data Bad(Int n)\nInt down(Int n) fails Bad {\n    if n == 0 { fail Bad(9) }\n    return try down(n - 1)\n}\nprint(\"{down(MANY) catch e { e.n }}\")", "9"),
+        ("void down(Int n) {\n    if n == 0 {\n        print(\"done\")\n    } else {\n        down(n - 1)\n    }\n}\ndown(MANY)", "done"),
+        ("data C(Int by) {\n    Int down(Int n) => if n <= 0 { by } else { down(n - by) }\n}\nprint(\"{C(1).down(MANY)}\")", "1"),
+        ("Int down(Int n, Int step = 1) => if n <= 0 { n } else { down(n - step) }\nprint(\"{down(MANY)}\")", "0"),
+    ] {
+        prints(&[(&code.replace("MANY", many), expected)]);
+    }
+    stops(&[(&"Int sum(Int n) => if n == 0 { 0 } else { n + sum(n - 1) }\nprint(\"{sum(MANY)}\")".replace("MANY", many), "call each other too deeply")]);
+    prints(&[
+        // Each round has values of its own.
+        ("(() => Int)[] all(Int n, (() => Int)[] out) => if n == 0 { out } else { all(n - 1, out + [() => n]) }\nprint(\"{all(3, []).map(f => f())}\")", "[3, 2, 1]"),
+        // Something is left to do after these calls, so they are ordinary ones.
+        ("void down(Int n) {\n    defer print(\"{n}\")\n    if n == 0 { return }\n    down(n - 1)\n}\ndown(2)", "0\n1\n2"),
+        ("data Bad()\nInt f(Int n) fails Bad {\n    if n == 0 { fail Bad() }\n    return f(n - 1) catch n * 10\n}\nprint(\"{f(2) catch 0}\")", "10"),
+        ("Int fact(Int n) => if n < 2 { 1 } else { n * fact(n - 1) }\nprint(\"{fact(5)}\")", "120"),
+    ]);
+}
+
+#[test]
+fn memo_functions_remember() {
+    prints(&[
+        // Without remembering, this would take longer than anyone can wait.
+        ("memo Int paths(Int x, Int y) => if x == 0 or y == 0 { 1 } else { paths(x - 1, y) + paths(x, y - 1) }\nprint(\"{paths(16, 16)} {paths(30, 30)}\")", "601080390 118264581564861424"),
+        ("memo(most: 2) Int twice(Int x) => x * 2\nprint(\"{[1, 2, 3, 1, 1].map(twice)}\")", "[2, 4, 6, 2, 2]"),
+        ("data Bad(Int n)\nmemo Int f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{f(5) catch 0} {f(5) catch 1} {f(1) catch 2}\")", "0 1 1"),
+        ("data Grid(Int size) {\n    memo Int ways(Int n) => if n < 2 { size } else { ways(n - 1) + ways(n - 2) }\n}\nprint(\"{Grid(1).ways(80)} {Grid(2).ways(3)}\")", "37889062373143906 6"),
+        ("Int memo = 5\nmemo += 1\nprint(\"{memo}\")", "6"),
+        ("void memo(Int most) { print(\"{most}\") }\nmemo(most: 3)\nmemo(4)", "3\n4"),
+    ]);
+}
+
+#[test]
+fn with_reaches_inside() {
+    prints(&[
+        ("data City(String name, Int code)\ndata Address(City city, String street)\ndata Person(String name, Address address)\n\
+          Person! a = Person(\"Ann\", Address(City(\"Oslo\", 1), \"Main\"))\nPerson! b = a with { address.city.name: \"Cluj\", address.street: \"Long\", name: \"Bo\" }\nprint(\"{b}\")\nprint(\"{a.address.city.name}\")",
+         "Person(name: \"Bo\", address: Address(city: City(name: \"Cluj\", code: 1), street: \"Long\"))\nOslo"),
+    ]);
+}
+
+#[test]
+fn collections_with_an_order() {
+    prints(&[
+        ("SortedSet<Int> s = [5, 2, 3, 2]\nprint(\"{s} {s.first} {s.last} {s.contains(3)} {s.floor(4)} {s.ceiling(4)} {s.floor(1)} {s.range(2, 3)} {s.length}\")\ns += [4, 2]\ns -= [5]\nprint(\"{s} {s.remove(2)} {s.filter(x => x > 2)}\")\nfor x in s { print(\"{x}\") }", "[2, 3, 5] 2 5 true 3 5 none [2, 3] 3\n[2, 3, 4] [3, 4] [3, 4]\n2\n3\n4"),
+        ("SortedMap<Int, String> m = [3: \"c\", 1: \"a\"]\nm[2] = \"b\"\nm[1] = \"z\"\nprint(\"{m.entries().map(e => \"{e.key}{e.value}\")} {m[2]} {m[9]} {m.first?.value} {m.floor(0) == none} {m.ceiling(3)?.key} {m.range(2, 9).keys()} {m.remove(2).values()}\")\n\
+          print(\"{m.map_values(x => x.length).values()}\")", "[\"1z\", \"2b\", \"3c\"] b none z true 3 [2, 3] [\"z\", \"c\"]\n[1, 1, 1]"),
+        ("SortedMap<Int, Int> m = [:]\nm[5] = 1\nvar! n = m.update(5, x => (x ?? 0) + 1).update(4, x => (x ?? 0) + 1)\nprint(\"{n.entries().map(e => (e.key, e.value))} {n.merge([5: 10], (a, b) => a + b)[5]} {m.length} {n.filter((k, v) => k + v > 6).keys()}\")", "[(4, 1), (5, 2)] 12 1 [5]"),
+        ("Deque<Int> d = [1, 2]\nd = d.add_first(0).add_last(3)\nprint(\"{d} {d.first} {d.last} {d.get(1)} {d.get(9)} {d.without_first().without_last()} {d.contains(3)} {d.length}\")\nprint(\"{d == d.add_first(7).without_first()} {d.without_first().add_first(0) == d}\")", "[0, 1, 2, 3] 0 3 1 none [1, 2] true 4\ntrue true"),
+        // A queue that is used for a long time.
+        ("Deque<Int> d = []\nInt sum\nfor i in 0..<3000 {\n    d = d.add_last(i).add_last(i).add_first(-i)\n    sum += d.first ?? 0\n    d = d.without_first()\n    sum += d.first ?? 0\n    d = d.without_first()\n}\nprint(\"{sum} {d.length} {d.first} {d.last}\")", "-2250000 3000 1500 2999"),
+        ("PriorityQueue<(Int, String)> q = [(2, \"b\"), (1, \"z\")]\nq = q.add((1, \"a\")).add((3, \"c\"))\nwhile var! next = q.first {\n    print(\"{next}\")\n    q = q.without_first()\n}\nprint(\"{q.is_empty()} {q.without_first().length}\")", "(1, \"a\")\n(1, \"z\")\n(2, \"b\")\n(3, \"c\")\ntrue 0"),
+        // Of equal ones, the first that was added comes out first.
+        ("data J(Int urgency, String name): Ord {\n    Order compare(J other) => compare(urgency, other.urgency)\n}\nPriorityQueue<J> q = [J(1, \"a\"), J(0, \"b\"), J(1, \"c\")]\nprint(\"{q.add(J(1, \"d\")).add(J(0, \"e\")).to_list().map(j => j.name)}\")\nSortedSet<J> s = [J(1, \"a\"), J(1, \"b\")]\nprint(\"{s.length} {s.contains(J(1, \"x\"))}\")", "[\"b\", \"e\", \"a\", \"c\", \"d\"]\n1 true"),
+        ("HashMap<String, Int> h = [\"a\": 1]\nh[\"b\"] = 2\nHashSet<Int> s = [1, 2]\ns += [3]\nprint(\"{h[\"b\"]} {h.length} {s.contains(3)} {s.intersect([3, 4]).length} {HashMap([1: 2])[1]}\")", "2 2 true 1 2"),
+        ("Map<Int, Int> m = [2: 1, 1: 5]\nprint(\"{SortedMap(m).keys()} {SortedSet([3, 1])} {SortedSet([2, 1].to_set())} {Deque([1]).add_first(0)} {PriorityQueue([2, 1]).first} {SortedSet<Int>().length}\")", "[1, 2] [1, 3] [1, 2] [0, 1] 1 0"),
+        ("SortedMap<Int, Deque<Int>> m\nm[1] = [1]\nm[1] = (m[1] ?? []).add_last(2)\nprint(\"{m[1]} {json.encode(m)} {json.encode(m[1] ?? [])}\")", "[1, 2] [[1,[1,2]]] [1,2]"),
+        ("data K(Int n): Ord {\n    Order compare(K other) => compare(other.n, n)\n}\nSortedSet<K> s = try json.decode(\"[\\{\\\"n\\\": 1}, \\{\\\"n\\\": 2}]\")\nDeque<Int> d = try json.decode(\"[3, 4]\")\nprint(\"{s.to_list().map(k => k.n)} {d.without_first()}\")", "[2, 1] [4]"),
+        ("Map<Deque<Int>, Int> m = [[1, 2]: 5]\nDeque<Int> d = [0, 1, 2]\nprint(\"{m[d.without_first()]}\")", "5"),
+        ("SortedSet<Int> s = [2, 1]\nscope c {\n    var! t = c.spawn(() => s.first)\n    print(\"{t.join()} {s.iterate().map(x => x + 1).to_list()}\")\n}\nparallel for x in s { _ = x }", "1 [2, 3]"),
+    ]);
+    assert_eq!(tests("test \"t\" for SortedSet<Int> s, Deque<Int> d, PriorityQueue<Int> q, SortedMap<Int, String> m {\n    assert s.to_list().is_sorted() and q.to_list().is_sorted() and m.keys().is_sorted()\n    assert d.add_first(1).without_first() == d\n    assert d.add_last(1).without_last() == d\n    if var! x = q.first { assert q.without_first().length == q.length - 1 and q.to_list().min() == x }\n}"), ["ok"]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),
