@@ -1,6 +1,6 @@
 //! What a type is once names have been looked up.
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ty {
     Int,
     /// `Int32`, `UInt8` and so on.
@@ -195,6 +195,13 @@ pub fn fill_errors(errors: &[Ty], known: &Known) -> Vec<Ty> {
         }
     }
     out
+}
+
+/// Several errors as one type: always in the same order, so that equal ones are the same type.
+pub fn errors_type(errors: &[Ty]) -> Ty {
+    let mut all = fill_errors(errors, &Known::new());
+    all.sort();
+    if let [one] = &all[..] { one.clone() } else { Ty::Errors(all) }
 }
 
 /// Type parameters whose types have been worked out.

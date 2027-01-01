@@ -194,6 +194,9 @@ The name is a working name until a trademark check is done. So far a parser, mos
   without parentheses is a function value. A closure may state the types of its parameters, all or none:
   `var! double = (Int x) => x * 2`. This is needed only where the context does not give them.
 - `sendable (Int) => Int` is a function that may go to a parallel task (section 8).
+- `load.then(resize)` is a function that calls `load` and gives its result to `resize`. It can fail with the errors of both,
+  and is `sendable` if both are. After a function without a result, the next one takes nothing. `add.partial(5)` fills in the
+  first argument.
 - Arguments are positional or labelled. After the first labelled argument, all must be labelled.
 - `if` and `match` can be used as values; each branch's value is its last expression.
 - `for item in items { ... }` and `while condition { ... }` are the loops.
@@ -248,6 +251,23 @@ A trait's function counts as impure unless the trait marks it `pure`.
   end. A `File` has `read_line()`, which gives `none` at the end, `read_text()` for the rest, `read_bytes(most)`, `write(text)`
   and `write_bytes(data)`. These fail with `IoError`. Using a closed file, or writing to one that was opened to read, is a
   bug and stops the program. A file belongs to the task that opened it.
+
+### Errors as values
+```
+Result<Config, IoError> result = attempt(() => try load(path))
+Int[] numbers = match texts.validate(t => try read_number(t)) {
+    .Ok(all) => all
+    .Failed(problems) => report(problems)
+}
+```
+- `attempt(work)` turns an error into a value: a `Result<T, E>`, which is `.Ok(value)` or `.Failed(error)`. `result.get()` turns
+  it back: it gives the value or fails. `try` and `catch` stay the usual way; a `Result` is for errors that are kept or sent on.
+- `map` changes the value of a `Result`, and `map_error` its error.
+- `E` may be several errors: `Result<Config, IoError | JsonError>`. A `Result` with fewer errors can be used there too. One with
+  several cannot be saved in a store's file, which could not tell them apart.
+- `items.validate(f)` calls `f` on every element and gives a `Result<U[], E[]>`: all results, or all errors.
+  `f` must have a single error type, because a list holds one type. An enum can gather several.
+- A program can have its own type named `Result`. The library then still means the built-in one.
 
 ## 6. Entities
 ```
@@ -915,24 +935,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
 
 ### Functional programming
-```
-enum Result<T, E> {
-    Ok(T value)
-    Failed(E error)
-}
-
-var! prepare = load.then(resize).then(sharpen)
-var! add_tax = add_percent.partial(19)
-Result<Config, IoError> result = attempt(() => try load(path))
-Person moved = person with { address.city: "Cluj" }
-```
-- `f.then(g)` is a function that calls `f` and gives its result to `g`. It can fail with the errors of both, is pure if both are,
-  and sendable if both are. `f.partial(5)` fills in the first argument.
-- `attempt(work)` turns an error into a value, and `result.get()` turns it back: it gives the value or fails. `map` changes
-  the value of a `Result`, and `map_error` its error. In a `Result`, `E` may be several errors: `Result<Config, IoError | JsonError>`.
-  `try` and `catch` stay the usual way; a `Result` is for errors that are kept or sent on.
-- `items.validate(f)` calls `f` on every element and gives a `Result<U[], E[]>`: all results, or all errors.
-  `f` must have a single error type, because a list holds one type. An enum can gather several.
 - `with` reaches into `data` inside `data`: `person with { address.city: "Cluj" }`.
 - `memo Int paths(Int x, Int y) { ... }` remembers the results of a pure function. Its parameters must be usable as keys. Each
   domain remembers up to 10,000 results and forgets the oldest; `memo(most: 100)` changes that.
@@ -1071,7 +1073,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. `Result`, joining functions and lazy sequences.
+1. Lazy sequences, `with` inside `data`, `memo` and calls that need no stack.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
 3. `Limit`, `broadcast`, `SharedMap` and what is left.
 

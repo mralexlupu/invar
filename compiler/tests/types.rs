@@ -578,6 +578,54 @@ fn types_get_an_order() {
     ]);
 }
 
+#[test]
+fn results_and_joined_functions() {
+    let start = "data A(Int n)\ndata B(Int n)\nInt a(Int n) fails A => if n > 1 { fail A(n) } else { n }\nInt b(Int n) fails B => if n > 1 { fail B(n) } else { n }\n";
+    for good in [
+        "Result<Int, A> f() => attempt(() => try a(1))",
+        "Result<Int, A | B> f() => attempt(() => try a(1) + try b(1))\nResult<Int, B | A> g() => f()",
+        // Fewer errors than expected.
+        "Result<Int, A | B> f() => attempt(() => try a(1))",
+        "Result<Int, A | B> f() => attempt(() => 1)",
+        "Int f(Result<Int, A | B> r) fails A | B => try r.get()",
+        "Int f() => attempt(() => 1).get()",
+        "Int f(Result<Int, A> r) => match r {\n .Ok(n) => n\n .Failed(e) => e.n\n}",
+        "Int f(Result<Int, A | B> r) => match r {\n .Ok(n) => n\n .Failed(A(n)) => n\n .Failed(B(n)) => -n\n}",
+        "Result<String, B> f(Result<Int, A> r) => r.map(n => \"{n}\").map_error(e => B(e.n))",
+        "Result<Int, A> f() => .Ok(1)\nResult<Int, A> g() => .Failed(A(1))",
+        "Result<Int[], A[]> f(Int[] all) => all.validate(a)",
+        "T f<T, E>(() => T fails E work) fails E => try attempt(work).get()",
+        "Result<Int, A>[] f(Int[] all) => all.map(n => attempt(() => try a(n)))",
+        // The program's own type wins.
+        "data Result(Int n)\nResult f() => Result(1)\nvar! r = attempt(() => 1)\nprint(\"{r}\")",
+        "data Job<E>(() => void fails E work)\nvoid f(Job<A | B> _j) {}",
+        "String text(Int n) => \"{n}\"\nString[] f(Int[] all) fails A => try all.map(a.then(text))",
+        "var! f = a.then(b).then(x => \"{x}\")\nString g() fails A | B => try a.then(b).then(x => \"{x}\")(1)\nprint(f(1) catch \"\")",
+        "Int add(Int x, Int y) => x + y\nInt[] f(Int[] all) => all.map(add.partial(5))",
+        "void hello() { print(\"\") }\nvar! f = hello.then(() => 5)\nprint(\"{f()}\")",
+    ] {
+        accepts(&[&format!("{start}{good}")]);
+    }
+    for (bad, expected) in [
+        ("Result<Int, A> f() => attempt(() => try a(1) + try b(1))", "expected `Result<Int, A>`, found `Result<Int, A | B>`"),
+        ("Int f(Result<Int, A> r) => r.get()", "this can fail with `A`"),
+        ("Int f(Result<Int, A> r) => match r {\n .Ok(n) => n\n}", "does not cover `.Failed(_)`"),
+        ("Int[] f(Int[] all) => try all.validate(a).get()", "`get` would fail with `A[]`"),
+        ("func f(Int[] all) => all.validate(n => try a(n) + try b(n))", "gather them in an enum"),
+        ("data Page<T>(T x)\nvoid f(Page<A | B> _p) {}", "stands for one type"),
+        ("void f(Map<Int, A | B> _p) {}", "only one type can be here"),
+        ("void f(Result<Int, Int | A> _p) {}", "`Int` cannot be an error"),
+        ("func f() => a.then(5)", "`then` needs a function"),
+        ("String text(String s) => s\nfunc f() => a.then(text)", "takes `String`, but the one before gives `Int`"),
+        ("func f() => a.partial(\"x\")", "expected `Int`"),
+        ("func f() => a.partial(1).partial(2)", "takes no values"),
+        ("Int f() => a.then(x => x)(1)", "this can fail with `A`"),
+        ("store S {\n Result<Int, A | B>? r\n}\n_ = S.open(\"x\") catch return", "which of several errors"),
+    ] {
+        rejects(&[(&format!("{start}{bad}"), expected)]);
+    }
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

@@ -232,6 +232,7 @@ impl<'a> Node<'a> {
                 }
                 Func::Declared(_, this) => this.iter().for_each(look),
                 Func::Library(_, _, this, _) => look(this),
+                Func::Joined(a, b) | Func::Partial(a, b) => [a, b].into_iter().for_each(look),
             },
             Node::Slot(slot) => look(&*slot.peek()?),
             Node::Parts(parts) => parts[piece(parts.len())].iter().for_each(look),

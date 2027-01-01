@@ -452,6 +452,27 @@ fn types_with_an_order() {
 }
 
 #[test]
+fn results_and_joined_functions() {
+    let start = "data A(Int n)\nInt a(Int n) fails A => if n > 1 { fail A(n) } else { n }\nInt add(Int x, Int y) => x * 10 + y\n";
+    for (code, expected) in [
+        ("print(\"{attempt(() => try a(1))} {attempt(() => try a(5))}\")", "Ok(1) Failed(A(n: 5))"),
+        ("print(\"{attempt(() => try a(5)).get() catch e { e.n + 1 }} {attempt(() => try a(1)).get() catch 9}\")", "6 1"),
+        ("print(\"{attempt(() => try a(1)).map(n => n + 1)} {attempt(() => try a(5)).map(n => n + 1)} {attempt(() => try a(5)).map_error(e => e.n)} {attempt(() => try a(1)).map_error(e => e.n)}\")", "Ok(2) Failed(A(n: 5)) Failed(5) Ok(1)"),
+        ("print(\"{[1, 0].validate(a)} {[1, 2, 3].validate(a)}\")", "Ok([1, 0]) Failed([A(n: 2), A(n: 3)])"),
+        ("var! f = a.then(x => x + 1).then(x => \"<{x}>\")\nprint(\"{f(1)  catch \"no\"} {f(2) catch \"no\"}\")", "<2> no"),
+        ("print(\"{[1, 2].map(add.partial(5))} {add.partial(1).partial(2)()}\")", "[51, 52] 12"),
+        ("Int n = 1\nvoid hello() { print(\"hello\") }\nhello.then(() => { n = 2 })()\nprint(\"{n}\")", "hello\n2"),
+        ("sendable (Int) => Int g = x => x + 1\nvar! both = g.then(g).partial(1)\nscope s {\n    var! t = s.spawn(both)\n    print(\"{t.join()}\")\n}", "3"),
+        // A failed action inside is undone.
+        ("store S {\n    Int count\n    action go() {\n        count = 5\n        fail A(1)\n    }\n}\nS! s = S.in_memory()\nvar! r = attempt(() => try s.go())\nString! text = match r {\n    .Ok(_) => \"ok\"\n    .Failed(_) => \"failed\"\n}\nprint(\"{text} {s.count}\")", "failed 0"),
+        ("var! r = attempt(() => try a(5))\nmatch r {\n    .Ok(n) => print(\"{n}\")\n    .Failed(A(n)) => print(\"bad {n}\")\n}", "bad 5"),
+    ] {
+        prints(&[(&format!("{start}{code}"), expected)]);
+    }
+    stops(&[("var! f = (Int x) => 1 / x\nprint(\"{attempt(() => f(0))}\")", "divides by zero")]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

@@ -15,7 +15,7 @@ pub(crate) use actors::ActorEnd;
 pub(crate) use pipelines::Pipeline;
 
 use crate::ast::*;
-use crate::check::{ORDER, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{ORDER, RESULT, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -1430,6 +1430,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                 {
                     return self.wait_until_saved(store).map(Some);
                 }
+                if let (Value::Func(_), "then" | "partial", [arg]) = (&value, name.text.as_str(), args) {
+                    let other = self.expr(&arg.value, env)?;
+                    return Ok(Some(Value::Func(Rc::new(if name.text == "then" { Func::Joined(value, other) } else { Func::Partial(value, other) }))));
+                }
                 if let Some((id, promised)) = self.target(&value, &name.text, name.span)? {
                     return self.call_with(id, Some(value), promised, args, span, env).map(Some);
                 }
@@ -1517,6 +1521,16 @@ impl<'a, 'o> Machine<'a, 'o> {
                 self.body(body, &mut env)
             }
             Func::Declared(id, this) => self.call_declared(*id, this.clone(), args, span),
+            Func::Joined(first, next) => {
+                self.guard_stack(span)?;
+                let value = self.call_value(first, args, span)?;
+                // A function that takes nothing ignores it.
+                self.call_value(next, vec![value], span)
+            }
+            Func::Partial(function, value) => {
+                self.guard_stack(span)?;
+                self.call_value(function, std::iter::once(value.clone()).chain(args).collect(), span)
+            }
             Func::Library(group, function, this, ty) => {
                 self.call_library(group, &function.name.text, this.clone(), args, *ty, span)
             }
@@ -2137,6 +2151,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
     match value {
         Value::Str(_) => "Text",
         Value::Enum(ORDER, ..) => "Order",
+        Value::Enum(RESULT, ..) => "Result",
         Value::Int(_) | Value::Sized(..) => "Whole",
         Value::Decimal(_) => "Decimal",
         Value::Date(_) => "Day",
