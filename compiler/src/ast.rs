@@ -16,12 +16,23 @@ pub struct File {
 /// Who can use an item. Later ones include the earlier ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Visibility {
-    /// Only its own file: `private`.
+    /// Only its own file. This is the default.
     Private,
-    /// Every file of the program or package. This is the default.
+    /// Every file of the program or package: `pub`.
     Internal,
     /// Other packages too: `pub ext`.
     External,
+}
+
+impl Visibility {
+    /// How it is written.
+    pub fn word(self) -> &'static str {
+        match self {
+            Visibility::Private => "",
+            Visibility::Internal => "pub",
+            Visibility::External => "pub ext",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

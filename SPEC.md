@@ -14,20 +14,20 @@ The name is a working name until a trademark check is done. So far a parser, mos
 3. A new feature must replace something or remove a common bug.
 
 ## 1. Files and names
-- Source is UTF-8. A file is a module. An item is a declaration outside any type, and who can use it is written before it:
+- Source is UTF-8. A file is a module. An item is a declaration outside any type. What is written before it says who can use it:
 
 | Written | Who can use it |
 |---|---|
-| `private` | Only the same file |
-| nothing | Every file of the program, or of the package it is in |
+| nothing | Only the same file |
+| `pub` | Every file of the program, or of the package it is in |
 | `pub ext` | Other packages too |
 
-- `pub ext { ... }` makes every declaration in it `pub ext`. Use it for several in a row. The block is not a scope: its names
-  are visible in the whole file, as if each had `pub ext` before it. It cannot contain imports, statements, `private` or
-  another `pub ext`. `pub` is never written without `ext`.
+- `pub { ... }` makes every declaration in it `pub`, and `pub ext { ... }` makes them `pub ext`. Use it for several in a row.
+  The block is not a scope: its names are visible in the whole file, as if each had the words before it. It cannot contain
+  imports, statements or another `pub`.
 
 ```
-pub ext {
+pub {
     enum Shelf { Novels, Other }
     data Place(Shelf shelf, Int row)
     Bool is_near(Place place) => place.row < 3
@@ -38,12 +38,13 @@ pub ext {
 - `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.
 - Standard modules (`fs`, `json`, `ui`, `env`, `hash`) and widgets need no import. `import notes.storage`
   brings in your own module, from `notes/storage.invar` in the folder of the entry file. Imports come first in a file.
-- An import makes every item of the module that is not `private` usable by its name, or with the module in front: `load()` or
+- An import makes every `pub` and `pub ext` item of the module usable by its name, or with the module in front: `load()` or
   `storage.load()`. A file's own names win over imported ones. If two modules have the same name, using it needs the
   module in front. A name imported by a module is not passed on to those who import it.
 - Files may import each other. The entry file cannot be imported, and an unknown module is a compile error.
-- Members are usable wherever their type is; `pub ext` is only for items. An item mentions only types that can be used
-  wherever it can: a `pub ext` item only `pub ext` types, and only a `private` item mentions `private` types.
+- Members are usable wherever their type is; `pub` is only for items. A `pub` item mentions only types that are `pub` or
+  `pub ext`, and a `pub ext` item only types that are `pub ext`.
+- Where these rules say `pub`, they also mean `pub ext`, unless they name both.
 - `extend` applies to the whole program, whichever file it is in. A type cannot get two members with the same name.
   Members that the library gives a type count too.
 - `invar test app.invar` also runs the tests of the modules. Stores in one program have different names, and so do the
@@ -246,7 +247,7 @@ pub ext {
 ## 4. Functions
 - `Float area(Float radius) { ... }`. A function that returns nothing has the return type `void`.
 - `func` in place of the return type asks the compiler to infer the result, the errors and purity.
-  `pub ext` and recursive functions must state them.
+  `pub` and recursive functions must state them.
 - Function bodies use `return`. A single expression can be written `Int double(Int x) => x * 2`.
 - `x => expr` and `(a, b) => { ... }` are closures. Their type is written `(Int, Int) => Int`. A function's name
   without parentheses is a function value. A closure may state the types of its parameters, all or none:
@@ -279,7 +280,7 @@ comparisons, which cannot be chained; `not`; `and`; `or`; `??` and `catch`. So `
 
 ### Purity
 A pure function changes nothing outside itself and does no input or output, including reading the clock. It may read
-entity state. `pub ext pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
+entity state. `pub pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
 A trait's function counts as impure unless the trait marks it `pure`.
 
 `memo Int paths(Int x, Int y) { ... }` remembers the results of a function, which must be pure. Its parameters must be usable as
@@ -630,7 +631,7 @@ extend<T: Ord> T[] {
 - At most one task per processor core computes at a time. The others wait for their turn, or for what they need.
 - Each domain collects its own circles, without stopping the others.
 - To send a buffer to another domain, `freeze` it and send the list. Changing the data there takes a copy.
-- Whether a function can suspend is inferred. For a `pub ext` function it is part of the module's recorded interface.
+- Whether a function can suspend is inferred. For a `pub` function it is part of the module's recorded interface.
 
 This rules out data races. It does not rule out waiting in a circle or logic races: within a domain, entity state can change
 across any call that suspends.
@@ -834,7 +835,7 @@ extern "C" from "cjson" {
 }
 
 // How many items a JSON list has, or none if the text is not JSON.
-Int32? count_items(String json) {
+pub Int32? count_items(String json) {
     Tree! tree = unsafe { parse(json) } ?? return none
     defer unsafe { free(tree) }
     return unsafe { size(tree) }
@@ -1025,7 +1026,7 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 ### Constants
 - The compiler computes a `const` while compiling, and may call pure functions: `const Int[] PRIMES = primes_below(1000)`.
   A panic there is a compile error, and so is a computation that takes too many steps.
-- Any pure function can be used; there is no separate kind of constant function. A `pub ext` function must be marked `pure`.
+- Any pure function can be used; there is no separate kind of constant function. A `pub` function must be marked `pure`.
 - Constants that hold an entity, `Buffer`, `Mutex` or `Atomic` are still made while the program runs.
 - `assert RATES.contains(DEFAULT_RATE)` outside any function is checked while compiling. It may use only constants.
 - `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text. Both work only in a `const`. The path
@@ -1137,14 +1138,15 @@ sign = "signtool sign /fd SHA256 /a {file}"
   differ. There is no central registry for now.
 - A version in `[packages]` is the lowest one that is accepted. If several packages need the same one, the build takes the
   highest of those versions. If their first numbers differ, as in 1.4.0 and 2.3.0, it stops and names the packages.
-- A program can import and use only the `pub ext` items of a package. Its other items can change without breaking anyone.
+- A program can import and use only the `pub ext` items of a package. The others can change without breaking anyone.
 - A package lists what it uses, as in `uses = ["network"]`: `files`, `network`, `programs` or `unsafe`. The compiler checks the
   list. With `unsafe` it cannot, so that approval covers everything.
 - The app approves each package by name, also indirect ones. An update that uses more stops the build until it is approved.
 - `invar build` runs the `sign` command on the finished file. Only the app's own `invar.toml` can set one.
 
 ### Documentation
-- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub ext` items.
+- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub` items. For a package
+  it shows only those that are `pub ext`.
 - Code between ` ``` ` lines runs with `invar test`, so an example that stops working is noticed.
 
 ### Finding bugs

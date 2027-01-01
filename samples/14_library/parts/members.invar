@@ -1,6 +1,6 @@
 // Files can import each other, so entities can link in both directions.
 import parts.books
 
-entity Member(String name) {
+pub entity Member(String name) {
     many Loan loans by member
 }
