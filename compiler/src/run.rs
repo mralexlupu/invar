@@ -3,6 +3,7 @@
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
 mod actors;
+mod afters;
 mod circles;
 mod clock;
 mod parallel;
@@ -27,7 +28,7 @@ use crate::sources::Sources;
 use crate::tasks::{Hub, Scope, Token};
 use crate::types::{SIZED, Ty};
 use crate::value::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +75,8 @@ pub(crate) fn unsupported<'a, T>(span: Span, what: &str) -> Eval<'a, T> {
 #[derive(Clone, Copy)]
 enum Attachment<'a> {
     Computed(&'a Expr),
+    /// A computed property of an entity that remembers its value.
+    Lazy(&'a Expr),
     Function(usize),
 }
 
@@ -117,6 +120,8 @@ struct Mark {
     start: usize,
     /// Fields whose old values are already in the log.
     saved: HashSet<(usize, usize)>,
+    /// How many `after` there were to run when it started.
+    afters: usize,
 }
 
 /// Something that can be assigned.
@@ -163,6 +168,13 @@ pub(crate) struct Machine<'a, 'o> {
     circles: Circles<'a>,
     /// Entities with rules that read other entities, so any change may affect them.
     wide: Vec<Weak<Entity<'a>>>,
+    /// Goes up with every change of an entity or a table.
+    version: u64,
+    /// What the `lazy` properties that are running have read.
+    tracing: Vec<Reads<'a>>,
+    /// It runs tests, in which `after` runs only if a store asks for it.
+    pub is_test: bool,
+    afters: afters::Afters<'a>,
     /// While checking a rule: whose rule it is, and whether it has read another entity.
     reading: Option<(*const Entity<'a>, bool)>,
     log: Vec<Change<'a>>,
@@ -222,6 +234,10 @@ impl<'a, 'o> Machine<'a, 'o> {
             circles: Circles::new(),
             wide: Vec::new(),
             reading: None,
+            version: 0,
+            tracing: Vec::new(),
+            is_test: false,
+            afters: afters::Afters::default(),
             log: Vec::new(),
             marks: Vec::new(),
             saved: Vec::new(),
@@ -245,7 +261,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         for attached in &program.attached {
             let members = machine.attached.entry(&attached.ty).or_default();
             for computed in &attached.computed {
-                members.entry(&computed.name.text).or_insert(Attachment::Computed(computed.value));
+                members.entry(&computed.name.text).or_insert(if computed.is_lazy { Attachment::Lazy(computed.value) } else { Attachment::Computed(computed.value) });
             }
             for &id in &attached.functions {
                 members.entry(&program.functions[id].decl.name.text).or_insert(Attachment::Function(id));
@@ -280,6 +296,8 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.log.clear();
         self.marks.clear();
         self.reading = None;
+        self.tracing.clear();
+        self.afters = afters::Afters::default();
         self.next_id.store(1, Ordering::Relaxed);
     }
 
@@ -754,6 +772,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let mut value = std::mem::replace(&mut entity.fields.borrow_mut()[*field], Value::Void);
                 let result = walk(self, &mut value, &place.steps, change);
                 entity.fields.borrow_mut()[*field] = value;
+                self.changed(entity);
                 result
             }
         }
@@ -1150,6 +1169,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         match self.program.targets.get(&span) {
             Some(Target::Attached(ty)) => match self.attached.get(ty).and_then(|m| m.get(name)).copied() {
                 Some(Attachment::Computed(body)) => return self.computed(body, value, span).map(Some),
+                Some(Attachment::Lazy(body)) => return self.lazy(body, value, span).map(Some),
                 Some(Attachment::Function(id)) => {
                     return Ok(Some(Value::Func(Rc::new(Func::Declared(id, Some(value.clone()))))));
                 }
@@ -1181,6 +1201,56 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.expr(body, &mut Env { vars: Vec::new(), this: Some(this.clone()), kinds })
     }
 
+    /// Notes that an entity changed, or the tables of a store.
+    fn changed(&mut self, entity: &Entity<'a>) {
+        entity.version.set(entity.version.get() + 1);
+        self.version += 1;
+    }
+
+    fn count_stores(&self) -> usize {
+        self.stores.iter().filter_map(Weak::upgrade).filter(|s| !s.is_gone()).count()
+    }
+
+    /// A `lazy` property. It runs again only if something that it read has changed.
+    fn lazy(&mut self, body: &'a Expr, this: &Value<'a>, span: Span) -> Eval<'a> {
+        let Value::Entity(entity) = this else { return self.computed(body, this, span) };
+        let code = std::ptr::from_ref(body) as usize;
+        let known = entity.lazy.borrow().iter().find(|r| r.code == code).map(|r| (r.value.clone(), r.reads.clone(), r.checked));
+        if let Some((value, reads, checked)) = known {
+            let is_right = match reads.stores {
+                Some(stores) => checked == self.version && stores == self.count_stores(),
+                None => checked == self.version || reads.entities.values().all(|(e, version)| e.upgrade().is_some_and(|e| e.version.get() == *version)),
+            };
+            if is_right {
+                if let Some(known) = entity.lazy.borrow_mut().iter_mut().find(|r| r.code == code) {
+                    known.checked = self.version;
+                }
+                self.also_reads(&reads);
+                return Ok(value);
+            }
+        }
+        self.tracing.push(Reads::default());
+        let result = self.computed(body, this, span);
+        let reads = Rc::new(self.tracing.pop().unwrap_or_default());
+        let value = result?;
+        self.also_reads(&reads);
+        let mut all = entity.lazy.borrow_mut();
+        all.retain(|r| r.code != code);
+        all.push(Remembered { code, value: value.clone(), reads, checked: self.version });
+        Ok(value)
+    }
+
+    /// The code around a `lazy` property depends on what that read, also if it did not run now.
+    fn also_reads(&mut self, reads: &Reads<'a>) {
+        if let Some((owner, wide)) = &mut self.reading {
+            *wide |= reads.stores.is_some() || reads.entities.keys().any(|e| *e != *owner as usize);
+        }
+        if let Some(outer) = self.tracing.last_mut() {
+            outer.stores = outer.stores.or(reads.stores);
+            outer.entities.extend(reads.entities.iter().map(|(at, (entity, version))| (*at, (entity.clone(), *version))));
+        }
+    }
+
     pub fn implementation(&self, function: &'a Function, value: &Value<'a>, span: Span) -> Eval<'a, usize> {
         let all = self.implementations.get(&(function as *const Function));
         match all.and_then(|all| all.iter().find(|(ty, _)| value.has_type(ty))) {
@@ -1193,6 +1263,11 @@ impl<'a, 'o> Machine<'a, 'o> {
         let part = self.part(entity, name);
         if let Some((owner, wide)) = &mut self.reading {
             *wide |= !std::ptr::eq(*owner, Rc::as_ptr(entity)) || matches!(part, Some(Part::Many(..)));
+        }
+        let stores = if matches!(part, Some(Part::Many(..))) && !self.tracing.is_empty() { Some(self.count_stores()) } else { None };
+        if let Some(reads) = self.tracing.last_mut() {
+            reads.entities.entry(key(entity)).or_insert_with(|| (Rc::downgrade(entity), entity.version.get()));
+            reads.stores = reads.stores.or(stores);
         }
         Ok(Some(match part {
             None if name == "id" => Value::Id(entity.ty, entity.id),
@@ -1223,6 +1298,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                         Value::Entity(e) => match self.entity_member(&e.clone(), &step.text, span)? {
                             None => match self.attached.iter().filter(|(ty, _)| ty.id() == Some(e.ty)).find_map(|(_, m)| m.get(step.text.as_str())).copied() {
                                 Some(Attachment::Computed(body)) => Some(self.computed(body, &value, span)?),
+                                Some(Attachment::Lazy(body)) => Some(self.lazy(body, &value, span)?),
                                 _ => None,
                             },
                             found => found,
@@ -1350,7 +1426,15 @@ impl<'a, 'o> Machine<'a, 'o> {
                     self.build_variant(id, variant, list, env).map(Some)
                 }
                 TypeKindInfo::Entity(info) if info.is_store && name.text == "in_memory" => {
-                    self.create(id, Vec::new(), span).map(Some)
+                    let waits = match list {
+                        [arg] => self.expr(&arg.value, env)?.is_true(),
+                        _ => false,
+                    };
+                    let store = self.create(id, Vec::new(), span)?;
+                    if let Value::Entity(store) = &store {
+                        store.waits.set(waits);
+                    }
+                    Ok(Some(store))
                 }
                 TypeKindInfo::Entity(info) if info.is_store => {
                     let [arg] = list else { return unsupported(span, "this") };
@@ -1777,7 +1861,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             bind(&mut env, &param.name.text, value);
         }
         if let Some((when, _)) = info.action {
-            return self.action(&info.decl.name.text, when, body, &mut env);
+            return self.action(id, when, body, &mut env, span);
         }
         loop {
             match self.body(body, &mut env) {
@@ -1948,11 +2032,15 @@ impl<'a, 'o> Machine<'a, 'o> {
             removed: false.into(),
             owner: 0.into(),
             place: 0.into(),
+            version: 0.into(),
+            lazy: Default::default(),
+            waits: false.into(),
         });
         if info.is_store {
             entity.owner.set(key(&entity));
             self.stores.retain(|s| s.strong_count() > 0);
             self.stores.push(Rc::downgrade(&entity));
+            self.version += 1;
         }
         self.track_entity(&entity);
         if !self.marks.is_empty() {
@@ -1989,7 +2077,9 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    fn action(&mut self, name: &str, when: Option<&'a Expr>, body: &'a Body, env: &mut Env<'a>) -> Eval<'a> {
+    fn action(&mut self, id: usize, when: Option<&'a Expr>, body: &'a Body, env: &mut Env<'a>, span: Span) -> Eval<'a> {
+        let name = &self.program.functions[id].decl.name.text;
+        let after = self.plan_after(id, env, span);
         if let Some(Value::Entity(this)) = &env.this
             && this.removed.get()
         {
@@ -2001,7 +2091,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         {
             return self.failure("NotAllowed", format!("`{name}` is not allowed now"));
         }
-        self.marks.push(Mark { start: self.log.len(), saved: HashSet::new() });
+        self.marks.push(Mark { start: self.log.len(), saved: HashSet::new(), afters: self.afters.planned.len() });
         let mut result = self.body(body, env);
         if result.is_ok()
             && self.marks.len() == 1
@@ -2018,12 +2108,18 @@ impl<'a, 'o> Machine<'a, 'o> {
         match result {
             // The program ends, so there is nothing to undo.
             Err(Stop::Crash(_)) => return result,
-            Err(_) => self.undo(),
-            Ok(_) => {}
+            Err(_) => {
+                self.undo();
+                // An action that was undone never happened.
+                let before = self.marks.last().map_or(0, |m| m.afters);
+                self.afters.planned.truncate(before);
+            }
+            Ok(_) => self.afters.planned.extend(after),
         }
         self.marks.pop();
         if self.marks.is_empty() {
             self.log.clear();
+            self.start_afters()?;
         }
         result
     }
@@ -2033,7 +2129,10 @@ impl<'a, 'o> Machine<'a, 'o> {
         let start = self.marks.last().map_or(0, |m| m.start);
         while self.log.len() > start {
             match self.log.pop() {
-                Some(Change::Field(entity, field, old)) => entity.fields.borrow_mut()[field] = old,
+                Some(Change::Field(entity, field, old)) => {
+                    entity.fields.borrow_mut()[field] = old;
+                    self.changed(&entity);
+                }
                 Some(Change::Added(store, table, item)) => {
                     let mut tables = store.tables.borrow_mut();
                     let items = Arc::make_mut(&mut tables[table]);
@@ -2042,11 +2141,14 @@ impl<'a, 'o> Machine<'a, 'o> {
                     }
                     item.stored.set(false);
                     item.owner.set(0);
+                    drop(tables);
+                    self.changed(&store);
                 }
                 Some(Change::Removed(store, table, index, item)) => {
                     Arc::make_mut(&mut store.tables.borrow_mut()[table]).insert(index, Value::Entity(item.clone()));
                     item.stored.set(true);
                     item.removed.set(false);
+                    self.changed(&store);
                 }
                 Some(Change::Created(..)) | None => {}
             }
@@ -2268,6 +2370,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 return crash(span, format!("this `{}` was removed, so it cannot be added again", self.program.types[item.ty].name));
             }
             Arc::make_mut(&mut store.tables.borrow_mut()[table]).push(value.clone());
+            self.changed(&store);
             item.stored.set(true);
             item.owner.set(key(&store));
             item.place.set(table + 1);
@@ -2277,6 +2380,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         let Some(index) = place else { return Ok(Value::Void) };
         self.unlink(item)?;
         Arc::make_mut(&mut store.tables.borrow_mut()[table]).remove(index);
+        self.changed(&store);
         item.stored.set(false);
         item.removed.set(true);
         self.log.push(Change::Removed(store.clone(), table, index, item.clone()));
@@ -2326,6 +2430,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         for (holder, field, value) in changes {
             self.save(&holder, field);
             holder.fields.borrow_mut()[field] = value;
+            self.changed(&holder);
         }
         Ok(())
     }

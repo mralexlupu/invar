@@ -421,6 +421,36 @@ entity Invoice(Customer! customer) {
 - If an entity type has rules or a table, it can be created, and its fields assigned, only in actions. Closures inside an
   action do not count, because they could run later. The same goes for changing a table.
 
+### After an action
+```
+store Books {
+    table Loan loans
+    action lend(Book book, Member member) { ... }
+
+    after lend(book, member) {
+        try mail.send(member.email, "Enjoy {book.title}")
+    }
+}
+```
+- `after` runs once the outermost action has succeeded, and never for one that was undone. It takes the action's parameters,
+  and may do input and output and call other actions. An action has at most one.
+- It runs in a task that takes turns with the rest of the program, as with `s.start`, so it begins when that waits. The caller
+  does not wait for it, but the program does before it ends, unless it ends because of an error or a panic. At most 16 of them run
+  at a time, and the others follow in order.
+- The action stays done if `after` fails. The error is shown like one from `ui.start`, or printed if no window is open.
+- It is not repeated after a crash, so it suits a notification but not something that must happen exactly once.
+- In a test, `after` does not run, unless the store is made with `Books.in_memory(after: true)`. Then each call of an action
+  waits until its `after` is done, so the test can check the result.
+- Other outside services are passed in as a trait, so that a test can supply its own. Nothing replaces functions in secret.
+
+### Lazy properties
+- `lazy Summary summary => summarize(sales)` in an entity or store is a computed property that remembers its value. It runs
+  when first read, and again only after something it read has changed.
+- It always gives the same value as it would without `lazy`; only the speed differs. It must be pure and is never saved.
+- Each domain, entity and store has a number that goes up with every change, also when an action is undone. Reading a lazy
+  property first compares the number of the domain. Only if that differs does it check the entities and stores it read.
+- One that reads a `many ... by` runs again after any change in the domain, because any entity could be the one that links.
+
 ### Stores
 - `table Customer customers` holds every `Customer` in the store. `add` returns the entity; `remove` deletes it.
   Tables change only in the store's actions. An entity type has at most one table, and a new entity of that type must
@@ -1079,34 +1109,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 
 ### More collections
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
-
-### After an action
-```
-store Books {
-    table Loan loans
-    action lend(Book book, Member member) { ... }
-
-    after lend(book, member) {
-        try mail.send(member.email, "Enjoy {book.title}")
-    }
-}
-```
-- `after` runs once the outermost action has succeeded, and never for one that was undone. It takes the action's parameters,
-  and may do input and output and call other actions.
-- It runs as a task of its own in the same domain. The caller does not wait for it, but the program does before it ends.
-- The action stays done if `after` fails. The error is shown like one from `ui.start`, or printed if no window is open.
-- It is not repeated after a crash, so it suits a notification but not something that must happen exactly once.
-
-- In a test, `after` does not run, unless the store is made with `Books.in_memory(after: true)`. Then each call of an action
-  waits until its `after` is done, so the test can check the result.
-- Other outside services are passed in as a trait, so that a test can supply its own. Nothing replaces functions in secret.
-
-### Lazy properties
-- `lazy Summary summary => summarize(sales)` in an entity or store is a computed property that remembers its value. It runs
-  when first read, and again only after something it read has changed.
-- It always gives the same value as it would without `lazy`; only the speed differs. It must be pure and is never saved.
-- Each domain, entity and store has a number that goes up with every change, also when an action is undone. Reading a lazy
-  property first compares the number of the domain. Only if that differs does it check the entities and stores it read.
 
 ### Forgotten resources
 - The compiler warns if a local gets a new value with a `close` function, and it is never closed, returned, stored or passed

@@ -201,6 +201,11 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     /// `s.start(function)`: a task that takes turns with this code. It gets its first turn when this code waits.
     pub(super) fn start(&mut self, scope: &Arc<Scope<'a>>, function: Value<'a>, span: Span) -> Eval<'a> {
+        self.start_with(scope, move |machine| machine.call_value(&function, Vec::new(), span), span)
+    }
+
+    /// As `start`, for work that is not a function of the program.
+    pub(super) fn start_with(&mut self, scope: &Arc<Scope<'a>>, work: impl FnOnce(&mut Self) -> Eval<'a> + 'a, span: Span) -> Eval<'a> {
         let stack = match DefaultStack::new(crate::TASK_STACK) {
             Ok(stack) => stack,
             Err(error) => return crash(span, format!("cannot start a task: {error}")),
@@ -226,7 +231,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             machine.turns.pause = pause;
             machine.stack_base = stack_address();
             let result = match machine.go_on() {
-                Ok(()) => machine.call_value(&function, Vec::new(), span),
+                Ok(()) => work(machine),
                 Err(stop) => Err(stop),
             };
             machine.end_task(&task, &own, &own_scope, result, span);

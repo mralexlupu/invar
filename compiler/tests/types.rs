@@ -838,6 +838,26 @@ fn constants_that_cannot_be_computed() {
     assert!(found.errors.len() == 2 && found.errors.iter().all(|d| d.message.contains("needs its own value")), "{:?}", found.errors);
 }
 
+#[test]
+fn after_and_lazy_are_checked() {
+    let entity = |body: &str| "entity E(Int n) {\n action go(Int a) { n = a }\n @\n}\nstore S {\n table E all\n}".replace('@', body);
+    for (body, message) in [
+        ("after go() { print(\"\") }", "`go` has 1 parameter, and this has 0"),
+        ("after went(a) { print(\"{a}\") }", "has no action `went`"),
+        ("after go(b) { n = b }", "can only change in an action"),
+        ("after go(b) { self.go(b) }", "can fail with"),
+        ("after go(_b) { print(\"\") }\n after go(_b) { print(\"\") }", "there are two `after`"),
+        ("lazy Int x = 3", "only a computed property can be `lazy`"),
+        ("lazy Int f() => 3", "only a computed property can be `lazy`"),
+        ("lazy Int x => \"a\"", "expected `Int`"),
+        ("lazy Int x => s()\n}\nInt s() {\n print(\"\")\n return 1", "must be pure"),
+    ] {
+        rejects(&[(&entity(body), message)]);
+    }
+    rejects(&[("data D(Int n) {\n lazy Int y => n\n}", "only entities and stores have `lazy`"), ("store S {\n Int n\n}\nS! s = S.in_memory(after: 1)\nprint(\"{s.n}\")", "expected `Bool`")]);
+    accepts(&[&entity("after go(b) { try go(b + 1) }\n lazy (Int, Int) x => (n, n)\n Int after\n Int lazy")]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

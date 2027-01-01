@@ -331,6 +331,10 @@ impl<'a> Machine<'a, '_> {
         self.window.scopes.as_ref().is_some_and(|(handlers, tasks)| Arc::ptr_eq(handlers, scope) || Arc::ptr_eq(tasks, scope))
     }
 
+    pub(super) fn has_open_window(&self) -> bool {
+        self.window.is_open
+    }
+
     /// Shows an error in the window, after those that wait already.
     pub(super) fn report(&mut self, error: &Value<'a>) {
         let text = self.explain(error);

@@ -614,6 +614,15 @@ try ui.run(\"S\", S(out, inbox))
 print(\"closed\")";
 
 #[test]
+fn a_window_shows_why_an_after_failed() {
+    let source = "store S {\n Int n\n action go() { n += 1 }\n after go() {\n  try fs.write_text(\"/no/such/folder/x\", \"\")\n }\n}\nentity E(S s) {\n func go() { try s.go() }\n view {\n  Text(\"n {s.n}\")\n  Button(\"Go\", go)\n }\n}\ntry ui.run(\"E\", E(S.in_memory()))";
+    with(source, |user| {
+        user.click("Go");
+        user.waits_for(|u| u.shows("n 1") && u.error() != "");
+    });
+}
+
+#[test]
 fn a_window_responds_while_a_handler_waits() {
     let out = with(WAITING, |user| {
         user.click("Wait");

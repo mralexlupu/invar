@@ -84,6 +84,9 @@ impl<'a> Machine<'a, '_> {
                     removed: false.into(),
                     owner: 0.into(),
                     place: place.into(),
+                    version: 0.into(),
+                    lazy: Default::default(),
+                    waits: false.into(),
                 });
                 links.insert((ty, *entity_id), entity.clone());
                 entities.push(entity);
@@ -103,6 +106,7 @@ impl<'a> Machine<'a, '_> {
         self.next_id.fetch_max(header.next_id, Ordering::Relaxed);
         self.stores.retain(|s| s.strong_count() > 0);
         self.stores.push(Rc::downgrade(&store));
+        self.version += 1;
         all.iter().flatten().for_each(|entity| self.entities.push(entity));
 
         // The rules may be newer than the file, or something else may have changed it.
@@ -274,6 +278,7 @@ impl<'a> Machine<'a, '_> {
 
     /// Saves what is left when the program ends. `problem` is why it ended early, if it did.
     pub fn finish(&mut self, mut problem: Option<Diag>) -> Option<Diag> {
+        problem = self.finish_afters(problem);
         for mut store in std::mem::take(&mut self.saved) {
             let Err(lost) = store.saver.close() else { continue };
             let message = format!("the last changes to {} are lost: {lost}", store.path);

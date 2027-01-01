@@ -707,6 +707,13 @@ impl Parser {
             };
             return Ok(MemberKind::Action { function, when });
         }
+        if self.is_soft("after") {
+            self.advance();
+            let action = self.name("an action")?;
+            self.expect("(")?;
+            let params = self.list(")", |p| p.name("a parameter of the action"))?;
+            return Ok(MemberKind::After { action, params, body: Body::Block(self.within(Context::default(), Self::block)?) });
+        }
         if self.is_word("upgrade") && matches!(self.ahead(1).tok, Tok::Int(_)) {
             self.advance();
             let version = self.version()?;
@@ -736,7 +743,8 @@ impl Parser {
         if self.is_word("view") && (self.ahead_is(1, "{") || self.name_ahead(1).is_some()) {
             return Ok(MemberKind::View(self.view()?));
         }
-        if let Some(function) = self.function_start(BodyRule::Required)? {
+        let lazy = if self.is_word("lazy") && matches!(self.ahead(1).tok, Tok::Word(_)) || self.is_word("lazy") && self.ahead_is(1, "(") { Some(self.advance()) } else { None };
+        if lazy.is_none() && let Some(function) = self.function_start(BodyRule::Required)? {
             return Ok(MemberKind::Function(function));
         }
         if self.is_word("var") {
@@ -752,7 +760,10 @@ impl Parser {
             if constant {
                 self.diags.push(Diag::new(name.span, "a computed property is never assigned").help("remove the `!`"));
             }
-            return Ok(MemberKind::Computed { ty, name, value: self.expr()? });
+            return Ok(MemberKind::Computed { ty, name, value: self.expr()?, lazy });
+        }
+        if let Some(span) = lazy {
+            return Err(Diag::new(span, "only a computed property can be `lazy`").help(format!("write something like `lazy Int {} => ...`", name.text)));
         }
         let value = if self.eat("=") { Some(self.expr()?) } else { None };
         if constant && value.is_none() {

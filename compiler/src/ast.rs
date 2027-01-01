@@ -115,10 +115,13 @@ pub struct Member {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MemberKind {
     Field { ty: Type, constant: bool, name: Name, value: Option<Expr> },
-    Computed { ty: Type, name: Name, value: Expr },
+    /// With `lazy`, it remembers its value.
+    Computed { ty: Type, name: Name, value: Expr, lazy: Option<Span> },
     Function(Function),
     /// The function always has an inferred result and a block for a body.
     Action { function: Function, when: Option<Expr> },
+    /// `after lend(book, member) { ... }`: what to do once that action has succeeded.
+    After { action: Name, params: Vec<Name>, body: Body },
     Rule { text: String, condition: Expr },
     /// `many Invoice invoices by customer`
     Many { ty: Type, name: Name, by: Name },

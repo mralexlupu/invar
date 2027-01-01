@@ -50,6 +50,9 @@ impl<'a> Machine<'a, '_> {
                     removed: false.into(),
                     owner: 0.into(),
                     place: 0.into(),
+                    version: 0.into(),
+                    lazy: Default::default(),
+                    waits: false.into(),
                 });
                 links.insert((entity_step.ty, id), entity.clone());
                 entities.push((entity, cells));

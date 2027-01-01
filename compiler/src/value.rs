@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
@@ -485,6 +485,31 @@ pub(crate) struct Entity<'a> {
     pub owner: Cell<usize>,
     /// Which of that store's tables it is in, counted from 1. It is 0 for the store itself.
     pub place: Cell<usize>,
+    /// Goes up with every change.
+    pub version: Cell<u64>,
+    /// The values of its `lazy` properties.
+    pub lazy: Watched<Vec<Remembered<'a>>>,
+    /// For a store: an action waits for what its `after` does, as tests want it.
+    pub waits: Cell<bool>,
+}
+
+/// The value of a `lazy` property, and what it was made from.
+pub(crate) struct Remembered<'a> {
+    /// The address of its code.
+    pub code: usize,
+    pub value: Value<'a>,
+    pub reads: Rc<Reads<'a>>,
+    /// The number of the domain when this was last found to be right.
+    pub checked: u64,
+}
+
+/// What some code read.
+#[derive(Default)]
+pub(crate) struct Reads<'a> {
+    /// The entities, by address, and their versions.
+    pub entities: HashMap<usize, (Weak<Entity<'a>>, u64)>,
+    /// It searched the stores for links, so any change can matter. This is how many stores there were.
+    pub stores: Option<usize>,
 }
 
 impl Entity<'_> {

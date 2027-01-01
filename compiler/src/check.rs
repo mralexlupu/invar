@@ -169,6 +169,8 @@ pub(crate) struct Program<'a> {
     pub asserts: Vec<&'a Stmt>,
     /// Each `embed(...)` and `embed_text(...)`.
     pub embeds: HashSet<Span>,
+    /// What to do after an action, by its place in `functions`: the names of its parameters, and the code.
+    pub afters: HashMap<usize, (&'a [Name], &'a Body_)>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
     /// The calls with which a function ends by calling itself.
@@ -238,8 +240,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts, embeds, defaults, kinds, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts: asserts.into_iter().map(|(_, stmt)| stmt).collect(), embeds, defaults, kinds, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts, embeds, afters, defaults, kinds, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts: asserts.into_iter().map(|(_, stmt)| stmt).collect(), embeds, afters, defaults, kinds, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -425,6 +427,7 @@ pub(crate) struct Computed<'a> {
     pub ty: Ty,
     pub value: &'a Expr,
     pub node: usize,
+    pub is_lazy: bool,
 }
 
 /// Functions, computed properties and traits that belong to a type.
@@ -602,6 +605,7 @@ struct Checker<'a> {
     constant_names: Vec<(String, bool)>,
     asserts: Vec<(usize, &'a Stmt)>,
     embeds: HashSet<Span>,
+    afters: HashMap<usize, (&'a [Name], &'a Body_)>,
     files: Option<&'a Sources>,
     /// Checking the value of a module constant.
     in_const: bool,
@@ -673,6 +677,7 @@ impl<'a> Checker<'a> {
             constant_names: Vec::new(),
             asserts: Vec::new(),
             embeds: HashSet::new(),
+            afters: HashMap::new(),
             files: None,
             in_const: false,
             runs_early: Vec::new(),
@@ -1181,7 +1186,7 @@ impl<'a> Checker<'a> {
                     Some(name) => name,
                     None => continue,
                 },
-                MemberKind::Rule { .. } => continue,
+                MemberKind::Rule { .. } | MemberKind::After { .. } => continue,
                 MemberKind::Upgrade { version, .. } => {
                     if !is_store {
                         self.error_help(version.span, "only a store has upgrade steps", "move this to the store that saves it");
@@ -1398,10 +1403,13 @@ impl<'a> Checker<'a> {
         }
         for member in members {
             let name = match &member.kind {
-                MemberKind::Computed { ty, name, value } => {
+                MemberKind::Computed { ty, name, value, lazy } => {
                     let (ty, node) = (self.resolve(ty), self.node());
                     self.must_be_pure.push((node, name.span, format!("the computed property `{}`", name.text)));
-                    attached.computed.push(Computed { name, ty, value, node });
+                    attached.computed.push(Computed { name, ty, value, node, is_lazy: lazy.is_some() });
+                    if let (Some(span), false) = (lazy, is_entity) {
+                        self.error_help(*span, "only entities and stores have `lazy` properties", "remove the `lazy`; `memo` before a pure function remembers results too");
+                    }
                     if !is_entity {
                         self.told.insert(node);
                     }
@@ -2677,6 +2685,7 @@ impl<'a> Checker<'a> {
                         c.check(value, &ty);
                     });
                 }
+                MemberKind::After { action, params, body } => self.check_after(node, id, action, params, body),
                 MemberKind::Rule { condition, .. } => {
                     self.must_be_pure.push((node, condition.span, "a rule".into()));
                     if self.entity(id).is_none() {
@@ -2690,6 +2699,33 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn check_after(&mut self, node: usize, id: usize, action: &Name, params: &'a [Name], body: &'a Body_) {
+        let (this, generics) = (self.whole_type(id), self.types[id].generics.clone());
+        let owned = self.attached.iter().filter(|a| a.ty == this).flat_map(|a| &a.functions).copied();
+        let Some(function) = owned.into_iter().find(|f| self.functions[*f].action.is_some() && self.functions[*f].decl.name.text == action.text) else {
+            let message = format!("`{}` has no action `{}`", self.types[id].name, action.text);
+            return self.error_help(action.span, message, "`after` belongs to an action of the same entity or store");
+        };
+        if self.afters.insert(function, (params, body)).is_some() {
+            self.error_help(action.span, format!("there are two `after` for `{}`", action.text), "put everything in one");
+        }
+        let infos = self.functions[function].params.clone();
+        if infos.len() != params.len() {
+            let message = format!("`{}` has {}, and this has {}", action.text, count(infos.len(), "parameter"), params.len());
+            self.error_help(action.span, message, format!("write `after {}({})`", action.text, infos.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        // Any error can leave it. The program shows it.
+        self.fresh_body(node, Some(this), None, |c| {
+            c.body.generics = generics;
+            for (i, name) in params.iter().enumerate() {
+                c.declare(name, infos.get(i).map_or(Ty::Unknown, |p| p.ty.clone()), Kind::Parameter);
+            }
+            if let Body_::Block(block) = body {
+                c.function_body_of(block);
+            }
+        });
     }
 
     fn function_body_of(&mut self, block: &Block) {
@@ -5265,7 +5301,7 @@ impl<'a> Checker<'a> {
                     }
                     (vec![path], vec![Ty::Named(self.names.types["IoError"].expect("a built-in type"))])
                 }
-                "in_memory" => (Vec::new(), Vec::new()),
+                "in_memory" => (vec![ParamInfo { name: "after".into(), ty: Ty::Bool, has_default: true }], Vec::new()),
                 _ => {
                     self.quiet_args(call.map_or(&[], |(_, args, _)| args));
                     let help = format!("write `{first}.open(path)` or `{first}.in_memory()`");

@@ -223,6 +223,7 @@ impl<'a> Node<'a> {
             Node::Entity(entity) => {
                 entity.fields.peek()?.iter().for_each(&mut look);
                 entity.tables.peek()?.iter().for_each(|t| look(&Value::List(t.clone())));
+                entity.lazy.peek()?.iter().for_each(|r| look(&r.value));
             }
             Node::Func(func) => match &**func {
                 Func::Closure { env, .. } => {
@@ -257,7 +258,7 @@ impl<'a> Node<'a> {
     /// Notices from now on when the program uses it, if it can change. Fails if the program is using it already.
     fn watch(&self) -> bool {
         match self {
-            Node::Entity(entity) => entity.fields.watch() && entity.tables.watch(),
+            Node::Entity(entity) => entity.fields.watch() && entity.tables.watch() && entity.lazy.watch(),
             Node::Slot(slot) => slot.watch(),
             Node::Buffer(buffer) => buffer.items.watch(),
             Node::Task(started) => started.kept.watch(),
@@ -269,6 +270,7 @@ impl<'a> Node<'a> {
             Node::Entity(entity) => {
                 entity.fields.unwatch();
                 entity.tables.unwatch();
+                entity.lazy.unwatch();
             }
             Node::Slot(slot) => slot.unwatch(),
             Node::Buffer(buffer) => buffer.items.unwatch(),
@@ -830,6 +832,7 @@ impl<'a> Circles<'a> {
                 entity.removed.set(true);
                 self.kept = self.kept.saturating_sub(1);
                 self.held.push(entity.fields.take());
+                self.held.push(entity.lazy.take().into_iter().map(|r| r.value).collect::<Vec<_>>().into());
                 self.held.push(entity.tables.take().into_iter().map(Value::List).collect::<Vec<_>>().into());
             }
             Node::Slot(slot) => self.held.push(vec![slot.replace(Value::Void)].into()),
