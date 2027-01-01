@@ -4,6 +4,7 @@ use crate::ast::BinaryOp;
 use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
+use crate::check::{ORDER, library};
 use crate::run::{call_atomic, outside_buffer, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
@@ -105,6 +106,11 @@ impl<'a> Machine<'a, '_> {
                 ("reverse", _) => Ok(Value::Range(Arc::new(range.reverse()))),
                 _ => missing(name),
             },
+            (_, Value::Enum(ORDER, i, _)) => match (name, first) {
+                ("then", other) => Ok(if i == 1 { other } else { order_value(i.cmp(&1)) }),
+                ("reverse", _) => Ok(order_value(1.cmp(&i))),
+                _ => missing(name),
+            },
             (_, Value::Map(map)) if ["map_values", "filter", "merge", "update"].contains(&name) => self.map_method(map, name, first, second, span),
             (_, Value::Map(map)) => Ok(match name {
                 "length" => Value::Int(map.entries().len() as i64),
@@ -148,6 +154,56 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
+    /// The order of two values of a type with `Ord`. It is never unclear, unlike that of two `Float`s with `<`.
+    pub fn order_of(&mut self, a: &Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a, Ordering> {
+        let (id, x, y) = match (a, b) {
+            (Value::Tuple(x), Value::Tuple(y)) => (None, x, y),
+            (Value::Data(id, x), Value::Data(_, y)) => (Some(*id), x, y),
+            (Value::Enum(id, _, x), Value::Enum(_, _, y)) => (Some(*id), x, y),
+            (Value::Distinct(id, x), Value::Distinct(_, y)) => {
+                return if self.orders.contains_key(id) { self.written_order(*id, a, b, span) } else { self.order_of(x, y, span) };
+            }
+            _ => return Ok(total_order(a, b)),
+        };
+        self.guard_stack(span)?;
+        if let Some(id) = id.filter(|id| self.orders.contains_key(id)) {
+            return self.written_order(id, a, b, span);
+        }
+        if let (Value::Enum(_, i, _), Value::Enum(_, j, _)) = (a, b)
+            && i != j
+        {
+            return Ok(i.cmp(j));
+        }
+        for (x, y) in x.iter().zip(y.iter()) {
+            let order = self.order_of(x, y, span)?;
+            if order.is_ne() {
+                return Ok(order);
+            }
+        }
+        Ok(Ordering::Equal)
+    }
+
+    /// What the type's own `compare` says.
+    fn written_order(&mut self, id: usize, a: &Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a, Ordering> {
+        let function = self.orders[&id];
+        match self.call_declared(function, Some(a.clone()), vec![b.clone()], span)? {
+            Value::Enum(ORDER, i, _) => Ok(i.cmp(&1)),
+            _ => unsupported(span, "this order"),
+        }
+    }
+
+    /// Sorts by the first value of each pair. Equal ones stay in the order they had, in both directions.
+    pub fn sort_keyed(&mut self, mut keyed: Vec<(Value<'a>, Value<'a>)>, descending: bool, span: Span) -> Eval<'a, Vec<Value<'a>>> {
+        let turn = |order: Ordering| if descending { order.reverse() } else { order };
+        let is_simple = !keyed.iter().any(|(key, _)| matches!(key, Value::Tuple(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..)));
+        if is_simple {
+            keyed.sort_by(|(a, _), (b, _)| turn(total_order(a, b)));
+        } else {
+            keyed = merge_sort(keyed, &mut |(a, _), (b, _)| self.order_of(a, b, span).map(turn))?;
+        }
+        Ok(keyed.into_iter().map(|(_, item)| item).collect())
+    }
+
     /// Functions such as `max(a, b)` that belong to no value.
     fn global_function(&mut self, group: &str, name: &str, args: &[Value<'a>], span: Span) -> Eval<'a, Option<Value<'a>>> {
         if group != "Global" {
@@ -159,13 +215,14 @@ impl<'a> Machine<'a, '_> {
         };
         let too_large = || crash(span, "there is not enough memory for a list of this length");
         Ok(Some(match (name, args) {
-            ("min", [a, b]) => if total_order(b, a).is_lt() { b } else { a }.clone(),
-            ("max", [a, b]) => if total_order(b, a).is_gt() { b } else { a }.clone(),
+            ("min", [a, b]) => if self.order_of(b, a, span)?.is_lt() { b } else { a }.clone(),
+            ("max", [a, b]) => if self.order_of(b, a, span)?.is_gt() { b } else { a }.clone(),
+            ("compare", [a, b]) => order_value(self.order_of(a, b, span)?),
             ("clamp", [value, low, high]) => {
-                if total_order(low, high).is_gt() {
+                if self.order_of(low, high, span)?.is_gt() {
                     return crash(span, format!("`clamp` needs `low` to be at most `high`, and these are {} and {}", self.show(low), self.show(high)));
                 }
-                if total_order(value, low).is_lt() { low } else if total_order(value, high).is_gt() { high } else { value }.clone()
+                if self.order_of(value, low, span)?.is_lt() { low } else if self.order_of(value, high, span)?.is_gt() { high } else { value }.clone()
             }
             ("abs", [Value::Float(n)]) => Value::Float(n.abs()),
             ("sign", [Value::Float(n)]) => Value::Float(if *n == 0.0 || n.is_nan() { *n } else { n.signum() }),
@@ -297,8 +354,12 @@ impl<'a> Machine<'a, '_> {
                 let better = if name == "min_by" { Ordering::Less } else { Ordering::Greater };
                 let mut best: Option<(Value<'a>, &Value<'a>)> = None;
                 for item in items.iter() {
-                    let key = call(item)?;
-                    if best.as_ref().is_none_or(|(k, _)| total_order(&key, k) == better) {
+                    let key = self.call_value(&arg, vec![item.clone()], span)?;
+                    let is_better = match &best {
+                        Some((k, _)) => self.order_of(&key, k, span)? == better,
+                        None => true,
+                    };
+                    if is_better {
                         best = Some((key, item));
                     }
                 }
@@ -464,13 +525,40 @@ impl<'a> Machine<'a, '_> {
                 Value::list(chosen)
             }
             "sort" => {
-                Arc::make_mut(&mut items).sort_by(total_order);
-                Value::List(items)
+                let keyed = items.iter().map(|v| (v.clone(), v.clone())).collect();
+                Value::list(self.sort_keyed(keyed, false, span)?)
             }
-            "is_sorted" => Value::Bool(items.is_sorted_by(|a, b| total_order(a, b).is_le())),
-            "min" => items.iter().min_by(|a, b| total_order(a, b)).cloned().unwrap_or(Value::None),
-            // `max_by` in Rust gives the last of equal ones, which nobody can tell apart here.
-            "max" => items.iter().max_by(|a, b| total_order(a, b)).cloned().unwrap_or(Value::None),
+            "is_sorted" => {
+                for pair in items.windows(2) {
+                    if self.order_of(&pair[0], &pair[1], span)?.is_gt() {
+                        return Ok(Some(Value::Bool(false)));
+                    }
+                }
+                Value::Bool(true)
+            }
+            "sort_with" => Value::list(merge_sort(items.to_vec(), &mut |a, b| match self.call_value(&arg, vec![a.clone(), b.clone()], span)? {
+                Value::Enum(ORDER, i, _) => Ok(i.cmp(&1)),
+                _ => unsupported(span, "this order"),
+            })?),
+            "combine_all" => {
+                let Some(mut result) = items.first().cloned() else { return Ok(Some(Value::None)) };
+                let Some(function) = library("Combine", "combine") else { return Ok(None) };
+                for item in items.iter().skip(1) {
+                    let id = self.implementation(function, &result, span)?;
+                    result = self.call_declared(id, Some(result), vec![item.clone()], span)?;
+                }
+                result
+            }
+            "min" | "max" => {
+                let better = if name == "min" { Ordering::Less } else { Ordering::Greater };
+                let Some(mut best) = items.first() else { return Ok(Some(Value::None)) };
+                for item in items.iter().skip(1) {
+                    if self.order_of(item, best, span)? == better {
+                        best = item;
+                    }
+                }
+                best.clone()
+            }
             "filter" => {
                 for item in items.iter() {
                     if call(item)?.is_true() {
@@ -508,9 +596,7 @@ impl<'a> Machine<'a, '_> {
                 for item in items.iter() {
                     keyed.push((call(item)?, item.clone()));
                 }
-                // Equal ones stay in the order they had, in both directions.
-                keyed.sort_by(|(a, _), (b, _)| if second.is_true() { total_order(b, a) } else { total_order(a, b) });
-                Value::list(keyed.into_iter().map(|(_, item)| item).collect())
+                Value::list(self.sort_keyed(keyed, second.is_true(), span)?)
             }
             "group_by" => {
                 let mut groups = Table::default();
@@ -654,6 +740,27 @@ fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>
         "lines" => list(text.lines()),
         _ => return Ok(None),
     }))
+}
+
+fn order_value<'a>(order: Ordering) -> Value<'a> {
+    Value::Enum(ORDER, (order as i8 + 1) as usize, Arc::default())
+}
+
+/// A stable sort. The one in Rust's library may panic if a program's own `compare` contradicts itself.
+fn merge_sort<'a, X>(mut items: Vec<X>, order: &mut dyn FnMut(&X, &X) -> Eval<'a, Ordering>) -> Eval<'a, Vec<X>> {
+    if items.len() < 2 {
+        return Ok(items);
+    }
+    let right = items.split_off(items.len() / 2);
+    let mut out = Vec::with_capacity(items.len() + right.len());
+    let (left, right) = (merge_sort(items, order)?, merge_sort(right, order)?);
+    let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        out.extend(if order(a, b)?.is_gt() { right.next() } else { left.next() });
+    }
+    out.extend(left);
+    out.extend(right);
+    Ok(out)
 }
 
 fn zero_like<'a>(n: &Value<'a>) -> Value<'a> {

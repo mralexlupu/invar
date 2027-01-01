@@ -157,8 +157,8 @@ The name is a working name until a trademark check is done. So far a parser, mos
 | Change | `map` `filter_map` `flat_map` `flatten` `zip` `unzip` `enumerate` `reverse` `insert_at` `remove_at` |
 | Select | `filter` `take` `drop` `take_while` `drop_while` `unique` `unique_by` |
 | Search | `first` `last` `get` `find` `find_last` `index_of` `find_index` `contains` `any` `all` |
-| Reduce | `fold` `reduce` `running_fold` `count` `sum` `sum_by` `join` |
-| Order | `sort` `sort_by` `min` `max` `min_by` `max_by` `is_sorted` |
+| Reduce | `fold` `reduce` `running_fold` `count` `sum` `sum_by` `combine_all` `join` |
+| Order | `sort` `sort_by` `sort_with` `min` `max` `min_by` `max_by` `is_sorted` |
 | Group | `group_by` `count_by` `index_by` `partition` `to_map` `to_set` |
 | Split | `chunks` `windows` `chunk_by` |
 
@@ -377,6 +377,31 @@ store Books version 3 {
 - Generic code is compiled once per memory layout. All references share one copy; `Int`, `Float` and `Decimal` have their
   own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
   Release builds may specialize further.
+
+### Order
+```
+data Version(Int major, Int minor): Ord
+data Task(Int urgency, String text): Ord {
+    Order compare(Task other) => compare(other.urgency, urgency)
+}
+```
+- `: Ord` gives `data`, an enum or a distinct type an order, for `<`, `sort`, `max` and everything else that needs one. Fields
+  compare in the order written, and variants too. All parts must have an order. A type can instead write
+  `Order compare(Task other)`, which must be pure and gives `.Less`, `.Equal` or `.Greater`.
+- `==` always compares the whole content, so two values can be `.Equal` in order and still differ. Sorting leaves such
+  values in the order they had.
+- Tuples have an order if their parts do. The first parts compare first, so a key of `(last, first)` sorts by two things.
+- `compare(a, b)` gives the `Order` of two values. `then(other)` decides when the first is `.Equal`, and `reverse()` turns it
+  around: `items.sort_with((a, b) => compare(b.size, a.size).then(compare(a.name, b.name)))`.
+- A program can have its own type named `Order`. The library then still means the built-in one.
+- Where a type has a function with the name of a library function, as with `compare` above, the number of values decides
+  which one a call means.
+
+### Combining
+- `: Combine` with `Money combine(Money other)` says how two values of a type become one. It must be pure, and the grouping
+  must not matter: `a.combine(b).combine(c)` equals `a.combine(b.combine(c))`. The compiler cannot check that, but a test
+  with generated inputs can.
+- `items.combine_all()` joins all elements, and gives `none` for an empty list. `T: Combine` asks for such a type.
 
 ### Generic types
 ```
@@ -774,10 +799,6 @@ trait Named {
     String greeting() => "Hello {name()}"
 }
 ```
-- `: Ord` gives `data` or an enum an order. Fields compare in the order written, and variants too. All parts must have an
-  order. A type can instead write `Order compare(Task other)`, which gives `.Less`, `.Equal` or `.Greater`.
-- `==` always compares the whole content, so two values can be `.Equal` in order and still differ. Sorting leaves such
-  values in the order they had.
 - `Add`, `Subtract` and `Multiply` make `+`, `-` and `*` work on `data`, enums and distinct types. Their functions are
   `add`, `subtract` and `multiply`, which must be pure. There are no other operators to define.
 - `+` and `-` take the same type on both sides. `: Multiply<Float>` with `Vec multiply(Float by)` allows `vec * 3`, but not
@@ -791,12 +812,6 @@ data Vec(Float x, Float y): Add {
 - `Iterate<T>` has one function, `T? next()`, which gives `none` at the end. A type that has it can be used in `for`.
 - A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
   `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
-
-- Tuples have an order if their parts do. The first parts compare first, so `sort_by(p => (p.last, p.first))` works.
-- `Order` has `then(other)`, which decides when the first is `.Equal`, and `reverse()`.
-- `: Combine` with `Money combine(Money other)` says how two values of a type become one. It must be pure, and the grouping
-  must not matter: `a.combine(b).combine(c)` equals `a.combine(b.combine(c))`. The compiler cannot check that, but a test
-  with generated inputs can. `items.combine_all()` gives `none` for an empty list.
 
 ### Generic functions
 ```
@@ -864,9 +879,7 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
 - `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
 
-### Order and combining
-- `T[] sort_with((T, T) => Order compare)` sorts with a function, and `compare(a, b)` gives the `Order` of two values.
-- `items.combine_all()` joins the elements of a type with `Combine`.
+### Optionals
 - Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
 
 ### Lazy sequences
@@ -1058,7 +1071,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. `Order`, `Result`, joining functions and lazy sequences.
+1. `Result`, joining functions and lazy sequences.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
 3. `Limit`, `broadcast`, `SharedMap` and what is left.
 

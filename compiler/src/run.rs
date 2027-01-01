@@ -15,7 +15,7 @@ pub(crate) use actors::ActorEnd;
 pub(crate) use pipelines::Pipeline;
 
 use crate::ast::*;
-use crate::check::{overlap, Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{ORDER, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -145,6 +145,8 @@ pub(crate) struct Machine<'a, 'o> {
     attached: HashMap<&'a Ty, HashMap<&'a str, Attachment<'a>>>,
     /// For each function of a trait, the types that have it.
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
+    /// The `compare` of each type that writes its own.
+    pub orders: HashMap<usize, usize>,
     stores: Vec<Weak<Entity<'a>>>,
     entities: Herd<Entity<'a>>,
     circles: Circles<'a>,
@@ -199,6 +201,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             constants: program.constants.iter().map(|value| Constant::Waiting(value)).collect(),
             attached: HashMap::new(),
             implementations: HashMap::new(),
+            orders: HashMap::new(),
             stores: Vec::new(),
             entities: Herd::new(),
             circles: Circles::new(),
@@ -230,6 +233,11 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             for &id in &attached.functions {
                 members.entry(&program.functions[id].decl.name.text).or_insert(Attachment::Function(id));
+            }
+            if let (Some(_), Some(id)) = (attached.ord, attached.ty.id())
+                && let Some(&compare) = attached.functions.iter().find(|f| program.functions[**f].decl.name.text == "compare")
+            {
+                machine.orders.insert(id, compare);
             }
             for id in attached.traits.iter().filter_map(|(ty, _)| ty.id()) {
                 let TypeKindInfo::Trait(wanted) = program.types[id].kind else { continue };
@@ -473,6 +481,21 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(is_present)
     }
 
+    /// `==`, `<` and so on.
+    fn compare_values(&mut self, op: BinaryOp, a: &Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a, bool> {
+        let has_parts = matches!(a, Value::Tuple(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..));
+        if !has_parts || matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+            return Ok(compare(op, a, b));
+        }
+        let order = self.order_of(a, b, span)?;
+        Ok(match op {
+            BinaryOp::Less => order.is_lt(),
+            BinaryOp::LessEqual => order.is_le(),
+            BinaryOp::Greater => order.is_gt(),
+            _ => order.is_ge(),
+        })
+    }
+
     fn type_name(&self, ty: &Ty) -> String {
         if let Some(id) = ty.id() { self.program.types[id].name.clone() } else { "a value".into() }
     }
@@ -488,7 +511,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         use BinaryOp::*;
         if let ExprKind::Binary { op: op @ (Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual), left, right } = &value.kind {
             let (a, b) = (self.expr(left, env)?, self.expr(right, env)?);
-            if compare(*op, &a, &b) {
+            if self.compare_values(*op, &a, &b, value.span)? {
                 return Ok(());
             }
             let help = format!("the left side is {}, and the right side is {}", show(self.program, &a, true), show(self.program, &b, true));
@@ -753,7 +776,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     Or => Value::Bool(a.is_true() || self.expr(right, env)?.is_true()),
                     Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
                         let b = self.expr(right, env)?;
-                        Value::Bool(compare(*op, &a, &b))
+                        Value::Bool(self.compare_values(*op, &a, &b, span)?)
                     }
                     _ => {
                         let b = self.expr(right, env)?;
@@ -1028,7 +1051,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         self.expr(body, &mut Env { vars: Vec::new(), this: Some(this.clone()) })
     }
 
-    fn implementation(&self, function: &'a Function, value: &Value<'a>, span: Span) -> Eval<'a, usize> {
+    pub fn implementation(&self, function: &'a Function, value: &Value<'a>, span: Span) -> Eval<'a, usize> {
         let all = self.implementations.get(&(function as *const Function));
         match all.and_then(|all| all.iter().find(|(ty, _)| value.has_type(ty))) {
             Some((_, id)) => Ok(*id),
@@ -1500,7 +1523,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    fn guard_stack(&self, span: Span) -> Eval<'a, ()> {
+    pub fn guard_stack(&self, span: Span) -> Eval<'a, ()> {
         self.go_on()?;
         if self.stack_base.abs_diff(stack_address()) > self.max_stack {
             return crash(span, "functions call each other too deeply; is there an end to it?");
@@ -1508,7 +1531,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(())
     }
 
-    fn call_declared(&mut self, id: usize, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+    pub fn call_declared(&mut self, id: usize, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
         self.guard_stack(span)?;
         let info = &self.program.functions[id];
         if info.foreign.is_some() {
@@ -2113,6 +2136,7 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
 pub(crate) fn group_of(value: &Value) -> &'static str {
     match value {
         Value::Str(_) => "Text",
+        Value::Enum(ORDER, ..) => "Order",
         Value::Int(_) | Value::Sized(..) => "Whole",
         Value::Decimal(_) => "Decimal",
         Value::Date(_) => "Day",
