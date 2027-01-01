@@ -7,7 +7,12 @@ use super::*;
 pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<usize>, String> {
     let TypeKindInfo::Entity(info) = &types[store].kind else { return Ok(Vec::new()) };
     let mut found = vec![store];
-    found.extend(info.tables.iter().map(|(_, id)| *id));
+    for (table, held) in &info.tables {
+        if let Ty::Generic(..) = held {
+            return Err(format!("the table `{table}` cannot be saved, because types with type parameters, such as `{}`, cannot be saved yet", show_type(types, held)));
+        }
+        found.extend(held.id());
+    }
     let entities = found.len();
     let mut next = 0;
     while next < found.len() {

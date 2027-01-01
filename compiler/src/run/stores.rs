@@ -28,7 +28,7 @@ impl<'a> Machine<'a, '_> {
         let saved = saved_types(&program.types, id).map_err(|p| io(self, p))?;
         let shape = describe_types(&program.types, &saved);
         let lines: Vec<String> = shape.iter().map(|(line, _)| line.clone()).collect();
-        let types: Vec<usize> = std::iter::once(id).chain(info.tables.iter().map(|(_, held)| *held)).collect();
+        let types: Vec<usize> = std::iter::once(id).chain(info.tables.iter().filter_map(|(_, held)| held.id())).collect();
         let tables: Vec<Table> = types.iter().map(|&ty| table_of(program, ty)).collect();
 
         let upgrades = program.upgrades.get(&id);

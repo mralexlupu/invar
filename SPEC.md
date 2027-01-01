@@ -373,6 +373,22 @@ extend<T: Ord> T[] {
 - A written type names them all, as in `Page<Int>`. Only a pattern can leave them out: `Page([first, ..], _)`.
 - A `Page<Book>` is not accepted as a `Page<Describe>`, just as a `Book[]` is not accepted as a `Describe[]`.
 - A generic `data` or enum is sendable, comparable or usable as a key when its parts are.
+- Traits can have type parameters: `trait Source<T> { T? at(Int n) }`, and then `data Ones(Int most): Source<Int> { ... }`. A
+  type has each trait once, with one choice of types. What a trait's type parameter stands for can settle that of a
+  function, as in `T[] all<T>(Source<T> source)` or `T[] all<T, S: Source<T>>(S source)`.
+- Entities can have type parameters too. Stores cannot.
+  ```
+  entity Selection<T>(T[] items) {
+      Int index
+      T? current => items.get(index)
+      void next() { index += 1 }
+  }
+  ```
+  - A table names the types: `table Selection<Book> picks`. `Selection<Book>` and `Selection<Member>` count as different
+    entity types, each with its own table and its own `Id`. If only one of them has a table, the other can still be made
+    anywhere. But the entity's own code then changes its fields only in actions, because it is the same code for both.
+  - Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
+  - A store with a table of a generic entity, or with generic values, can only be in memory for now.
 - `extend<T>` adds members to a generic type, here to every list whose elements have an order. The rules of `extend` apply, so
   `extend<T> T[]` and `extend Int[]` cannot both add the same name. `extend Page<Int>` adds members to one of the types.
 - A trait is for all types of a kind: `extend<T: Describe> Page<T>: Describe`, but not `extend Page<Int>: Describe`. A running
@@ -636,21 +652,11 @@ A single file outside a package needs no declaration.
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
 
-### Generic entities and traits
-```
-entity Selection<T>(T[] items) {
-    Int index
-    T? current => items.get(index)
-    action next() when index + 1 < items.length { index += 1 }
-}
-```
-- Entities and traits can have type parameters too. Stores cannot.
-- A table names the types: `table Selection<Book> picks`. `Selection<Book>` and `Selection<Member>` count as different
-  entity types, each with its own table, its own `Id` and its own table in the file.
-- Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
+### Saving generic types
+- Generic `data`, enums and entities can be saved in a store's file. `Selection<Book>` and `Selection<Member>` each have
+  their own table in it.
 - A change to a generic entity changes every table of it, and an upgrade step covers each one by its full name:
   `Selection<Book>.index = ...`.
-- Generic `data` and enums can be saved in a store's file.
 
 ### Traits
 - A trait's function can have a body, which types get unless they write their own. If two traits of a type give the same
@@ -1054,7 +1060,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Generic entities and traits, and saving generic `data`. Most of the rest needs them.
+1. Saving generic types. Most of the rest needs them.
 2. `parallel_map`, `parallel (...)` and pipelines.
 3. List functions, `Result`, joining functions and lazy sequences.
 4. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.

@@ -122,7 +122,7 @@ impl<'a> Checker<'a> {
 
     /// The view that a name stands for here: the entity's own, or one outside entities.
     fn view(&self, name: &str) -> Option<usize> {
-        let this = if let Some(Ty::Named(id)) = self.body.this { Some(id) } else { None };
+        let this = self.body.this.as_ref().and_then(Ty::id);
         let own = this.and_then(|id| self.views.iter().position(|v| v.owner == Some(id) && v.name() == name));
         own.or_else(|| self.names.views.get(name).copied())
     }
@@ -140,13 +140,15 @@ impl<'a> Checker<'a> {
             let module = self.views[i].module;
             self.enter(module);
             let ViewInfo { decl, owner, params, .. } = &self.views[i];
-            let (decl, owner, params) = (*decl, owner.map(Ty::Named), params.clone());
+            let (decl, owner, params) = (*decl, owner.map(|id| self.whole_type(id)), params.clone());
+            let generics = owner.as_ref().and_then(Ty::id).map_or(Vec::new(), |id| self.types[id].generics.clone());
             let node = self.node();
-            self.check_defaults(node, &Vec::new(), &decl.params);
+            self.check_defaults(node, &generics, &decl.params);
             let span = decl.name.as_ref().map_or(decl.body.span, |n| n.span);
             let what = if decl.name.is_some() { format!("the view `{}`", self.views[i].name()) } else { "a view".into() };
             self.must_be_pure.push((node, span, what));
             self.fresh_body(node, owner, Some(Vec::new()), |c| {
+                c.body.generics = generics;
                 c.body.in_view = true;
                 c.body.view_node = Some(node);
                 for (param, info) in decl.params.iter().zip(params) {

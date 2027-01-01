@@ -56,6 +56,8 @@ pub(crate) struct Program<'a> {
     pub upgrades: HashMap<usize, Upgrades<'a>>,
     /// What the closure of each `spawn` uses from around it, by the closure's place.
     pub captures: HashMap<Span, Captures>,
+    /// Where entities are made that belong in a table.
+    pub for_tables: HashSet<Span>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
 }
@@ -122,8 +124,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -137,7 +139,7 @@ fn prelude() -> &'static File {
 
 pub(crate) fn library(group: &str, name: &str) -> Option<&'static Function> {
     prelude().items.iter().find_map(|item| match &item.kind {
-        ItemKind::Trait { name: n, functions } if n.text == group => functions.iter().find(|f| f.name.text == name),
+        ItemKind::Trait { name: n, functions, .. } if n.text == group => functions.iter().find(|f| f.name.text == name),
         _ => None,
     })
 }
@@ -155,7 +157,8 @@ pub(crate) enum Bound {
     Sendable,
     /// Follows `fails`, so it stands for errors. Nobody writes this one.
     Error,
-    Trait(usize),
+    /// A trait, and what its type parameters stand for.
+    Trait(usize, Vec<Ty>),
 }
 
 pub(crate) type Generics = Vec<(String, Vec<Bound>)>;
@@ -226,14 +229,15 @@ pub(crate) enum TypeKindInfo<'a> {
 pub(crate) struct EntityInfo {
     pub is_store: bool,
     pub has_rules: bool,
-    pub in_table: bool,
+    /// The types that have a table: this one, or some of it if it has type parameters.
+    pub in_tables: Vec<Ty>,
     /// From the header; needed to create one.
     pub header: Vec<ParamInfo>,
     pub fields: Vec<Field>,
     /// Tables, `many ... by` and exposed parts. Each can only be read.
     pub views: Vec<(String, Ty)>,
     /// The entity type each table holds.
-    pub tables: Vec<(String, usize)>,
+    pub tables: Vec<(String, Ty)>,
 }
 
 #[derive(Clone)]
@@ -245,8 +249,12 @@ pub(crate) struct Field {
 
 impl EntityInfo {
     /// Whether its fields change only in actions.
-    fn needs_action(&self) -> bool {
-        self.is_store || self.has_rules || self.in_table
+    fn needs_action(&self, ty: &Ty) -> bool {
+        self.is_store || self.has_rules || self.has_table(ty)
+    }
+    /// Whether a type of this kind has a table. If it has open type parameters, whether it might.
+    fn has_table(&self, ty: &Ty) -> bool {
+        self.in_tables.iter().any(|t| overlap(t, ty))
     }
 }
 
@@ -254,7 +262,7 @@ pub(crate) struct TypeInfo<'a> {
     pub name: String,
     /// For a type of an older version of a store. It exists only in upgrade steps.
     pub version: Option<u32>,
-    /// The type parameters of `data` or an enum.
+    /// Its type parameters.
     pub generics: Generics,
     module: usize,
     public: bool,
@@ -299,7 +307,7 @@ pub(crate) struct Attached<'a> {
     /// The type parameters that `ty` mentions.
     generics: Generics,
     pub ty: Ty,
-    pub traits: Vec<(usize, Span)>,
+    pub traits: Vec<(Ty, Span)>,
     pub computed: Vec<Computed<'a>>,
     pub functions: Vec<usize>,
 }
@@ -429,6 +437,7 @@ struct Checker<'a> {
     /// Why a function that should be `sendable` is not.
     stuck: HashMap<Span, String>,
     has_window: bool,
+    for_tables: HashSet<Span>,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
     body: Body,
@@ -437,7 +446,8 @@ struct Checker<'a> {
 enum Found<'a> {
     Value { ty: Ty, computed: bool },
     Function(usize, Known),
-    TraitFunction(&'a Function),
+    /// With what the trait's type parameters stand for.
+    TraitFunction(&'a Function, Known),
     Library(&'static Function, Known),
     Nothing,
 }
@@ -472,6 +482,7 @@ impl<'a> Checker<'a> {
             carried: HashMap::new(),
             stuck: HashMap::new(),
             has_window: false,
+            for_tables: HashSet::new(),
             saved_names: HashMap::new(),
             body: Body::default(),
         };
@@ -681,7 +692,7 @@ impl<'a> Checker<'a> {
                 members(all, &mut found);
                 name
             }
-            ItemKind::Trait { name, functions } => {
+            ItemKind::Trait { name, functions, .. } => {
                 functions.iter().for_each(|f| function(f, &mut found));
                 name
             }
@@ -699,7 +710,7 @@ impl<'a> Checker<'a> {
             let mut private = None;
             if let Some(ty) = self.notes.get(&written.span) {
                 ty.any(&mut |t| {
-                    if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id) = t
+                    if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id, _) = t
                         && !self.types[*id].public
                     {
                         private = Some(self.types[*id].name.clone());
@@ -719,7 +730,7 @@ impl<'a> Checker<'a> {
             ItemKind::Data(d) => (&d.name, Some(TypeKindInfo::Data(Vec::new()))),
             ItemKind::Enum { name, .. } => (name, Some(TypeKindInfo::Enum(Vec::new()))),
             ItemKind::Distinct { name, .. } => (name, Some(TypeKindInfo::Distinct(Ty::Unknown))),
-            ItemKind::Trait { name, functions } => (name, Some(TypeKindInfo::Trait(functions))),
+            ItemKind::Trait { name, functions, .. } => (name, Some(TypeKindInfo::Trait(functions))),
             ItemKind::Entity(d) => (&d.name, Some(TypeKindInfo::Entity(EntityInfo::default()))),
             ItemKind::Store { name, .. } => {
                 (name, Some(TypeKindInfo::Entity(EntityInfo { is_store: true, ..EntityInfo::default() })))
@@ -732,7 +743,7 @@ impl<'a> Checker<'a> {
         let id = kind.map(|kind| {
             let foreign = if let ItemKind::Data(d) = &item.kind { Some(d).filter(|d| d.foreign.is_some()) } else { None };
             let generics = match &item.kind {
-                ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
+                ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Entity(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } | ItemKind::Trait { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
                 _ => Vec::new(),
             };
             self.types.push(TypeInfo { name: name.text.clone(), version: None, generics, module: self.module, public: item.public, kind, foreign });
@@ -786,8 +797,22 @@ impl<'a> Checker<'a> {
                 }
                 self.body.generics.clear();
             }
-            ItemKind::Entity(decl) => self.declare_entity(&decl.name, &decl.header, &decl.traits, &decl.members),
-            ItemKind::Store { name, members, .. } => self.declare_entity(name, &[], &[], members),
+            ItemKind::Trait { name, generics, functions } => {
+                let mut errors = HashSet::new();
+                for function in functions {
+                    function.fails.iter().for_each(|t| names_of_errors(t, true, &mut errors));
+                    function.params.iter().for_each(|p| names_of_errors(&p.ty, false, &mut errors));
+                }
+                if let (Some(id), false) = (self.type_id(name), generics.is_empty()) {
+                    self.types[id].generics = self.generics(generics, &errors);
+                }
+            }
+            ItemKind::Entity(decl) => {
+                let ty = self.declare_generics(&decl.name, &decl.generics, decl.header.iter());
+                self.declare_entity(ty, &decl.name, &decl.header, &decl.traits, &decl.members);
+                self.body.generics.clear();
+            }
+            ItemKind::Store { name, members, .. } => self.declare_entity(self.type_id(name).map_or(Ty::Unknown, Ty::Named), name, &[], &[], members),
             ItemKind::Distinct { name, base } => {
                 let base = self.resolve(base);
                 if let Some(id) = self.type_id(name) {
@@ -857,7 +882,7 @@ impl<'a> Checker<'a> {
     /// What the type parameters of these members stand for if they belong to `ty`.
     fn belongs(&self, attached: &Attached, ty: &Ty) -> Option<Known> {
         let known = self.matches(attached, ty)?;
-        let allowed = attached.generics.iter().all(|(name, bounds)| bounds.iter().all(|b| self.satisfies(&known[name], b)));
+        let allowed = attached.generics.iter().all(|(name, bounds)| bounds.iter().all(|b| self.satisfies(&known[name], &fill_bound(b, &known))));
         allowed.then_some(known)
     }
 
@@ -878,10 +903,10 @@ impl<'a> Checker<'a> {
         if let TypeKindInfo::Entity(info) = &mut self.types[id].kind { Some(info) } else { None }
     }
     fn entity_of(&self, ty: &Ty) -> Option<&EntityInfo> {
-        if let Ty::Named(id) = ty { self.entity(*id) } else { None }
+        self.entity(ty.id()?)
     }
 
-    fn declare_entity(&mut self, name: &'a Name, header: &'a [Param], traits: &'a [Type], members: &'a [Member]) {
+    fn declare_entity(&mut self, whole: Ty, name: &'a Name, header: &'a [Param], traits: &'a [Type], members: &'a [Member]) {
         let params = self.params(header, "field");
         let mut fields: Vec<Field> = header
             .iter()
@@ -943,7 +968,7 @@ impl<'a> Checker<'a> {
             info.header = params;
             info.fields = fields;
         }
-        self.attach(Ty::Named(id), traits, members);
+        self.attach(whole, traits, members);
     }
 
     /// Connects entities to each other, once all of them are known.
@@ -969,9 +994,9 @@ impl<'a> Checker<'a> {
                 let module = self.types[id].module;
                 self.enter(module);
                 let ty = self.resolve(written);
-                let held = match &ty {
-                    Ty::Named(held) if self.entity(*held).is_some_and(|e| !e.is_store) => *held,
-                    Ty::Unknown => continue,
+                let held = match ty.id() {
+                    Some(held) if self.entity(held).is_some_and(|e| !e.is_store) => held,
+                    _ if ty.is_unknown() => continue,
                     _ => {
                         let message = format!("a table holds entities, and `{}` is not one", self.show(&ty));
                         self.error(written.span, message);
@@ -979,12 +1004,14 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let entity = self.entity_mut(held).expect("checked above");
-                if std::mem::replace(&mut entity.in_table, true) {
+                let is_taken = entity.in_tables.contains(&ty);
+                entity.in_tables.push(ty.clone());
+                if is_taken {
                     let message = format!("`{}` already has a table", self.show(&ty));
                     self.error(name.span, message);
                 }
                 let store = self.entity_mut(id).expect("checked above");
-                store.tables.push((name.text.clone(), held));
+                store.tables.push((name.text.clone(), ty.clone()));
                 store.views.push((name.text.clone(), Ty::List(Box::new(ty))));
             }
         }
@@ -993,7 +1020,9 @@ impl<'a> Checker<'a> {
                 let MemberKind::Many { ty: written, name, by } = &member.kind else { continue };
                 let module = self.types[id].module;
                 self.enter(module);
+                self.body.generics = self.types[id].generics.clone();
                 let ty = self.resolve(written);
+                self.body.generics.clear();
                 self.entity_mut(id).expect("an entity").views.push((name.text.clone(), Ty::List(Box::new(ty.clone()))));
                 if ty == Ty::Unknown {
                     continue;
@@ -1003,12 +1032,15 @@ impl<'a> Checker<'a> {
                     self.error(written.span, message);
                     continue;
                 };
-                let (in_table, field) = (target.in_table, target.fields.iter().find(|f| f.name == by.text).cloned());
-                let (this, other) = (self.types[id].name.clone(), self.show(&ty));
+                let known = self.types[ty.id().unwrap()].known(ty.args());
+                let field = target.fields.iter().find(|f| f.name == by.text).map(|f| f.ty.fill(&known));
+                let in_table = target.has_table(&ty);
+                let whole = self.whole_type(id);
+                let (this, other) = (self.show(&whole), self.show(&ty));
                 match field {
-                    Some(field) if *field.ty.present() == Ty::Named(id) => {}
+                    Some(field) if *field.present() == whole => {}
                     Some(field) => {
-                        let message = format!("`{other}.{}` is `{}`, so it does not link to `{this}`", by.text, self.show(&field.ty));
+                        let message = format!("`{other}.{}` is `{}`, so it does not link to `{this}`", by.text, self.show(&field));
                         self.error(by.span, message);
                     }
                     None => self.error_help(by.span, format!("`{other}` has no field `{}`", by.text), format!("`by` names the field of `{other}` that holds the `{this}`")),
@@ -1029,18 +1061,22 @@ impl<'a> Checker<'a> {
         }
         loop {
             let before = waiting.len();
-            waiting.retain(|(id, path)| match self.exposed(*id, path) {
-                Ok(ty) => {
-                    let name = path[path.len() - 1].text.clone();
-                    self.entity_mut(*id).expect("an entity").views.push((name, ty));
-                    false
+            waiting.retain(|(id, path)| {
+                self.body.generics = self.types[*id].generics.clone();
+                match self.exposed(*id, path) {
+                    Ok(ty) => {
+                        let name = path[path.len() - 1].text.clone();
+                        self.entity_mut(*id).expect("an entity").views.push((name, ty));
+                        false
+                    }
+                    Err(_) => true,
                 }
-                Err(_) => true,
             });
             if waiting.len() == before {
                 break;
             }
         }
+        self.body.generics.clear();
         for (id, path) in waiting {
             if let Err(problem) = self.exposed(id, path) {
                 self.errors.push(problem);
@@ -1052,7 +1088,7 @@ impl<'a> Checker<'a> {
 
     /// The type of `person.name` in an `expose`.
     fn exposed(&self, id: usize, path: &[Name]) -> Result<Ty, Diag> {
-        let mut ty = Ty::Named(id);
+        let mut ty = self.whole_type(id);
         for (i, name) in path.iter().enumerate() {
             let span = name.span;
             let next = match self.member(&ty, &name.text) {
@@ -1079,14 +1115,22 @@ impl<'a> Checker<'a> {
         let mut attached = Attached { module: self.module, generics: generics.clone(), ty: ty.clone(), traits: Vec::new(), computed: Vec::new(), functions: Vec::new() };
         for written in traits {
             match self.resolve(written) {
-                Ty::Named(id) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => {
-                    attached.traits.push((id, written.span));
+                ty @ (Ty::Named(id) | Ty::Generic(id, _)) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => {
+                    attached.traits.push((ty, written.span));
                 }
                 Ty::Unknown => {}
                 other => {
                     let message = format!("`{}` is not a trait", self.show(&other));
                     self.error(written.span, message);
                 }
+            }
+        }
+        for (i, (added, span)) in attached.traits.iter().enumerate() {
+            let same = |(t, _): &&(Ty, Span)| matches!(t, Ty::Generic(..)) && t.id() == added.id();
+            let others = self.attached.iter().filter(|a| overlap(&a.ty, &ty)).flat_map(|a| &a.traits);
+            if let Some((other, _)) = attached.traits[..i].iter().chain(others).find(same) {
+                let message = format!("`{}` already has the trait as `{}`", self.show(&ty), self.show(other));
+                self.errors.push(Diag::new(*span, message).help("a type has each trait once, with one choice of types"));
             }
         }
         let mut names: HashSet<&str> = HashSet::new();
@@ -1221,11 +1265,13 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. } => {
                 let owner = self.type_id(name);
+                self.body.generics = owner.map_or(Vec::new(), |id| self.types[id].generics.clone());
                 for member in members {
                     if let (MemberKind::View(view), Some(_)) = (&member.kind, owner) {
                         self.declare_view(view, owner, member.span);
                     }
                 }
+                self.body.generics.clear();
             }
             _ => {}
         }
@@ -1339,7 +1385,7 @@ impl<'a> Checker<'a> {
         }
         if name == "Id" {
             return match args.iter().map(|a| self.resolve(a)).collect::<Vec<_>>().as_slice() {
-                [Ty::Named(id)] if self.entity(*id).is_some() => Ty::Id(*id),
+                [ty] if self.entity_of(ty).is_some() => Ty::Id(ty.id().unwrap(), ty.args().to_vec()),
                 [Ty::Unknown] => Ty::Unknown,
                 _ => {
                     self.error_help(span, "`Id` needs an entity", "write something like `Id<Invoice>`");
@@ -1441,7 +1487,11 @@ impl<'a> Checker<'a> {
                 self.error(generic.name.span, format!("there are two type parameters named `{}`", generic.name.text));
             }
         }
-        generics
+        // A bound can mention any of them, as in `<T, S: Source<T>>`.
+        let outer = self.body.generics.clone();
+        let written = self.written.len();
+        self.body.generics.extend(generics.iter().map(|g| (g.name.text.clone(), Vec::new())));
+        let found: Generics = generics
             .iter()
             .map(|g| {
                 let mut bounds: Vec<Bound> = g.bounds.iter().filter_map(|b| self.bound(b)).collect();
@@ -1450,7 +1500,13 @@ impl<'a> Checker<'a> {
                 }
                 (g.name.text.clone(), bounds)
             })
-            .collect()
+            .collect();
+        self.body.generics = outer;
+        for written in &mut self.written[written..] {
+            written.around.retain(|(name, _)| !found.iter().any(|(n, _)| n == name));
+            written.around.extend(found.clone());
+        }
+        found
     }
 
     fn bound(&mut self, ty: &Type) -> Option<Bound> {
@@ -1464,7 +1520,8 @@ impl<'a> Checker<'a> {
             }
         }
         match self.resolve(ty) {
-            Ty::Named(id) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => Some(Bound::Trait(id)),
+            Ty::Named(id) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => Some(Bound::Trait(id, Vec::new())),
+            Ty::Generic(id, args) if matches!(self.types[id].kind, TypeKindInfo::Trait(_)) => Some(Bound::Trait(id, args)),
             Ty::Unknown => None,
             other => {
                 let message = format!("`{}` is not a trait", self.show(&other));
@@ -1489,10 +1546,7 @@ impl<'a> Checker<'a> {
             return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| matches!(b, Bound::Hash | Bound::Ord))));
         }
         match bound {
-            Bound::Trait(id) => {
-                *ty == Ty::Named(*id)
-                    || self.attached.iter().any(|a| a.traits.iter().any(|(t, _)| t == id) && self.belongs(a, ty).is_some())
-            }
+            Bound::Trait(id, args) => self.trait_of(ty, *id).is_some_and(|found| found == *args || found.iter().chain(args).any(Ty::is_unknown)),
             Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => ty.is_number() || matches!(ty, Ty::Str | Ty::Char | Ty::Date),
@@ -1504,7 +1558,8 @@ impl<'a> Checker<'a> {
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
-                    Ty::Named(id) if self.entity(*id).is_some() => true,
+                    Ty::Id(..) => true,
+                    ty if self.entity_of(ty).is_some() => true,
                     Ty::Named(id) | Ty::Generic(id, _) => {
                         if open.contains(ty) || open.len() > MAX_INSIDE {
                             return true;
@@ -1521,6 +1576,22 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// What the type parameters of a trait stand for in the version of it that a type has, if it has the trait.
+    fn trait_of(&self, ty: &Ty, id: usize) -> Option<Vec<Ty>> {
+        if ty.id() == Some(id) {
+            return Some(ty.args().to_vec());
+        }
+        if let Ty::Param(name) = ty {
+            let (_, bounds) = self.body.generics.iter().find(|(n, _)| n == name)?;
+            return bounds.iter().find_map(|b| if let Bound::Trait(i, args) = b { (*i == id).then(|| args.clone()) } else { None });
+        }
+        self.attached.iter().find_map(|a| {
+            let (found, _) = a.traits.iter().find(|(t, _)| t.id() == Some(id))?;
+            let known = self.belongs(a, ty)?;
+            Some(found.args().iter().map(|t| t.fill(&known)).collect())
+        })
     }
 
     /// Whether a value of this type may contain a function.
@@ -1558,8 +1629,8 @@ impl<'a> Checker<'a> {
                 (*sa || !sb) && a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
             }
             (Ty::Task(a, fa), Ty::Task(b, fb)) => (**b == Ty::Void || self.fits(a, b)) && fa.iter().all(|f| fb.contains(f)),
-            (_, Ty::Named(id)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
-                self.satisfies(from, &Bound::Trait(*id))
+            (_, Ty::Named(id) | Ty::Generic(id, _)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
+                self.satisfies(from, &Bound::Trait(*id, to.args().to_vec()))
             }
             _ => false,
         }
@@ -1906,7 +1977,8 @@ impl<'a> Checker<'a> {
             self.enter(module);
             let ty = self.attached[i].ty.clone();
             self.body.generics = self.attached[i].generics.clone();
-            for (id, span) in self.attached[i].traits.clone() {
+            for (written, span) in self.attached[i].traits.clone() {
+                let Some(id) = written.id() else { continue };
                 let TypeKindInfo::Trait(wanted) = self.types[id].kind else { continue };
                 for function in wanted {
                     let found = self.attached[i]
@@ -1914,9 +1986,9 @@ impl<'a> Checker<'a> {
                         .iter()
                         .copied()
                         .find(|f| self.functions[*f].decl.name.text == function.name.text);
-                    let (type_name, trait_name) = (self.show(&ty), self.types[id].name.clone());
+                    let (type_name, trait_name) = (self.show(&ty), self.show(&written));
                     let Some(found) = found else {
-                        let help = format!("add `{}`", self.write_signature(function));
+                        let help = format!("add `{}`", self.write_signature(function, &written));
                         self.error_help(
                             span,
                             format!("`{type_name}` has no `{}`, which `{trait_name}` needs", function.name.text),
@@ -1924,7 +1996,7 @@ impl<'a> Checker<'a> {
                         );
                         continue;
                     };
-                    let want = self.bare_signature(function, false);
+                    let want = self.trait_signature(function, &written);
                     let have = self.signature(found, span);
                     let types = |s: &Signature| s.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
                     let same = types(&want) == types(&have)
@@ -1933,7 +2005,7 @@ impl<'a> Checker<'a> {
                     let unclear = want.result.is_unknown() || have.result.is_unknown();
                     if !same && !unclear {
                         let at = self.functions[found].decl.name.span;
-                        let help = format!("write `{}`", self.write_signature(function));
+                        let help = format!("write `{}`", self.write_signature(function, &written));
                         self.error_help(at, format!("`{}` does not match `{trait_name}`", have.name), help);
                     }
                 }
@@ -1942,20 +2014,39 @@ impl<'a> Checker<'a> {
         self.body.generics.clear();
     }
 
+    /// The signature of a trait's function as the trait writes it.
+    fn trait_function(&mut self, function: &Function) -> Signature {
+        let is_it = |t: &TypeInfo| matches!(t.kind, TypeKindInfo::Trait(all) if all.iter().any(|f| std::ptr::eq(f, function)));
+        let whole = self.types.iter().position(is_it).map_or(Ty::Unknown, |id| self.whole_type(id));
+        self.trait_signature(function, &whole)
+    }
+
+    /// The signature of a trait's function in one version of the trait.
+    fn trait_signature(&mut self, function: &Function, of: &Ty) -> Signature {
+        let Some(id) = of.id() else { return self.bare_signature(function, false) };
+        // It mentions the trait's own type parameters, and not those of the code that uses it.
+        let outer = std::mem::replace(&mut self.body.generics, self.types[id].generics.clone());
+        let signature = self.bare_signature(function, false);
+        self.body.generics = outer;
+        fill_signature(signature, &self.types[id].known(of.args()))
+    }
+
     /// Checks what the type parameters of written types stand for.
     fn check_written(&mut self) {
         for Written { ty, span, around } in std::mem::take(&mut self.written) {
             let Ty::Generic(id, args) = &ty else { continue };
             self.body.generics = around;
             for ((name, bounds), arg) in self.types[*id].generics.clone().iter().zip(args) {
-                self.check_bounds(&self.types[*id].name.clone(), name, bounds, arg, span);
+                let known = self.types[*id].known(args);
+                let bounds: Vec<Bound> = bounds.iter().map(|b| fill_bound(b, &known)).collect();
+                self.check_bounds(&self.types[*id].name.clone(), name, &bounds, arg, span);
             }
         }
         self.body.generics.clear();
     }
 
-    fn write_signature(&mut self, function: &Function) -> String {
-        let signature = self.bare_signature(function, false);
+    fn write_signature(&mut self, function: &Function, of: &Ty) -> String {
+        let signature = self.trait_signature(function, of);
         let params: Vec<String> =
             signature.params.iter().map(|p| format!("{} {}", self.show(&p.ty), p.name)).collect();
         let fails = match signature.fails.as_slice() {
@@ -2007,7 +2098,8 @@ impl<'a> Checker<'a> {
                 }
             }
             ItemKind::Entity(TypeDecl { name, header, members, .. }) => {
-                self.check_defaults(node, &Vec::new(), header);
+                let generics = self.type_id(name).map_or(Vec::new(), |id| self.types[id].generics.clone());
+                self.check_defaults(node, &generics, header);
                 self.check_entity(name, members);
             }
             ItemKind::Store { name, members, .. } => self.check_entity(name, members),
@@ -2017,13 +2109,16 @@ impl<'a> Checker<'a> {
                     self.check_defaults(node, &generics, &variant.fields);
                 }
             }
-            ItemKind::Trait { functions, .. } => {
+            ItemKind::Trait { name, functions, .. } => {
+                let generics = self.type_id(name).map_or(Vec::new(), |id| self.types[id].generics.clone());
                 for function in functions {
                     if function.result == ResultType::Inferred {
                         self.error_help(function.name.span, "a trait function states its result", "replace `func` with the type, or `void`");
                     }
+                    self.body.generics = generics.clone();
                     self.bare_signature(function, false);
-                    self.check_defaults(node, &Vec::new(), &function.params);
+                    self.body.generics.clear();
+                    self.check_defaults(node, &generics, &function.params);
                 }
             }
             ItemKind::Test { inputs, body, .. } => self.fresh_body(node, None, None, |c| {
@@ -2037,18 +2132,27 @@ impl<'a> Checker<'a> {
     }
 
     fn check_entity(&mut self, name: &Name, members: &'a [Member]) {
-        let this = self.type_id(name).map(Ty::Named);
+        let Some(id) = self.type_id(name) else { return };
+        let (this, generics) = (Some(self.whole_type(id)), self.types[id].generics.clone());
         for member in members {
             let node = self.node();
             match &member.kind {
                 MemberKind::Field { ty, name, value: Some(value), .. } => {
+                    self.body.generics = generics.clone();
                     let ty = self.resolve(ty);
+                    self.body.generics.clear();
                     self.must_be_pure.push((node, name.span, format!("the starting value of `{}`", name.text)));
-                    self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
+                    self.fresh_body(node, None, Some(Vec::new()), |c| {
+                        c.body.generics = generics.clone();
+                        c.check(value, &ty);
+                    });
                 }
                 MemberKind::Rule { condition, .. } => {
                     self.must_be_pure.push((node, condition.span, "a rule".into()));
-                    self.fresh_body(node, this.clone(), Some(Vec::new()), |c| c.check(condition, &Ty::Bool));
+                    self.fresh_body(node, this.clone(), Some(Vec::new()), |c| {
+                        c.body.generics = generics.clone();
+                        c.check(condition, &Ty::Bool);
+                    });
                 }
                 _ => {}
             }
@@ -2311,7 +2415,7 @@ impl<'a> Checker<'a> {
         if ty.is_optional() {
             return self.error_help(value.span, format!("`use` cannot close `{shown}`, because it may be `none`"), "check it first, as in `use f = found ?? return`");
         }
-        if !matches!(self.member(&ty, "close"), Found::Function(..) | Found::TraitFunction(_) | Found::Library(..)) {
+        if !matches!(self.member(&ty, "close"), Found::Function(..) | Found::TraitFunction(..) | Found::Library(..)) {
             return self.error_help(value.span, format!("`use` cannot close `{shown}`, because it has no function `close`"), "use `var!` instead");
         }
         let count = self.errors.len();
@@ -2490,22 +2594,23 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks that an entity's own code may assign a field here, and returns the field's type.
-    fn own_field(&mut self, id: usize, name: &str, span: Span) -> Option<Ty> {
+    fn own_field(&mut self, ty: &Ty, name: &str, span: Span) -> Option<Ty> {
+        let id = ty.id()?;
         let type_name = self.types[id].name.clone();
         let entity = self.entity(id)?;
         let Some(field) = entity.fields.iter().find(|f| f.name == name).cloned() else {
             if entity.tables.iter().any(|(n, _)| n == name) {
                 self.error_help(span, format!("`{name}` is a table"), "change it with `add` and `remove`");
-            } else if name == "id" || matches!(self.member(&Ty::Named(id), name), Found::Value { .. }) {
+            } else if name == "id" || matches!(self.member(ty, name), Found::Value { .. }) {
                 self.error(span, format!("`{name}` can only be read"));
             } else {
                 let name = Name { text: name.into(), span };
-                self.no_member(&Ty::Named(id), &name);
+                self.no_member(ty, &name);
             }
             return None;
         };
-        let needs_action = entity.needs_action();
-        if self.body.this != Some(Ty::Named(id)) {
+        let needs_action = entity.needs_action(ty);
+        if self.body.this.as_ref() != Some(ty) {
             let help = format!("add an action or a function to `{type_name}` that does it");
             self.error_help(span, format!("only `{type_name}` can change its `{name}`"), help);
         } else if field.constant {
@@ -2518,7 +2623,7 @@ impl<'a> Checker<'a> {
             self.error_help(span, message, format!("`{type_name}` {}", self.why_action(id)));
         } else {
             self.changes(span, format!("changes `{name}`"));
-            return Some(field.ty);
+            return Some(field.ty.fill(&self.types[id].known(ty.args())));
         }
         None
     }
@@ -2535,19 +2640,19 @@ impl<'a> Checker<'a> {
     fn place(&mut self, place: &Expr) -> Option<Ty> {
         if let ExprKind::Name(name) = &place.kind
             && self.local(name).is_none()
-            && let Some(Ty::Named(id)) = self.body.this
-            && self.entity(id).is_some()
-            && !matches!(self.member(&Ty::Named(id), name), Found::Nothing)
+            && let Some(this) = self.body.this.clone()
+            && self.entity_of(&this).is_some()
+            && !matches!(self.member(&this, name), Found::Nothing)
         {
             self.uses_self(place.span);
-            return self.own_field(id, name, place.span);
+            return self.own_field(&this, name, place.span);
         }
         if let ExprKind::Member { object, name, .. } = &place.kind
-            && let Ty::Named(id) = self.silent(object)
-            && self.entity(id).is_some()
+            && let ty = self.silent(object)
+            && self.entity_of(&ty).is_some()
         {
             self.expr(object, None);
-            return self.own_field(id, &name.text, name.span);
+            return self.own_field(&ty, &name.text, name.span);
         }
         match &place.kind {
             ExprKind::Name(name) => {
@@ -3550,15 +3655,11 @@ impl<'a> Checker<'a> {
                     // Otherwise it could be called outside `unsafe`.
                     self.error_help(span, format!("`{name}` is foreign code, so it cannot be passed around"), "write a function that calls it");
                 }
-                let mut signature = self.signature(id, span);
-                signature.params.iter_mut().for_each(|p| p.ty = p.ty.fill(&known));
-                signature.result = signature.result.fill(&known);
-                signature.fails = fill_errors(&signature.fails, &known);
-                signature
+                fill_signature(self.signature(id, span), &known)
             }
-            Found::TraitFunction(function) => {
+            Found::TraitFunction(function, known) => {
                 self.unknown_effects(function, span);
-                self.bare_signature(function, false)
+                fill_signature(self.trait_function(function), &known)
             }
             Found::Library(function, known) => {
                 let mut signature = self.bare_signature(function, true);
@@ -3642,6 +3743,7 @@ impl<'a> Checker<'a> {
     fn make_generic(&mut self, name: &str, id: usize, variant: Option<usize>, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         let params = match (&self.types[id].kind, variant) {
             (TypeKindInfo::Data(fields), _) => fields.clone(),
+            (TypeKindInfo::Entity(entity), _) => entity.header.clone(),
             (TypeKindInfo::Enum(all), Some(i)) => all[i].1.clone(),
             _ => Vec::new(),
         };
@@ -3986,28 +4088,30 @@ impl<'a> Checker<'a> {
         if let Some(field) = self.data_fields(ty).and_then(|fields| fields.into_iter().find(|f| f.name == name)) {
             return Found::Value { ty: field.ty, computed: false };
         }
+        if let Some(id) = ty.id()
+            && let TypeKindInfo::Trait(functions) = self.types[id].kind
+            && let Some(function) = functions.iter().find(|f| f.name.text == name)
+        {
+            return Found::TraitFunction(function, self.types[id].known(ty.args()));
+        }
         if let Ty::Named(id) = ty {
             match &self.types[*id].kind {
                 TypeKindInfo::Distinct(base) if name == "value" => {
                     return Found::Value { ty: base.clone(), computed: true };
                 }
-                TypeKindInfo::Trait(functions) => {
-                    if let Some(function) = functions.iter().find(|f| f.name.text == name) {
-                        return Found::TraitFunction(function);
-                    }
-                }
-                TypeKindInfo::Entity(entity) => {
-                    if name == "id" {
-                        return Found::Value { ty: Ty::Id(*id), computed: true };
-                    }
-                    if let Some(field) = entity.fields.iter().find(|f| f.name == name) {
-                        return Found::Value { ty: field.ty.clone(), computed: false };
-                    }
-                    if let Some((_, ty)) = entity.views.iter().find(|(n, _)| n == name) {
-                        return Found::Value { ty: ty.clone(), computed: true };
-                    }
-                }
                 _ => {}
+            }
+        }
+        if let (Some(id), Some(entity)) = (ty.id(), self.entity_of(ty)) {
+            let fill = |t: &Ty| t.fill(&self.types[id].known(ty.args()));
+            if name == "id" {
+                return Found::Value { ty: Ty::Id(id, ty.args().to_vec()), computed: true };
+            }
+            if let Some(field) = entity.fields.iter().find(|f| f.name == name) {
+                return Found::Value { ty: fill(&field.ty), computed: false };
+            }
+            if let Some((_, ty)) = entity.views.iter().find(|(n, _)| n == name) {
+                return Found::Value { ty: fill(ty), computed: true };
             }
         }
         if let Some((i, known)) = self.own_member(ty, name) {
@@ -4022,11 +4126,11 @@ impl<'a> Checker<'a> {
         if let Ty::Param(param) = ty {
             let bounds = self.body.generics.iter().find(|(n, _)| n == param).map_or(&[][..], |(_, b)| b);
             for bound in bounds {
-                if let Bound::Trait(id) = bound
+                if let Bound::Trait(id, args) = bound
                     && let TypeKindInfo::Trait(functions) = self.types[*id].kind
                     && let Some(function) = functions.iter().find(|f| f.name.text == name)
                 {
-                    return Found::TraitFunction(function);
+                    return Found::TraitFunction(function, self.types[*id].known(args));
                 }
             }
         }
@@ -4091,7 +4195,7 @@ impl<'a> Checker<'a> {
         }
         let needs = self.attached.iter().filter(|a| self.has_member(a, &name.text)).find_map(|a| {
             let known = self.matches(a, ty)?;
-            let (param, bound) = a.generics.iter().find_map(|(n, bounds)| Some((n, bounds.iter().find(|b| !self.satisfies(&known[n], b))?)))?;
+            let (param, bound) = a.generics.iter().find_map(|(n, bounds)| Some((n, bounds.iter().find(|b| !self.satisfies(&known[n], &fill_bound(b, &known)))?)))?;
             Some(format!("it needs `{param}: {}`, and `{param}` is `{}` here", self.show_bound(bound), self.show(&known[param])))
         });
         if let Some(needs) = needs {
@@ -4118,7 +4222,7 @@ impl<'a> Checker<'a> {
         }
         let group = library_group(ty);
         for item in &prelude().items {
-            if let ItemKind::Trait { name, functions } = &item.kind
+            if let ItemKind::Trait { name, functions, .. } = &item.kind
                 && name.text == group
             {
                 known.extend(functions.iter().map(|f| f.name.text.clone()));
@@ -4205,7 +4309,7 @@ impl<'a> Checker<'a> {
 
     fn remember(&mut self, ty: &Ty, found: &Found<'a>, name: &str, span: Span) {
         let target = match found {
-            Found::TraitFunction(function) => Target::Trait(function),
+            Found::TraitFunction(function, _) => Target::Trait(function),
             // The type as its members know it, such as `Page<T>`.
             Found::Function(id, _) if self.functions[*id].owner.is_some() => Target::Attached(self.functions[*id].owner.clone().unwrap()),
             Found::Value { computed: true, .. } => Target::Attached(self.own_member(ty, name).map_or_else(|| ty.clone(), |(i, _)| self.attached[i].ty.clone())),
@@ -4387,7 +4491,7 @@ impl<'a> Checker<'a> {
                     return (self.make_value(name, types, args, function.span, span, expected), false);
                 }
                 let found = match self.body.this.clone().map(|this| self.member(&this, name)) {
-                    Some(found @ (Found::Function(..) | Found::TraitFunction(_))) => found,
+                    Some(found @ (Found::Function(..) | Found::TraitFunction(..))) => found,
                     Some(Found::Value { .. }) => Found::Nothing,
                     _ => match self.names.functions.get(name) {
                         Some(&id) => {
@@ -4503,7 +4607,7 @@ impl<'a> Checker<'a> {
         let value = &shown.1.value;
         match self.silent(value) {
             Ty::Unknown => {}
-            Ty::Named(id) if self.has_main_view(id) => {}
+            ty if self.entity_of(&ty).is_some() && self.has_main_view(ty.id().unwrap()) => {}
             ty if self.entity_of(&ty).is_some() => {
                 let message = format!("`{}` has no view to show", self.show(&ty));
                 self.error_help(value.span, message, "add `view { ... }` to it");
@@ -4526,7 +4630,7 @@ impl<'a> Checker<'a> {
             _ => return None,
         };
         let Ty::Named(store_id) = store else { return None };
-        let held = self.entity(store_id)?.tables.iter().find(|(n, _)| n == table)?.1;
+        let held = self.entity(store_id)?.tables.iter().find(|(n, _)| n == table)?.1.clone();
         if self.body.this != Some(Ty::Named(store_id)) || !self.body.in_action {
             self.quiet_args(args);
             let store_name = self.types[store_id].name.clone();
@@ -4542,8 +4646,8 @@ impl<'a> Checker<'a> {
         let signature = Signature {
             name: name.text.clone(),
             generics: Vec::new(),
-            params: vec![ParamInfo { name: "item".into(), ty: Ty::Named(held), has_default: false }],
-            result: if removes { Ty::Void } else { Ty::Named(held) },
+            params: vec![ParamInfo { name: "item".into(), ty: held.clone(), has_default: false }],
+            result: if removes { Ty::Void } else { held },
             fails: if removes { vec![still_used] } else { Vec::new() },
             passes_errors: false,
         };
@@ -4581,9 +4685,9 @@ impl<'a> Checker<'a> {
                 }
                 return ty;
             }
-            Found::TraitFunction(function) => {
+            Found::TraitFunction(function, known) => {
                 self.unknown_effects(function, span);
-                (self.bare_signature(function, false), Known::new())
+                (self.trait_function(function), known)
             }
             Found::Library(function, known) => {
                 if has_attribute(function, "io") {
@@ -4631,8 +4735,19 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         };
         self.note_type(at, &Ty::Named(id));
-        if !self.types[id].generics.is_empty() && matches!(self.types[id].kind, TypeKindInfo::Data(_)) {
-            return self.make_generic(name, id, None, types, args, span, expected);
+        if !self.types[id].generics.is_empty() && matches!(self.types[id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Entity(_)) {
+            let made = self.make_generic(name, id, None, types, args, span, expected);
+            if let Some(entity) = self.entity_of(&made) {
+                let (blocked, has_table) = (entity.needs_action(&made) && !self.body.in_action, entity.in_tables.contains(&made));
+                if blocked {
+                    let help = format!("`{name}` {}", self.why_action(id));
+                    self.error_help(at, format!("`{name}` can only be created in an action"), help);
+                }
+                if has_table {
+                    self.for_tables.insert(span);
+                }
+            }
+            return made;
         }
         if !types.is_empty() {
             self.error(at, format!("`{name}` does not take types in `< >`"));
@@ -4646,7 +4761,10 @@ impl<'a> Checker<'a> {
                 return Ty::Named(id);
             }
             TypeKindInfo::Entity(entity) => {
-                let (header, blocked) = (entity.header.clone(), entity.needs_action() && !self.body.in_action);
+                let (header, blocked) = (entity.header.clone(), entity.needs_action(&Ty::Named(id)) && !self.body.in_action);
+                if !entity.in_tables.is_empty() {
+                    self.for_tables.insert(span);
+                }
                 if blocked {
                     let help = format!("`{name}` {}", self.why_action(id));
                     self.error_help(at, format!("`{name}` can only be created in an action"), help);
@@ -4757,6 +4875,19 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // A trait that a type parameter must have can settle others: `T sum_all<S: Source<T>, T>(S source)`.
+        for (name, bounds) in &signature.generics {
+            let Some(ty) = known.get(name).cloned() else { continue };
+            for bound in bounds {
+                if let Bound::Trait(id, args) = bound
+                    && let Some(found) = self.trait_of(&ty, *id)
+                {
+                    for (other, _) in &signature.generics {
+                        args.iter().zip(&found).for_each(|(a, b)| unify(a, b, &mut known, other));
+                    }
+                }
+            }
+        }
         for (name, bounds) in &signature.generics {
             if !known.contains_key(name)
                 && let Some(expected) = expected
@@ -4781,7 +4912,8 @@ impl<'a> Checker<'a> {
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
             }
-            if !self.check_bounds(&signature.name, name, bounds, &ty, span) {
+            let bounds: Vec<Bound> = bounds.iter().map(|b| fill_bound(b, &known)).collect();
+            if !self.check_bounds(&signature.name, name, &bounds, &ty, span) {
                 known.insert(name.clone(), Ty::Unknown);
             }
         }
@@ -4840,7 +4972,7 @@ impl<'a> Checker<'a> {
                     Bound::Sendable => "cannot go to a parallel task",
                     Bound::Error => "cannot be an error",
                     Bound::Eq => "cannot be compared",
-                    Bound::Trait(id) => &format!("is not `{}`", self.types[*id].name),
+                    Bound::Trait(..) => &format!("is not `{}`", self.show_bound(bound)),
                 };
                 let message = format!("`{of}` needs `{name}: {}`, but `{}` {what}", self.show_bound(bound), self.show(ty));
                 self.error(span, message);
@@ -4856,16 +4988,19 @@ impl<'a> Checker<'a> {
             Bound::Ord => "Ord".into(),
             Bound::Sendable => "Sendable".into(),
             Bound::Error => "an error".into(),
-            Bound::Trait(id) => self.types[*id].name.clone(),
+            Bound::Trait(id, args) if args.is_empty() => self.types[*id].name.clone(),
+            Bound::Trait(id, args) => self.show(&Ty::Generic(*id, args.clone())),
         }
     }
 
     fn argument(&mut self, value: &Expr, wanted: &Ty, known: &mut Known, signature: &Signature, errors: &[String]) -> Ty {
+        // `learn_errors` finds the errors of functions.
+        let is_function = matches!(wanted.present(), Ty::Func { .. }) || matches!(wanted.present(), Ty::List(item) if matches!(**item, Ty::Func { .. }));
         let open: Vec<&String> = signature
             .generics
             .iter()
             .map(|(name, _)| name)
-            .filter(|name| !known.contains_key(*name) && (!errors.contains(name) || matches!(wanted, Ty::Param(_))) && wanted.any(&mut |t| matches!(t, Ty::Param(p) if p == *name)))
+            .filter(|name| !known.contains_key(*name) && (!errors.contains(name) || !is_function) && wanted.any(&mut |t| matches!(t, Ty::Param(p) if p == *name)))
             .collect();
         let filled = wanted.fill(known);
         if open.is_empty() {
@@ -4888,8 +5023,13 @@ impl<'a> Checker<'a> {
         let ty = self.separate(|c| c.expr(value, guide));
         let ty = self.as_sendable(value, ty, Some(wanted));
         learn_errors(wanted, &ty, known, errors);
+        // A value with a trait tells what the trait's type parameters stand for.
+        let as_trait = match wanted.present() {
+            Ty::Generic(id, _) if ty.present().id() != Some(*id) => self.trait_of(ty.present(), *id).map(|args| Ty::Generic(*id, args)),
+            _ => None,
+        };
         for name in open {
-            unify(wanted, &ty, known, name);
+            unify(wanted, as_trait.as_ref().unwrap_or(&ty), known, name);
         }
         let filled = wanted.fill(known);
         if !has_open_params(&filled, signature, known) && !self.fits_argument(&ty, &filled, signature.passes_errors) {
@@ -5003,7 +5143,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
             format!("Task{result}{fails}")
         }
-        Ty::Id(id) => format!("Id<{}>", name(*id)),
+        Ty::Id(id, args) if args.is_empty() => format!("Id<{}>", name(*id)),
+        Ty::Id(id, args) => format!("Id<{}<{}>>", name(*id), list(args, ", ")),
         Ty::Void => "void".into(),
         Ty::List(t) if matches!(**t, Ty::Func { .. }) || matches!(&**t, Ty::Task(_, fails) if !fails.is_empty()) => format!("({})[]", write_type(t, name)),
         Ty::List(t) => format!("{}[]", write_type(t, name)),
@@ -5060,6 +5201,21 @@ fn wrong_pattern() -> Pat {
     Pat::Shape(Shape::Literal(String::new()), Vec::new())
 }
 
+fn fill_bound(bound: &Bound, known: &Known) -> Bound {
+    match bound {
+        Bound::Trait(id, args) => Bound::Trait(*id, args.iter().map(|t| t.fill(known)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn fill_signature(mut signature: Signature, known: &Known) -> Signature {
+    signature.params.iter_mut().for_each(|p| p.ty = p.ty.fill(known));
+    signature.result = signature.result.fill(known);
+    signature.fails = fill_errors(&signature.fails, known);
+    signature.generics.iter_mut().for_each(|(_, bounds)| bounds.iter_mut().for_each(|b| *b = fill_bound(b, known)));
+    signature
+}
+
 /// `.Leaf` or `.Node(...)`, which need to be told their enum.
 fn is_short_variant(expr: &Expr) -> bool {
     match &expr.kind {
@@ -5070,7 +5226,7 @@ fn is_short_variant(expr: &Expr) -> bool {
 }
 
 /// Whether some type could be both, whatever their type parameters stand for.
-fn overlap(a: &Ty, b: &Ty) -> bool {
+pub(crate) fn overlap(a: &Ty, b: &Ty) -> bool {
     let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| overlap(a, b));
     match (a, b) {
         (Ty::Param(_), _) | (_, Ty::Param(_)) => true,
@@ -5078,7 +5234,7 @@ fn overlap(a: &Ty, b: &Ty) -> bool {
         (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => overlap(a, b),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => overlap(a, c) && overlap(b, d),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
-        (Ty::Generic(i, a), Ty::Generic(j, b)) => i == j && all(a, b),
+        (Ty::Generic(i, a), Ty::Generic(j, b)) | (Ty::Id(i, a), Ty::Id(j, b)) => i == j && all(a, b),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => all(a, b) && overlap(ra, rb),
         _ => a == b,
     }
@@ -5169,7 +5325,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
             unify(a, c, known, name);
             unify(b, d, known, name);
         }
-        (Ty::Generic(a, x), Ty::Generic(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
+        (Ty::Generic(a, x), Ty::Generic(b, y)) | (Ty::Id(a, x), Ty::Id(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => {
             a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name));

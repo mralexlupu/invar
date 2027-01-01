@@ -417,8 +417,6 @@ fn types_with_type_parameters() {
     ] {
         rejects(&[(&format!("{GENERIC}{bad}"), expected)]);
     }
-    let (_, errors) = invar::parse("entity E<T>(T item)");
-    assert!(errors[0].message.contains("cannot have type parameters yet"), "{errors:?}");
 }
 
 #[test]
@@ -444,6 +442,81 @@ fn extending_types_with_type_parameters() {
         ("extend<T: Describe> T[]: Describe {\n String describe() => \"\"\n}\nDescribe d = [1]\nprint(d.describe())", "expected `Describe`, found `Int[]`"),
     ] {
         rejects(&[(&format!("{GENERIC}{bad}"), expected)]);
+    }
+}
+
+#[test]
+fn traits_with_type_parameters() {
+    let source = "trait Source<T> {\n T? at(Int n)\n T[] begin(Int n)\n}\n\
+        data Ones(Int most): Source<Int> {\n Int? at(Int n) => if n < most { 1 } else { none }\n Int[] begin(Int _n) => []\n}\n\
+        data Items<T>(T[] all): Source<T> {\n T? at(Int n) => all.get(n)\n T[] begin(Int n) => all.take(n)\n}\n";
+    for good in [
+        "Int? f(Source<Int> s) => s.at(0)\nprint(\"{f(Ones(1))} {f(Items([2]))}\")",
+        "Source<Int>[] f() => [Ones(1), Items([1])]",
+        "T? start<T>(Source<T> s) => s.at(0)\nInt? a = start(Ones(1))\nString? b = start(Items([\"a\"]))\nprint(\"{a} {b}\")",
+        "T? start<T, S: Source<T>>(S s) => s.at(0)\nInt? a = start(Ones(1))\nprint(\"{a}\")",
+        "T[] join<T>(Source<T> a, Source<T> b) => a.begin(1) + b.begin(1)\nInt[] a = join(Ones(1), Items([1]))\nprint(\"{a}\")",
+        "data Twice<T, S: Source<T>>(S inner, T[] more): Source<T> {\n T? at(Int n) => inner.at(n / 2)\n T[] begin(Int n) => more.take(n)\n}\nInt? f() => Twice(Ones(3), [1]).at(1)",
+        "extend<T> T[]: Source<T> {\n T? at(Int n) => get(n)\n T[] begin(Int n) => take(n)\n}\nSource<Int> s = [1, 2]\nprint(\"{s.at(1)}\")",
+        "trait Work<E> {\n Int run() fails E\n}\ndata Read(String path): Work<IoError> {\n Int run() fails IoError => (try fs.read_text(path)).length\n}\nInt f<E>(Work<E> w) fails E => try w.run()\nInt g() fails IoError => try f(Read(\"a\"))",
+        "trait Change<T> {\n U[] each<U>((T) => U by)\n}\ndata L(Int[] all): Change<Int> {\n U[] each<U>((Int) => U by) => all.map(by)\n}\nString[] f(Change<Int> c) => c.each(n => \"{n}\")",
+    ] {
+        accepts(&[&format!("{source}{good}")]);
+    }
+    for (bad, expected) in [
+        ("void f(Source _s) {}", "`Source` needs 1 type"),
+        ("String? f(Source<Int> s) => s.at(0)", "expected `String?`, found `Int?`"),
+        ("Source<String> f() => Ones(1)", "expected `Source<String>`, found `Ones`"),
+        ("T? start<T, S: Source<T>>(S s) => s.at(0)\nInt? a = start(5)\nprint(\"{a}\")", "`Int` is not `Source"),
+        ("String f<S: Source<String>>(S s) => s.at(0) ?? \"\"\nprint(f(Ones(1)))", "needs `S: Source<String>`, but `Ones`"),
+        ("data Bad(): Source<Int> {\n String? at(Int _n) => none\n Int[] begin(Int _n) => []\n}", "write `Int? at(Int n)`"),
+        ("data Bad(): Source<Int> {\n Int? at(Int _n) => none\n}", "add `Int[] begin(Int n)`"),
+        ("data Bad(): Source<Int>, Source<String> {\n Int? at(Int _n) => none\n Int[] begin(Int _n) => []\n}", "already has the trait as `Source<Int>`"),
+    ] {
+        let found = errors(&format!("{source}{bad}"));
+        assert!(found.iter().any(|e| e.contains(expected)), "{bad}\nexpected: {expected}\nfound: {found:#?}");
+    }
+}
+
+#[test]
+fn entities_with_type_parameters() {
+    let source = "entity Book(String title)\nentity Member(String name)\nentity Selection<T>(T[] items) {\n Int index\n T? kept\n T? current => items.get(index)\n\
+        func next() {\n index += 1\n kept = current\n }\n void put(T item) { items = [item] }\n}\n\
+        entity Loan<T>(T what, Shelf<T> shelf) {\n Int times\n action again() { times += 1 }\n}\n\
+        entity Shelf<T>(String name) {\n many Loan<T> loans by shelf\n rule \"few\": loans.length < 3\n}\n\
+        store S {\n table Book books\n table Shelf<Book> shelves\n table Loan<Book> loans\n table Loan<Int> numbers\n table Shelf<Int> others\n Selection<Int>? chosen\n\
+        action fill() {\n Book! b = books.add(Book(\"a\"))\n var! s = shelves.add(Shelf<Book>(\"s\"))\n _ = loans.add(Loan(b, s))\n }\n}\n";
+    for good in [
+        "Selection<Int> s = Selection([1, 2])\ns.next()\ns.put(5)\nInt? n = s.current\nprint(\"{n} {s.index}\")",
+        "var! s = Selection<String>([])\nprint(\"{s.items}\")",
+        "T? pick<T>(Selection<T> s) {\n s.next()\n return s.current\n}\nString? t = pick(Selection([\"a\"]))\nprint(\"{t}\")",
+        "Id<Selection<Int>> f(Selection<Int> s) => s.id",
+        "Bool f(Selection<Int> a, Selection<Int> b) => a == b",
+        "Int f(S s) => s.shelves.map(x => x.loans.length).sum()",
+        "Book[] f(Shelf<Book> s) => s.loans.map(l => l.what)",
+        // Only `Loan<Book>` and `Loan<Int>` have a table.
+        "trait Show {\n String show()\n}\nentity Box<T>(T item): Show {\n String show() => \"{items()}\"\n Int items() => 1\n}\nShow f() => Box(1)",
+        "extend<T> Selection<T> {\n Int size => items.length\n}\nextend Selection<Int> {\n Int sum() => items.sum()\n}\nprint(\"{Selection([1]).size} {Selection([1]).sum()}\")",
+        "entity Screen<T>(T[] all) {\n String text\n view {\n TextField(bind: text)\n row(all.length)\n }\n view row(Int n) { Text(\"{n}\") }\n}\ntry ui.run(\"T\", Screen([1]))",
+        "entity Free<T>(T item)\nstore R {\n table Free<Int> all\n}\nvar! f = Free(\"a\")\nvar! r = R.in_memory()\nprint(\"{f.item} {r.all}\")".replace(" {r.all}", "{r.all.length}").as_str(),
+    ] {
+        accepts(&[&format!("{source}{good}")]);
+    }
+    for (bad, expected) in [
+        ("void f(Selection _s) {}", "`Selection` needs 1 type"),
+        ("String? f(Selection<Int> s) => s.current", "expected `String?`, found `Int?`"),
+        ("void f(Selection<Int> s) { s.index = 1 }", "only `Selection` can change"),
+        ("void f(Selection<Int> s) { s.put(\"a\") }", "expected `Int`"),
+        ("Id<Selection<Int>> f(Selection<Book> s) => s.id", "found `Id<Selection<Book>>`"),
+        ("Loan<Book> f(Book b, Shelf<Book> s) => Loan(b, s)", "can only be created in an action"),
+        ("store R {\n table Loan<Book> more\n}", "`Loan<Book>` already has a table"),
+        ("entity Bad(Int n) {\n many Loan<Book> loans by shelf\n}", "does not link to `Bad`"),
+        ("store R {\n table Selection more\n}", "needs 1 type"),
+        ("_ = S.open(\"a\") catch return", "`Shelf<Book>`, cannot be saved yet"),
+        ("entity Bad<T>() {\n T item\n}", "`T` has no default"),
+        ("void f(Selection<Int> s) {\n scope c { c.spawn(() => s.index) }\n}", "belongs to the task that made it"),
+    ] {
+        rejects(&[(&format!("{source}{bad}"), expected)]);
     }
 }
 

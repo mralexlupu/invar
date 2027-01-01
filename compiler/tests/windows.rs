@@ -422,6 +422,17 @@ fn views_loop_over_ranges_and_open_data() {
 }
 
 #[test]
+fn an_entity_with_type_parameters_has_a_view() {
+    let source = "trait Label {\n    pure String label()\n}\ndata Item(String name): Label {\n    String label() => name\n}\nentity Picker<T: Label>(T[] all) {\n    T? chosen\n    view {\n        for item in all { Button(item.label(), () => { chosen = item }) }\n        \
+                  if var! item = chosen { Text(\"chose {item.label()}\") }\n        count(all.length)\n    }\n    view count(Int n) { Text(\"{n}\") }\n}\n\
+                  try ui.run(\"T\", Picker([Item(\"a\"), Item(\"b\")]))";
+    with(source, |user| {
+        user.click("b");
+        user.sees(r#"Column (Button "a", Button "b", Text "chose b", Text "2")"#);
+    });
+}
+
+#[test]
 fn actions_are_offered_only_when_allowed() {
     let source = r#"
 entity Door(String name) {
