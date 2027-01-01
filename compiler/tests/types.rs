@@ -982,3 +982,15 @@ fn saved_stores() {
         ("store S {\n    action a() { try self.saved() }\n}", "cannot be undone"),
     ]);
 }
+
+#[test]
+fn members_of_the_library_cannot_be_replaced() {
+    rejects(&[
+        ("extend<T> T[] {\n Int length => 1\n}", "`T[]` already has `length` in the library"),
+        ("extend Int[] {\n Int sum() => 1\n}", "`Int[]` already has `sum` in the library"),
+        ("extend String {\n String trim() => \"\"\n}", "`String` already has `trim` in the library"),
+        ("extend Int {\n Float to_float() => 1.0\n}", "`Int` already has `to_float` in the library"),
+        ("extend<K: Hash, V> Map<K, V> {\n K[] keys() => []\n}", "already has `keys` in the library"),
+    ]);
+    accepts(&["extend<T> T[] {\n Int size => length\n}\nprint(\"{[1].size}\")"]);
+}

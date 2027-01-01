@@ -26,6 +26,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 - Files may import each other. The entry file cannot be imported, and an unknown module is a compile error.
 - Members are usable wherever their type is; `pub` is only for items. A `pub` item mentions only types that are `pub`.
 - `extend` applies to the whole program, whichever file it is in. A type cannot get two members with the same name.
+  Members that the library gives a type count too.
 - `invar test app.invar` also runs the tests of the modules. Stores in one program have different names, and so do the
   types that one store saves.
 - Types and enum variants start with a capital and contain a lowercase letter, or are a single capital: `Invoice`, `T`.

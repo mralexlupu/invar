@@ -1145,6 +1145,9 @@ impl<'a> Checker<'a> {
             if self.attached.iter().any(|a| overlap(&a.ty, &attached.ty) && has(a)) {
                 let message = format!("`{}` already has `{}`", self.show(&attached.ty), name.text);
                 self.error_help(name.span, message, "choose another name");
+            } else if has_library_member(&attached.ty, &name.text) {
+                let message = format!("`{}` already has `{}` in the library", self.show(&attached.ty), name.text);
+                self.error_help(name.span, message, "choose another name");
             }
         }
         self.attached.push(attached);
@@ -4113,24 +4116,7 @@ impl<'a> Checker<'a> {
             known.extend(attached.computed.iter().map(|c| c.name.text.clone()));
             known.extend(attached.functions.iter().map(|f| self.functions[*f].decl.name.text.clone()));
         }
-        let group = match ty {
-            Ty::Str => "Text",
-            Ty::List(_) => "List",
-            Ty::Range => "Range",
-            Ty::Map(..) => "Map",
-            Ty::Set(_) => "Set",
-            Ty::Buffer(_) => "Buffer",
-            Ty::Decimal => "Decimal",
-            Ty::Date => "Day",
-            Ty::Bytes => "Bytes",
-            Ty::Task(..) => "Task",
-            Ty::Sender(_) => "Sender",
-            Ty::Receiver(_) => "Receiver",
-            Ty::Mutex(_) => "Mutex",
-            Ty::Atomic => "Atomic",
-            Ty::File => "File",
-            _ => "",
-        };
+        let group = library_group(ty);
         for item in &prelude().items {
             if let ItemKind::Trait { name, functions } = &item.kind
                 && name.text == group
@@ -5040,6 +5026,33 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Never => "nothing".into(),
         Ty::Unknown => "unknown".into(),
     }
+}
+
+/// The group in the prelude with the members of a built-in type, or `""`.
+fn library_group(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::Str => "Text",
+        Ty::Int | Ty::Sized(_) => "Whole",
+        Ty::List(_) => "List",
+        Ty::Range => "Range",
+        Ty::Map(..) => "Map",
+        Ty::Set(_) => "Set",
+        Ty::Buffer(_) => "Buffer",
+        Ty::Decimal => "Decimal",
+        Ty::Date => "Day",
+        Ty::Bytes => "Bytes",
+        Ty::Task(..) => "Task",
+        Ty::Sender(_) => "Sender",
+        Ty::Receiver(_) => "Receiver",
+        Ty::Mutex(_) => "Mutex",
+        Ty::Atomic => "Atomic",
+        Ty::File => "File",
+        _ => "",
+    }
+}
+
+fn has_library_member(ty: &Ty, name: &str) -> bool {
+    library(library_group(ty), name).is_some() || (matches!(ty, Ty::Entry(..)) && matches!(name, "key" | "value"))
 }
 
 /// Stands for a pattern of another type. It covers nothing, so the cases after it are not reported as well.
