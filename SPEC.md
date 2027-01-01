@@ -354,6 +354,31 @@ store Books version 3 {
   own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
   Release builds may specialize further.
 
+### Generic types
+```
+data Page<T>(T[] items, Int total)
+
+enum Tree<T: Ord> {
+    Leaf
+    Node(Tree<T> left, T value, Tree<T> right)
+}
+
+extend<T: Ord> T[] {
+    T? largest => max_by(x => x)
+}
+```
+- `data` and enums can have type parameters. They are inferred from the arguments or from what the context expects:
+  `Page<Book> page = Page(books, total: 90)` and `Tree<Int> tree = .Leaf`. `Page<Int>([], total: 0)` states them.
+- A written type names them all, as in `Page<Int>`. Only a pattern can leave them out: `Page([first, ..], _)`.
+- A `Page<Book>` is not accepted as a `Page<Describe>`, just as a `Book[]` is not accepted as a `Describe[]`.
+- A generic `data` or enum is sendable, comparable or usable as a key when its parts are.
+- `extend<T>` adds members to a generic type, here to every list whose elements have an order. The rules of `extend` apply, so
+  `extend<T> T[]` and `extend Int[]` cannot both add the same name. `extend Page<Int>` adds members to one of the types.
+- A trait is for all types of a kind: `extend<T: Describe> Page<T>: Describe`, but not `extend Page<Int>: Describe`. A running
+  program does not know what the type parameters of a value stand for. For the same reason, one `match` cannot tell the errors
+  `Bad<Int>` and `Bad<String>` apart.
+- Inside `extend`, the library's members of the type need no `self.` either: `length` and `max_by(...)`.
+
 ## 8. Concurrency
 - Blocking calls suspend a lightweight task, not an OS thread. There is no `async`.
 - Every task belongs to a `scope`. A scope waits for its tasks; leaving early cancels them. If a task fails, the
@@ -607,30 +632,21 @@ A single file outside a package needs no declaration.
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
 
-### Generic types
+### Generic entities and traits
 ```
-data Page<T>(T[] items, Int total)
-
-enum Tree<T: Ord> {
-    Leaf
-    Node(Tree<T> left, T value, Tree<T> right)
-}
-
 entity Selection<T>(T[] items) {
     Int index
     T? current => items.get(index)
     action next() when index + 1 < items.length { index += 1 }
 }
 ```
-- `data`, enums, entities and traits can have type parameters. Stores cannot.
-- The types are inferred from the arguments or from what the context expects: `Page<Book> page = Page(books, total: 90)`.
-- A `Page<Book>` is not accepted as a `Page<Describe>`, just as a `Book[]` is not accepted as a `Describe[]`.
-- A generic `data` or enum is sendable, comparable or usable as a key when its parts are.
+- Entities and traits can have type parameters too. Stores cannot.
 - A table names the types: `table Selection<Book> picks`. `Selection<Book>` and `Selection<Member>` count as different
   entity types, each with its own table, its own `Id` and its own table in the file.
 - Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
 - A change to a generic entity changes every table of it, and an upgrade step covers each one by its full name:
   `Selection<Book>.index = ...`.
+- Generic `data` and enums can be saved in a store's file.
 
 ### Traits
 - A trait's function can have a body, which types get unless they write their own. If two traits of a type give the same
@@ -668,15 +684,10 @@ data Vec(Float x, Float y): Add {
 
 ### Generic functions
 ```
-extend<T: Ord + Hash> T[] {
-    Bool is_rising() => is_sorted() and unique().length == length
-}
-
 T twice<T: Number>(T x) => x + x
 ```
 - A function that takes a closure is pure in a call if everything else in it is pure and the closure is too. A parameter of
   type `pure (T) => U` accepts only pure functions. `pure sendable (T) => U` asks for both.
-- `extend<T>` adds members to a generic type, here to every list whose elements have an order and can be keys. The rules of `extend` apply.
 - `T: Number` stands for any built-in number type. It allows `+`, `-`, `*`, comparisons and number literals. There is no `/`,
   because `Decimal` has none.
 
@@ -1040,7 +1051,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Generic types and `extend<T>`. Most of the rest needs them.
+1. Generic entities and traits, and saving generic `data`. Most of the rest needs them.
 2. The pool of threads, and sharing values without copying.
 3. `parallel_map`, `parallel (...)` and pipelines.
 4. List functions, `Result`, joining functions and lazy sequences.

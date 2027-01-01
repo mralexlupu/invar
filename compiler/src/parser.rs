@@ -448,11 +448,12 @@ impl Parser {
             let open = self.expect("{")?;
             return Ok(ItemKind::Trait { name, functions: self.signatures(open, BodyRule::Forbidden) });
         }
-        if self.is_soft("extend") {
+        if self.is_soft("extend") || (self.is_word("extend") && self.ahead_is(1, "<")) {
             self.advance();
+            let generics = self.type_params()?;
             let ty = self.ty()?;
             let traits = self.traits()?;
-            return Ok(ItemKind::Extend { ty, traits, members: self.members()? });
+            return Ok(ItemKind::Extend { generics, ty, traits, members: self.members()? });
         }
         if self.is_soft_text("extern") {
             self.advance();
@@ -539,12 +540,36 @@ impl Parser {
         Ok(traits)
     }
 
+    /// `<T, U: Ord + Hash>`, if that comes next.
+    fn type_params(&mut self) -> Parsed<Vec<Generic>> {
+        if !self.eat("<") {
+            return Ok(Vec::new());
+        }
+        self.list(">", |p| {
+            let name = p.type_name("a type parameter")?;
+            let mut bounds = Vec::new();
+            if p.eat(":") {
+                bounds.push(p.ty()?);
+                while p.eat("+") {
+                    bounds.push(p.ty()?);
+                }
+            }
+            Ok(Generic { name, bounds })
+        })
+    }
+
     fn type_decl(&mut self, of: ParamsOf) -> Parsed<TypeDecl> {
         let name = self.type_name(if of != ParamsOf::Entity { "a data type" } else { "an entity" })?;
+        let at = self.span();
+        let generics = self.type_params()?;
+        if !generics.is_empty() && of != ParamsOf::Data {
+            let what = if of == ParamsOf::Entity { "an entity cannot have type parameters yet" } else { "C has no type parameters" };
+            return Err(Diag::new(at, what).help("only `data` and enums can have them"));
+        }
         let header = if self.is_op("(") { self.params(of)? } else { Vec::new() };
         let traits = self.traits()?;
         let members = if self.is_op("{") { self.members()? } else { Vec::new() };
-        Ok(TypeDecl { name, header, traits, members, foreign: None })
+        Ok(TypeDecl { name, generics, header, traits, members, foreign: None })
     }
 
     fn enumeration(&mut self) -> Parsed<ItemKind> {
@@ -553,6 +578,7 @@ impl Parser {
             Member(Member),
         }
         let name = self.type_name("an enum")?;
+        let generics = self.type_params()?;
         let traits = self.traits()?;
         let open = self.expect("{")?;
         let entries = self.entries(open, |p| {
@@ -575,7 +601,7 @@ impl Parser {
                 Entry::Member(member) => members.push(member),
             }
         }
-        Ok(ItemKind::Enum { name, traits, variants, members })
+        Ok(ItemKind::Enum { name, generics, traits, variants, members })
     }
 
     fn members(&mut self) -> Parsed<Vec<Member>> {
@@ -795,20 +821,7 @@ impl Parser {
 
     fn function(&mut self, pure: bool, attributes: Vec<Name>, result: ResultType, rule: BodyRule) -> Parsed<Function> {
         let name = self.name("a function")?;
-        let mut generics = Vec::new();
-        if self.eat("<") {
-            generics = self.list(">", |p| {
-                let name = p.type_name("a type parameter")?;
-                let mut bounds = Vec::new();
-                if p.eat(":") {
-                    bounds.push(p.ty()?);
-                    while p.eat("+") {
-                        bounds.push(p.ty()?);
-                    }
-                }
-                Ok(Generic { name, bounds })
-            })?;
-        }
+        let generics = self.type_params()?;
         let (params, outs) = if rule == BodyRule::Foreign { self.foreign_params()? } else { (self.params(ParamsOf::Function)?, Vec::new()) };
         let fails_at = self.span();
         let fails = self.fails()?;

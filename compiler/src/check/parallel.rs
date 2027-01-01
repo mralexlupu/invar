@@ -84,12 +84,12 @@ impl Checker<'_> {
     }
 
     /// Why a value of this type cannot go to another task, if it cannot.
-    pub(super) fn unsendable(&self, ty: &Ty, open: &mut Vec<usize>) -> Option<String> {
+    pub(super) fn unsendable(&self, ty: &Ty, open: &mut Vec<Ty>) -> Option<String> {
         let mut named = Vec::new();
         let mut problem = None;
         ty.any_held(&mut |t| {
             match t {
-                Ty::Named(id) => named.push(*id),
+                Ty::Named(_) | Ty::Generic(..) => named.push(t.clone()),
                 Ty::Func { sendable, .. } if !sendable => problem = Some(ANY_FUNCTION.to_string()),
                 Ty::Param(name) if !self.satisfies(t, &Bound::Sendable) => problem = Some(format!("`{name}` can be any type unless it is marked `{name}: Sendable`")),
                 Ty::Buffer(_) => problem = Some("a `Buffer` can change; `freeze` it and send the list".into()),
@@ -101,23 +101,22 @@ impl Checker<'_> {
             problem.is_some()
         });
         problem.or_else(|| {
-            named.into_iter().find_map(|id| {
-                if open.contains(&id) {
+            named.into_iter().find_map(|ty| {
+                if open.contains(&ty) || open.len() > MAX_INSIDE {
                     return None;
                 }
-                open.push(id);
-                let name = &self.types[id].name;
-                let parts: Vec<&Ty> = match &self.types[id].kind {
-                    TypeKindInfo::Data(fields) => fields.iter().map(|f| &f.ty).collect(),
-                    TypeKindInfo::Enum(all) => all.iter().flat_map(|(_, f)| f.iter().map(|f| &f.ty)).collect(),
-                    TypeKindInfo::Distinct(base) => vec![base],
-                    TypeKindInfo::Trait(_) => return Some(format!("`{name}` can be any type")),
-                    TypeKindInfo::Entity(info) => {
-                        let what = if info.is_store { "a store" } else { "an entity" };
-                        return Some(format!("`{name}` is {what}, which belongs to the task that made it"));
+                let info = &self.types[ty.id()?];
+                match &info.kind {
+                    TypeKindInfo::Trait(_) => return Some(format!("`{}` can be any type", info.name)),
+                    TypeKindInfo::Entity(entity) => {
+                        let what = if entity.is_store { "a store" } else { "an entity" };
+                        return Some(format!("`{}` is {what}, which belongs to the task that made it", info.name));
                     }
-                };
-                parts.into_iter().find_map(|t| self.unsendable(t, open))
+                    _ => {}
+                }
+                let parts = self.held(&ty);
+                open.push(ty);
+                parts.iter().find_map(|t| self.unsendable(t, open))
             })
         })
     }

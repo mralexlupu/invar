@@ -45,6 +45,8 @@ pub enum Ty {
     Func { sendable: bool, params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
     /// A declared type: an index into the checker's list.
     Named(usize),
+    /// A declared type with type parameters, and what they stand for.
+    Generic(usize, Vec<Ty>),
     /// A type parameter such as `T`.
     Param(String),
     /// A caught error that may be any of several types.
@@ -81,6 +83,13 @@ impl Ty {
     pub fn present(&self) -> &Ty {
         if let Ty::Optional(inner) = self { inner } else { self }
     }
+    /// The declared type that this is, whatever its type parameters stand for.
+    pub fn id(&self) -> Option<usize> {
+        if let Ty::Named(id) | Ty::Generic(id, _) = self { Some(*id) } else { None }
+    }
+    pub fn args(&self) -> &[Ty] {
+        if let Ty::Generic(_, args) = self { args } else { &[] }
+    }
     pub fn is_optional(&self) -> bool {
         matches!(self, Ty::Optional(_) | Ty::None)
     }
@@ -110,7 +119,7 @@ impl Ty {
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => a.any(test),
             Ty::Task(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
-            Ty::Tuple(all) | Ty::Errors(all) => all.iter().any(|t| t.any(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => all.iter().any(|t| t.any(test)),
             Ty::Func { params, result, fails, .. } => {
                 params.iter().any(|t| t.any(test)) || result.any(test) || fails.iter().any(|t| t.any(test))
             }
@@ -123,7 +132,7 @@ impl Ty {
             Ty::Func { .. } => test(self),
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => test(self) || a.any_held(test),
             Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
-            Ty::Tuple(all) | Ty::Errors(all) => test(self) || all.iter().any(|t| t.any_held(test)),
+            Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
             _ => self.any(test),
         }
     }
@@ -148,6 +157,7 @@ impl Ty {
             Ty::Map(a, b) => Ty::Map(go(a), go(b)),
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
             Ty::Tuple(ts) => Ty::Tuple(all(ts)),
+            Ty::Generic(id, ts) => Ty::Generic(*id, all(ts)),
             Ty::Errors(ts) => Ty::Errors(all(ts)),
             Ty::Func { sendable, params, result, fails: errors } => {
                 Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: fails(errors) }

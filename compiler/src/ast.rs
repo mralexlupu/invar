@@ -27,11 +27,11 @@ pub enum ItemKind {
     Distinct { name: Name, base: Type },
     Data(TypeDecl),
     Entity(TypeDecl),
-    Enum { name: Name, traits: Vec<Type>, variants: Vec<Variant>, members: Vec<Member> },
+    Enum { name: Name, generics: Vec<Generic>, traits: Vec<Type>, variants: Vec<Variant>, members: Vec<Member> },
     /// The version is 1 if none is written.
     Store { name: Name, version: Option<Version>, members: Vec<Member> },
     Trait { name: Name, functions: Vec<Function> },
-    Extend { ty: Type, traits: Vec<Type>, members: Vec<Member> },
+    Extend { generics: Vec<Generic>, ty: Type, traits: Vec<Type>, members: Vec<Member> },
     /// `library` is what follows `from`.
     Extern { abi: Text, library: Option<Text>, functions: Vec<Function> },
     Function(Function),
@@ -44,6 +44,7 @@ pub enum ItemKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: Name,
+    pub generics: Vec<Generic>,
     pub header: Vec<Param>,
     pub traits: Vec<Type>,
     pub members: Vec<Member>,

@@ -204,10 +204,10 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
             Value::Entry(Rc::new((build(program, &pair[0], key, links, defaults)?, build(program, &pair[1], value, links, defaults)?)))
         }
         (Ty::Id(ty), Json::Number(text)) if links.is_some() => Value::Id(*ty, text.parse().map_err(|_| "this `id` is not valid")?),
-        (Ty::Named(id), _) => match (&program.types[*id].kind, json) {
+        (Ty::Named(id) | Ty::Generic(id, _), _) => match (&program.types[*id].kind, json) {
             (TypeKindInfo::Distinct(base), _) => Value::Distinct(*id, Rc::new(build(program, json, base, links, defaults)?)),
             (TypeKindInfo::Data(fields), Json::Object(entries)) => {
-                Value::Data(*id, parts(build_fields(program, *id, None, fields, entries, links, defaults)?))
+                Value::Data(*id, parts(build_fields(program, *id, None, &program.types[*id].filled(fields, ty.args()), entries, links, defaults)?))
             }
             (TypeKindInfo::Enum(variants), Json::Text(name)) => match variants.iter().position(|(n, f)| n == name && f.is_empty()) {
                 Some(i) => Value::Enum(*id, i, Rc::default()),
@@ -220,7 +220,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
                 let Some(i) = variants.iter().position(|(n, _)| n == name) else {
                     return Err(format!("`{}` has no variant `{name}`", program.types[*id].name));
                 };
-                Value::Enum(*id, i, parts(build_fields(program, *id, Some(i), &variants[i].1, entries, links, defaults)?))
+                Value::Enum(*id, i, parts(build_fields(program, *id, Some(i), &program.types[*id].filled(&variants[i].1, ty.args()), entries, links, defaults)?))
             }
             (TypeKindInfo::Entity(_), Json::Number(text)) if links.is_some() => {
                 let found = text.parse().ok().and_then(|n| links?.get(&(*id, n)));
