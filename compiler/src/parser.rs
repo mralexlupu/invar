@@ -1069,6 +1069,7 @@ impl Parser {
                 let items = self.expr()?;
                 return Ok(StmtKind::For { variable, pattern, items, body: self.block()? });
             }
+            Some("parallel") if self.parallel_for_ahead() => return self.parallel_for(),
             Some("while") => {
                 self.advance();
                 let (name, condition) = self.condition()?;
@@ -1515,6 +1516,42 @@ impl Parser {
             }
             Ok(Arg { label, value: p.expr()? })
         })
+    }
+
+    /// `parallel for` or `parallel(at_once: 4) for`
+    fn parallel_for_ahead(&self) -> bool {
+        let is_word = |i: usize, word: &str| matches!(&self.ahead(i).tok, Tok::Word(w) if w == word);
+        is_word(1, "for") || (self.ahead_is(1, "(") && is_word(2, "at_once") && self.ahead_is(3, ":") && !self.taken.iter().any(|t| t == "parallel"))
+    }
+
+    fn parallel_for(&mut self) -> Parsed<StmtKind> {
+        let word = self.advance();
+        let at_once = if self.is("(") {
+            let at = self.span();
+            let mut args = self.args()?;
+            match (args.pop(), args.is_empty()) {
+                (Some(Arg { label: Some(label), value }), true) if label.text == "at_once" => Some(value),
+                _ => return Err(Diag::new(at, "`parallel for` takes only `at_once`").help("write `parallel(at_once: 4) for x in items`")),
+            }
+        } else {
+            None
+        };
+        self.expect_word("for")?;
+        if self.is_word("var") {
+            return Err(Diag::new(self.span(), "the elements cannot be changed in a `parallel for`").help("use `parallel_map`, which gives a new list"));
+        }
+        let pattern = self.pattern()?;
+        self.expect_word("in")?;
+        let items = self.expr()?;
+        let body = self.block()?;
+        // What is not written in the source gets empty places inside the word `parallel`, each another one.
+        let place = |i: usize| Span::new(word.start + i, word.start + i);
+        let element = Name { text: format!("element {}", word.start), span: place(1) };
+        let one = Expr { kind: ExprKind::List(vec![Expr { kind: ExprKind::Name(element.text.clone()), span: place(2) }]), span: place(3) };
+        let each = Stmt { span: body.span, kind: StmtKind::For { variable: false, pattern, items: one, body } };
+        let body = Box::new(Body::Block(Block { stmts: vec![each], span: place(4) }));
+        let work = Expr { kind: ExprKind::Closure { params: vec![element], types: Vec::new(), body }, span: place(0) };
+        Ok(StmtKind::ParallelFor { items, at_once, work })
     }
 
     fn primary(&mut self) -> Parsed<Expr> {

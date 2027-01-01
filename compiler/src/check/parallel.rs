@@ -266,6 +266,38 @@ impl Checker<'_> {
         ty
     }
 
+    pub(super) fn parallel_loop(&mut self, items: &Expr, at_once: Option<&Expr>, work: &Expr, span: Span) {
+        self.impure(span, "starts parallel tasks".into());
+        let ty = self.expr(items, None);
+        let item = match ty {
+            Ty::List(item) | Ty::Set(item) | Ty::Receiver(item) => *item,
+            Ty::Range => Ty::Int,
+            Ty::Unknown | Ty::Never => Ty::Unknown,
+            _ => {
+                let message = format!("`parallel for` cannot go over `{}`", self.show(&ty));
+                self.error_help(items.span, message, "a list, a set, a range or the receiver of a channel is needed");
+                Ty::Unknown
+            }
+        };
+        self.must_be_sendable(&item, "the elements cannot go to parallel tasks", items.span);
+        if let Some(at_once) = at_once {
+            self.check(at_once, &Ty::Int);
+        }
+        let ExprKind::Closure { params, body, .. } = &work.kind else { return };
+        let wanted = Ty::Func { sendable: false, params: vec![item], result: Box::new(Ty::Void), fails: Vec::new() };
+        self.open_border(true);
+        self.opens_parallel_for = true;
+        let ty = self.separate(|c| c.closure(params, &[], body, Some(&wanted), work.span));
+        let border = self.body.borders.pop().expect("added above");
+        self.close_border(border, work.span);
+        if let Ty::Func { fails, .. } = ty {
+            for fail in &fails {
+                self.must_be_sendable(fail, "an error of this work cannot leave its task", span);
+            }
+            self.leave_with(fails, span);
+        }
+    }
+
     /// `parallel (a, b)`. Each of `works` is a closure around what was written.
     pub(super) fn parallel_values(&mut self, works: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
         self.impure(span, "starts parallel tasks".into());

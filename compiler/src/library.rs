@@ -14,7 +14,7 @@ use std::sync::Arc;
 impl<'a> Machine<'a, '_> {
     /// Calls a library function. `ty` is its result type where the call was checked.
     pub fn call_library(&mut self, group: &str, name: &str, this: Value<'a>, args: Vec<Value<'a>>, ty: Option<&'a Ty>, span: Span) -> Eval<'a> {
-        let all = if let Value::Pipeline(_) = this { args.clone() } else { Vec::new() };
+        let all = if matches!(this, Value::Pipeline(_)) || name.starts_with("parallel_") { args.clone() } else { Vec::new() };
         let mut args = args.into_iter();
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
@@ -61,7 +61,7 @@ impl<'a> Machine<'a, '_> {
                 "hex" => Ok(Value::text(hex(&bytes))),
                 _ => missing(name),
             },
-            ("List", Value::List(items)) if matches!(name, "parallel_map" | "parallel_filter") => self.parallel_list(items, name == "parallel_map", first, &second, span),
+            ("List", Value::List(items)) if name.starts_with("parallel_") => self.parallel_list(items, name, all, span),
             (_, source @ (Value::List(_) | Value::Receiver(_))) if name == "pipeline" => Ok(crate::run::Pipeline::from(source)),
             (_, Value::Pipeline(pipeline)) => self.call_pipeline(&pipeline, name, all, span),
             (_, Value::Task(task)) => self.call_task(&task, name, span),
@@ -385,7 +385,7 @@ fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>
 }
 
 /// Like `<`, but also places the `Float` that is not a number.
-fn total_order<'a>(a: &Value<'a>, b: &Value<'a>) -> Ordering {
+pub(crate) fn total_order<'a>(a: &Value<'a>, b: &Value<'a>) -> Ordering {
     match (a, b) {
         (Value::Float(a), Value::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
         _ => a.order(b).unwrap_or(Ordering::Equal),

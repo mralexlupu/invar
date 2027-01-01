@@ -418,6 +418,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value, stmt.span, env)?,
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body, env)?,
+            StmtKind::ParallelFor { items, at_once, work } => self.parallel_for(items, at_once.as_ref(), work, env)?,
             StmtKind::While { name, condition, body } => {
                 let size = env.vars.len();
                 while self.holds(name, condition, env)? {

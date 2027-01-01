@@ -405,6 +405,8 @@ struct Body {
     view_node: Option<usize>,
     /// Checking what a widget is bound to.
     binding: bool,
+    /// Directly in the body of a `parallel for`, not in a closure inside it.
+    in_parallel_for: bool,
     node: usize,
 }
 
@@ -446,6 +448,8 @@ struct Checker<'a> {
     in_library: bool,
     /// The next `try` is what a `for` goes over, so it also covers the errors of a pipeline.
     in_loop_head: bool,
+    /// The next closure is the body of a `parallel for`.
+    opens_parallel_for: bool,
     has_window: bool,
     for_tables: HashSet<Span>,
     /// The types of the store whose upgrade steps are being checked, by name.
@@ -494,6 +498,7 @@ impl<'a> Checker<'a> {
             has_window: false,
             in_library: false,
             in_loop_head: false,
+            opens_parallel_for: false,
             for_tables: HashSet::new(),
             saved_names: HashMap::new(),
             body: Body::default(),
@@ -2385,6 +2390,7 @@ impl<'a> Checker<'a> {
             StmtKind::Use { name, value, close } => self.use_resource(name, value, close),
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value),
             StmtKind::For { variable, pattern, items, body } => self.for_loop(*variable, pattern, items, body),
+            StmtKind::ParallelFor { items, at_once, work } => self.parallel_loop(items, at_once.as_ref(), work, stmt.span),
             StmtKind::While { name, condition, body } => {
                 self.forget_assigned(body);
                 let ty = self.condition(name, condition);
@@ -3494,6 +3500,10 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Break | ExprKind::Continue => {
                 let is_break = expr.kind == ExprKind::Break;
+                if is_break && self.body.in_parallel_for && self.body.loops.len() == 1 {
+                    self.error_help(span, "`break` cannot end a `parallel for`", "other elements are already being worked on; use an ordinary `for`, or `fail`");
+                    return Ty::Never;
+                }
                 match self.body.loops.last_mut() {
                     Some(broken) => *broken |= is_break,
                     None => {
@@ -3523,6 +3533,11 @@ impl<'a> Checker<'a> {
     }
 
     fn return_value(&mut self, value: Option<&Expr>, span: Span) {
+        if self.body.in_parallel_for {
+            self.error_help(span, "`return` cannot leave a `parallel for`", "other elements are already being worked on; `continue` goes to the next one");
+            value.iter().for_each(|v| { self.expr(v, None); });
+            return;
+        }
         let expected = self.body.exits.expected.clone();
         match (value, expected) {
             (Some(value), Some(Ty::Void)) => {
@@ -3964,6 +3979,8 @@ impl<'a> Checker<'a> {
         let outer_action = std::mem::replace(&mut self.body.in_action, false);
         let outer_view = std::mem::replace(&mut self.body.in_view, false);
         let outer_binding = std::mem::replace(&mut self.body.binding, false);
+        let is_parallel_for = std::mem::take(&mut self.opens_parallel_for);
+        let outer_parallel_for = std::mem::replace(&mut self.body.in_parallel_for, is_parallel_for);
         let outer_present = self.body.present.clone();
         // A variable may have changed by the time the closure runs.
         let variables: HashSet<String> =
@@ -3987,6 +4004,7 @@ impl<'a> Checker<'a> {
         self.body.in_action = outer_action;
         self.body.in_view = outer_view;
         self.body.binding = outer_binding;
+        self.body.in_parallel_for = outer_parallel_for;
         self.body.present = outer_present;
         let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
         Ty::Func { sendable: false, params, result: Box::new(result), fails }
@@ -5483,6 +5501,11 @@ fn assigned_in_stmt(stmt: &Stmt, inside: bool, closures: bool, out: &mut HashSet
             if let (ExprKind::Name(name), true) = (&root.kind, inside) {
                 out.insert(name.clone());
             }
+        }
+        StmtKind::ParallelFor { items, at_once, work } => {
+            assigned_in_expr(items, inside, closures, out);
+            at_once.iter().for_each(|e| assigned_in_expr(e, inside, closures, out));
+            assigned_in_expr(work, inside, closures, out);
         }
         StmtKind::For { items, body, .. } => {
             expr(items);

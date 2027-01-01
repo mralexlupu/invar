@@ -170,6 +170,10 @@ trait List {
     // As many at a time as there are processor cores, unless `at_once` says otherwise.
     @io @called @parallel U[] parallel_map<U: Sendable>(sendable (T) => U change, Int at_once = none)
     @io @called @parallel T[] parallel_filter(sendable (T) => Bool keep, Int at_once = none)
+    // Only the keys are worked out in parallel.
+    @io @called @parallel T[] parallel_sort_by<U: Ord + Sendable>(sendable (T) => U key, Int at_once = none)
+    // Each task folds a part of the list from `start`. `combine` then joins the results in order.
+    @io @called @parallel U parallel_fold<U: Sendable>(U start, sendable (U, T) => U step, (U, U) => U combine, Int at_once = none)
     @called @parallel Pipeline<T> pipeline()
     @hash Set<T> to_set()
     @number T sum()

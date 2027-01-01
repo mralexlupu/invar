@@ -245,6 +245,8 @@ pub enum StmtKind {
     Use { name: Name, value: Expr, close: Body },
     Assign { place: Expr, op: AssignOp, value: Expr },
     For { variable: bool, pattern: Pattern, items: Expr, body: Block },
+    /// `parallel for`. `work` is a closure that takes an element and holds an ordinary loop over only that one.
+    ParallelFor { items: Expr, at_once: Option<Expr>, work: Expr },
     /// With `name`, `while var! name = condition`: it runs as long as the value is not `none`.
     While { name: Option<Name>, condition: Expr, body: Block },
     Scope { name: Name, body: Block },

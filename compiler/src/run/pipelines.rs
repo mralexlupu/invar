@@ -38,6 +38,11 @@ enum StepKind<'a> {
     Many,
     /// It says whether the item goes on.
     Keep,
+    /// It gives nothing.
+    Do,
+    /// It takes a total, which starts as this, and an item, and gives the new total. Items that are handed out together
+    /// give one result.
+    Fold(Value<'a>),
     /// It also gets and gives what the stage remembers, which starts as this.
     With(Value<'a>),
     /// Makes lists of this many items.
@@ -168,24 +173,78 @@ impl<'a> Machine<'a, '_> {
         Ok(Value::Pipeline(Rc::new(Pipeline { source: pipeline.source.clone(), steps })))
     }
 
-    /// `parallel_map` and `parallel_filter`.
-    pub fn parallel_list(&mut self, items: Arc<Parts<'a>>, is_map: bool, function: Value<'a>, at_once: &Value<'a>, span: Span) -> Eval<'a> {
-        let at_once = match at_once {
-            Value::Int(n) if (1..=MAX_AT_ONCE).contains(n) => *n as usize,
-            Value::Int(n) => return crash(span, format!("`at_once` is from 1 to {MAX_AT_ONCE}, and this is {n}")),
-            _ => self.hub.cores(),
-        };
+    fn cores_or(&self, at_once: &Value<'a>, span: Span) -> Eval<'a, usize> {
+        match at_once {
+            Value::Int(n) if (1..=MAX_AT_ONCE).contains(n) => Ok(*n as usize),
+            Value::Int(n) => crash(span, format!("`at_once` is from 1 to {MAX_AT_ONCE}, and this is {n}")),
+            _ => Ok(self.hub.cores()),
+        }
+    }
+
+    /// Does one kind of work on every element, and gives the results in order.
+    fn in_parallel(&mut self, source: Value<'a>, kind: StepKind<'a>, function: Value<'a>, at_once: usize, span: Span) -> Eval<'a, Vec<Value<'a>>> {
         // Handing out each of many small items by itself would take longer than the work.
-        let chunk = (items.len() / (at_once * 16)).clamp(1, 1024);
-        let kind = if is_map { StepKind::One } else { StepKind::Keep };
-        let step = Step { kind, function, at_once, waiting: usize::MAX / 2 };
-        let mut all = Vec::with_capacity(if is_map { items.len() } else { 0 });
-        let pipeline = Pipeline { source: Value::List(items), steps: vec![step] };
+        let chunk = if let Value::List(items) = &source { (items.len() / (at_once * 16)).clamp(1, 1024) } else { 1 };
+        let pipeline = Pipeline { source, steps: vec![Step { kind, function, at_once, waiting: usize::MAX / 2 }] };
+        let mut all = Vec::new();
         self.run_pipeline(&pipeline, true, chunk, span, &mut |_, item| {
             all.push(item);
             Ok(())
         })?;
-        Ok(Value::list(all))
+        Ok(all)
+    }
+
+    /// `parallel_map` and so on.
+    pub fn parallel_list(&mut self, items: Arc<Parts<'a>>, name: &str, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+        let at_once = self.cores_or(args.last().unwrap_or(&Value::None), span)?;
+        let mut args = args.into_iter();
+        let mut next = || args.next().unwrap_or(Value::Void);
+        let list = Value::List(items.clone());
+        Ok(match name {
+            "parallel_map" => Value::list(self.in_parallel(list, StepKind::One, next(), at_once, span)?),
+            "parallel_filter" => Value::list(self.in_parallel(list, StepKind::Keep, next(), at_once, span)?),
+            "parallel_sort_by" => {
+                let keys = self.in_parallel(list, StepKind::One, next(), at_once, span)?;
+                let mut keyed: Vec<_> = keys.into_iter().zip(items.iter().cloned()).collect();
+                keyed.sort_by(|(a, _), (b, _)| crate::library::total_order(a, b));
+                Value::list(keyed.into_iter().map(|(_, item)| item).collect())
+            }
+            "parallel_fold" => {
+                let (start, step, combine) = (next(), next(), next());
+                let mut folded = self.in_parallel(list, StepKind::Fold(start.clone()), step, at_once, span)?.into_iter();
+                let mut total = folded.next().unwrap_or(start);
+                for part in folded {
+                    total = self.call_value(&combine, vec![total, part], span)?;
+                }
+                total
+            }
+            _ => return crash(span, format!("`{name}` is not in the library; this is a bug in Invar")),
+        })
+    }
+
+    /// `parallel for`. The errors of its body leave the function around it.
+    pub(super) fn parallel_for(&mut self, items: &'a Expr, at_once: Option<&'a Expr>, work: &'a Expr, env: &mut Env<'a>) -> Eval<'a, ()> {
+        let source = match self.expr(items, env)? {
+            Value::Range(range) => {
+                let Ok(count) = usize::try_from(range.count) else { return crash(items.span, "this range is too long") };
+                Value::list((0..count).map(|i| Value::Int(range.at(i as i128))).collect())
+            }
+            Value::Set(set) => Value::list(set.keys().cloned().collect()),
+            source => source,
+        };
+        let at_once = match at_once {
+            Some(at_once) => {
+                let count = self.expr(at_once, env)?;
+                self.cores_or(&count, at_once.span)?
+            }
+            None => self.hub.cores(),
+        };
+        let function = self.expr(work, env)?;
+        match self.in_parallel(source, StepKind::Do, function, at_once, items.span) {
+            Ok(_) => Ok(()),
+            Err(Stop::Fail(error)) => Err(Stop::Leave(error, items.span)),
+            Err(stop) => Err(stop),
+        }
     }
 
     /// `for x in pipeline`
@@ -241,7 +300,7 @@ impl<'a> Machine<'a, '_> {
                 let belt = Belt { line: Mutex::new(line), room: (step.waiting + makers - 1) as u64, is_ordered: is_ordered || !is_last };
                 let to = Arc::new(Feed::Belt(belt));
                 for _ in 0..makers {
-                    let (Some(function), start) = (Parcel::pack(&step.function), if let StepKind::With(start) = &step.kind { Parcel::pack(start) } else { None }) else {
+                    let (Some(function), start) = (Parcel::pack(&step.function), if let StepKind::With(start) | StepKind::Fold(start) = &step.kind { Parcel::pack(start) } else { None }) else {
                         return crash(span, lost);
                     };
                     let kind = match &step.kind {
@@ -249,7 +308,9 @@ impl<'a> Machine<'a, '_> {
                         StepKind::Many => Work::Many,
                         StepKind::Keep => Work::Keep,
                         StepKind::Batch(size) => Work::Batch(*size),
-                        StepKind::With(_) => match start {
+                        StepKind::Do => Work::Do,
+                        StepKind::With(_) | StepKind::Fold(_) => match start {
+                            Some(start) if matches!(step.kind, StepKind::Fold(_)) => Work::Fold(start),
                             Some(start) => Work::With(start),
                             None => return crash(span, lost),
                         },
@@ -297,6 +358,9 @@ impl<'a> Machine<'a, '_> {
         let (mut batch, mut batches) = (Vec::new(), 0);
         while let Some((number, items)) = self.next_items(from, span)? {
             let mut results = VecDeque::new();
+            if let Work::Fold(start) = &kind {
+                state = start.unpack();
+            }
             for item in items {
                 match &kind {
                     Work::One => results.extend(Some(self.call_value(&function, vec![item], span)?).filter(|v| !v.is_none())),
@@ -308,6 +372,13 @@ impl<'a> Machine<'a, '_> {
                         if self.call_value(&function, vec![item.clone()], span)?.is_true() {
                             results.push_back(item);
                         }
+                    }
+                    Work::Do => {
+                        self.call_value(&function, vec![item], span)?;
+                    }
+                    Work::Fold(_) => {
+                        let total = std::mem::replace(&mut state, Value::Void);
+                        state = self.call_value(&function, vec![total, item], span)?;
                     }
                     Work::With(_) => match self.call_value(&function, vec![std::mem::replace(&mut state, Value::Void), item], span)? {
                         Value::Tuple(pair) if pair.len() == 2 => {
@@ -324,6 +395,9 @@ impl<'a> Machine<'a, '_> {
                         }
                     }
                 }
+            }
+            if let Work::Fold(_) = kind {
+                results.push_back(std::mem::replace(&mut state, Value::Void));
             }
             if !matches!(kind, Work::Batch(_)) {
                 self.put(to, number, results, span)?;
@@ -417,6 +491,8 @@ enum Work<'a> {
     One,
     Many,
     Keep,
+    Do,
+    Fold(Parcel<'a>),
     With(Parcel<'a>),
     Batch(usize),
 }

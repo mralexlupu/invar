@@ -839,3 +839,41 @@ fn pipelines_work_with_generic_types() {
         print(\"{sum.all}\")";
     prints(source, "[\"<1>\", \"<2>\", \"<3>\"]");
 }
+
+#[test]
+fn parallel_loops_and_folds_work() {
+    for (source, expected) in [
+        ("var! t = Atomic(0)\nparallel for i in 1..=10 { t.add(i) }\nprint(\"{t.get()}\")", "55"),
+        ("var! t = Atomic(0)\nparallel(at_once: 2) for x in [1, 2, 3] { t.add(x) }\nprint(\"{t.get()}\")", "6"),
+        ("var! t = Atomic(0)\nparallel for (a, b) in [(1, 2), (3, 4)] { t.add(a * b) }\nprint(\"{t.get()}\")", "14"),
+        ("var! t = Atomic(0)\nparallel for x in [1, 2, 3] { if x == 2 { continue }\n t.add(x) }\nprint(\"{t.get()}\")", "4"),
+        ("var! t = Atomic(0)\nparallel for x in [1, 2, 3] { for y in [x, 100] { t.add(y)\n break } }\nprint(\"{t.get()}\")", "6"),
+        ("var! t = Atomic(0)\nparallel for a in [1, 2] { parallel for b in [1, 2] { t.add(a * b) } }\nprint(\"{t.get()}\")", "9"),
+        ("void go() fails Bad { parallel for x in [1, 3] { _ = try load(x) } }\ngo() catch e { print(\"bad {e.n}\") }", "bad 3"),
+        ("var! t = Atomic(0)\nvar! (s, r) = channel<Int>(capacity: 2)\nscope w { w.spawn(() => { for i in 1..=5 { s.send(i) }\n s.close() })\n parallel for x in r { t.add(x) } }\nprint(\"{t.get()}\")", "15"),
+        ("var! t = Atomic(0)\nparallel for x in [1, 2, 2].to_set() { t.add(x) }\nparallel for x in 5..<5 { t.add(x) }\nprint(\"{t.get()}\")", "3"),
+        ("var! t = Atomic(0)\nparallel for x in [1, 2] { var! f = (Int y) => { return y * 4 }\n t.add(f(x)) }\nprint(\"{t.get()}\")", "12"),
+        ("var! b = Buffer<Int>()\nfor i in 1..=5000 { b.add(i) }\nvar! a = b.freeze()\nvar! sum = a.parallel_fold(0, (t, n) => t + n, (x, y) => x + y)\nvar! list = a.parallel_fold([0].drop(1), (t, n) => t + [n], (x, y) => x + y)\nprint(\"{sum} {list == a}\")", "12502500 true"),
+        ("Int[] e\nprint(\"{[\"a\", \"bcd\"].parallel_fold(0, (n, s) => n + s.length, (x, y) => x + y)} {e.parallel_fold(7, (t, n) => t + n, (x, y) => x + y)}\")", "4 7"),
+        ("print(\"{[1, 3].parallel_fold(0, (t, n) => t + try load(n), (x, y) => x + y) catch -1}\")", "-1"),
+        ("print(\"{[3, 1, 2, 1].parallel_sort_by(n => -n)} {[\"b2\", \"a\", \"b1\"].parallel_sort_by(s => s.take_first())}\")\nextend String { String take_first() => if starts_with(\"a\") { \"a\" } else { \"b\" } }", "[3, 2, 1, 1] [\"a\", \"b2\", \"b1\"]"),
+    ] {
+        prints(&format!("{WORK}{source}"), expected);
+    }
+    stops("parallel(at_once: 0) for x in [1] { print(\"{x}\") }", "`at_once` is from 1 to 1000");
+    stops("parallel for x in [0] { print(\"{1 / x}\") }", "divides by zero");
+    for (source, expected) in [
+        ("parallel for x in [1] { if x == 1 { break } }", "cannot end a `parallel for`"),
+        ("void f() { parallel for x in [1] { if x == 1 { return } } }", "cannot leave a `parallel for`"),
+        ("var t = 0\nparallel for x in [1] { t += x }\nprint(\"{t}\")", "cannot change `t`"),
+        ("entity C() { Int n }\nC! c = C()\nparallel for x in [1] { print(\"{x + c.n}\") }", "`C` is an entity"),
+        ("parallel for x in [1] { _ = load(x) }", "write `try`"),
+        ("void go() { parallel for x in [1] { _ = try load(x) } }", "add `fails Bad`"),
+        ("parallel for x in [\"a\": 1] { print(\"a\") }", "cannot go over `Map<String, Int>`"),
+        ("var a = [1]\nparallel for var x in a { x = 2 }", "cannot be changed in a `parallel for`"),
+        ("parallel(at_once: 2, b: 3) for x in [1] { print(\"{x}\") }", "takes only `at_once`"),
+        ("pure void f() { parallel for _x in [1] { } }", "must be pure"),
+    ] {
+        rejects(&format!("{WORK}{source}"), expected);
+    }
+}

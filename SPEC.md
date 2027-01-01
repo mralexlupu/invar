@@ -463,6 +463,14 @@ var! (user, orders) = parallel (try load_user(id), try load_orders(id))
   one item per processor core at a time, or on as many as `at_once` says: `paths.parallel_map(f, at_once: 4)`.
 - `parallel (a, b)` runs each expression as a parallel task and gives a tuple. If none of them gives a value, it is a
   statement. Errors leave through the `try` of each expression. A function that is named `parallel` takes its place.
+- `parallel for path in paths { try compress(path) }` is for work without results. It goes over a list, set, range or
+  `Receiver`, and `parallel(at_once: 4) for path in paths` chooses how many items it works on at a time.
+  - Its body cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
+  - `continue` works in the body. `break` and `return` do not, because other items are already running.
+- `parallel_fold(start, step, combine)` folds parts of the list at the same time, each from `start`, and joins the results in
+  order with `combine`. The result is the same on every computer only if the grouping does not matter to `combine` and
+  `start` adds nothing, such as 0 for a sum.
+- `parallel_sort_by` gives the same result as `sort_by`. Only the keys are worked out in parallel.
 - The functions and expressions follow the rules of `s.spawn`.
 - The first error cancels the others. What finished items did is not undone.
 
@@ -756,21 +764,6 @@ T twice<T: Number>(T x) => x + x
 - `to_text` writes English names and a decimal point on every computer. `due.to_text("d MMMM yyyy", locale: Locale.user())`
   follows the user's language.
 
-### Parallel work on lists
-```
-parallel for path in paths { try compress(path) }
-```
-- `parallel for` is for work without results. `parallel(at_once: 4) for path in paths` chooses how many items it works on at
-  a time.
-- The body follows the rules of `s.spawn`, so it cannot assign outer variables; a total goes through an `Atomic` or `Mutex`.
-- The first error cancels the other items and leaves the loop. What finished items did is not undone.
-- `continue` works in the body. `break` and `return` do not, because other items are already running.
-- `parallel_sort_by` gives the same result as `sort_by`.
-- `parallel_fold(start, step, combine)` folds parts of the list at the same time, each from `start`, and joins the results with
-  `combine`. The result is the same each time only if the grouping does not matter to `combine` and `start` adds nothing,
-  such as 0 for a sum.
-- An `Iterate` can be the source of a pipeline.
-
 ### Different work at the same time
 ```
 Page page = try race([() => try load(near), () => try load(far)])
@@ -885,6 +878,7 @@ T[][] chunk_by<U: Eq>((T) => U key)            // splits where the key changes
 - `to_list`, `fold`, `find`, `any`, `all`, `count` and `for` ask for them.
 - `iterate(start, next)` repeats a function without end, and `items.iterate().cycle()` repeats a collection.
   `unfold(start, step)` calls `step` with a state, and ends when it gives `none` and not an element and a new state.
+- An `Iterate` can be the source of a pipeline.
 - An `Iterate` is used up by going over it, and belongs to one domain. Use it for long or endless sequences. For ordinary lists
   the list methods are simpler.
 
@@ -1067,10 +1061,9 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. `parallel for` and `parallel_fold`.
-2. List functions, `Result`, joining functions and lazy sequences.
-3. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-4. Actors, `race`, `Limit`, `broadcast` and what is left.
+1. List functions, `Result`, joining functions and lazy sequences.
+2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+3. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
 None at the moment.
