@@ -899,6 +899,8 @@ A single file outside a package needs no declaration.
 - **Short lambdas such as `.title` or `it`:** `b => b.title` is short enough, and a leading dot already means a variant.
 - **Capture lists:** closures see the variables themselves, and those sent to parallel tasks are checked already.
 - **Functions inside functions:** a closure does the same, and a private function beside it can be tested.
+- **Private members:** whoever can use a type can use all of it. Rules keep its data valid, and a helper that others should
+  not call can be a function outside the type, without `pub`.
 - **Overloading:** default arguments, generics and traits cover it, and one name means one function.
 - **Subscribing to events:** it hides what a change sets off, and forgotten listeners keep objects in memory. `after` names
   it in one place.
@@ -1031,11 +1033,6 @@ Percent chosen = try Percent(input)
 - Reading JSON that breaks a rule fails with `JsonError`, and `open` checks these rules like those of entities. Adding or
   changing one needs an upgrade step. Generated test inputs always keep them.
 - `data` in an `extern` block cannot have rules, because C can fill in anything.
-
-### Private members
-- `private` before a member of a type's body lets only the same file use it. Members without it stay open. Fields in the
-  header are always open, because creating the value needs them.
-- A private field is saved like any other. A type in another file cannot `expose` it.
 
 ### After an action
 ```
