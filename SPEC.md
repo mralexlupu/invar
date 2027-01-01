@@ -6,6 +6,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 **Purpose:** describe your business, and get a safe app for desktop, web, cloud and mobile.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
 **Targets:** desktop apps on Windows, macOS and Linux, web apps, cloud services, and mobile apps on Android and iOS.
+**Direction:** programs are compiled. No code generator exists yet; an interpreter runs them for now.
 **Built so far:** desktop only, shipped as one native executable. Section 15 has the open questions about the others.
 **Not a target:** kernels, hard real-time, embedded devices.
 
@@ -1050,10 +1051,12 @@ sign = "signtool sign /fd SHA256 /a {file}"
 
 ## 15. Open questions
 Decided: desktop, web, cloud and mobile are all targets, programs are compiled and not interpreted, web apps also work offline,
-and a service can have millions of users. How to get there is open. Each question has a proposal.
+and a service can have millions of users, who work with their own data, shared data or both. How to get there is open. Each question has a proposal.
 
 ### What does the compiler produce?
 - **Proposal:** machine code for desktop, servers and phones, and WebAssembly for browsers, from one intermediate form.
+- LLVM makes the final code, because it covers all these targets. The cost is a large dependency and slower builds.
+  Cranelift is smaller and faster, but does not make WebAssembly.
 - The compiler knows which functions can suspend (section 8). It turns those into steps that can stop and go on, so tasks need
   no stacks of their own, which WebAssembly does not offer in every browser.
 - The runtime library is compiled for each target. In a browser it cannot call C libraries, and it needs another place to
@@ -1079,19 +1082,50 @@ and a service can have millions of users. How to get there is open. Each questio
 - A device can return after weeks with an older version of the program and a full queue. The server must still know that
   version's actions, or refuse them and say so.
 
-### How does a service grow to millions of users?
+### How do millions of users each keep their own data?
 - **Proposal:** many small stores and not one large one, such as one for each company, family or user. The limit in section 6
   applies to each. A server loads a store when someone uses it, and stores are spread over many servers.
 - Each store is a domain on one server at a time, so its actions still run one by one and its rules still hold.
 - The cost: no link, rule or action reaches across stores. What concerns several of them, such as a message to another
-  company, is sent and arrives later. An app where everybody shares the same data, such as a public marketplace, has to be
-  divided up, and searching all of it needs something else.
+  company, is sent and arrives later. Data that everybody shares needs the next question.
 - Today an action can be lost in a power cut after it succeeded. A server must answer only once the action is on disk, and
   on more than one machine if losing a server may not lose data.
+
+### How do millions of users share the same data?
+```
+shared store Market {
+    table Offer offers
+
+    action buy(Offer offer, Int amount) when offer.stock >= amount { offer.stock -= amount }
+}
+
+Offer[] found = try market.offers.find(o => o.price < 20, limit: 50)
+try market.buy(found[0], 1)
+```
+- **Proposal:** a second kind of store, `shared store`, for data such as the offers of a marketplace or public posts. It is
+  kept on servers, on disk and not in memory, in an existing database that can be spread over many machines.
+- Nothing is read in secret: `find` and every action suspend and can fail, so views and pure functions cannot call them. A
+  window keeps what it found in its own fields. `find` needs a limit, and the compiler reports one that no index can serve.
+- What `find` gives is a copy from that moment. An action gets the latest version on the server, and checks `when` and the
+  rules there. Actions that touch the same entities run one after another, and others run at the same time.
+- So a rule may read only its own entity and those that it links to. A rule that reads a whole table, or a number that every
+  action changes, would make all users wait for each other, and is a compile error.
+- Without a connection, what was found before can still be read, but actions fail. Nobody can promise the last item in stock
+  to someone who is offline.
+- An app can use both kinds: a customer's drafts and settings in a store that works offline, and the offers in a shared one.
+  An entity cannot link from one to the other, but can keep an `Id`.
+
+| | `store` | `shared store` |
+|---|---|---|
+| For | The data of one user, family or company | Data that everybody uses |
+| Size | Held in memory | As large as the database |
+| Offline | Reading and actions | Only what was read before |
+| Rules | Any | The entity and its links |
 
 ### Who is the user?
 - **Proposal:** access belongs to a store. Whoever may open it gets a copy of all of it, so what some of its users must not see
   belongs in another store. The server passes the user to each action, so that `when` can refuse it.
+- A `shared store` is different: everybody can reach it, so each table must say who may find which entities. How is open.
 - How people sign in is open.
 
 ### How do other programs call a cloud service?
@@ -1113,4 +1147,5 @@ and a service can have millions of users. How to get there is open. Each questio
   2. WebAssembly, with a web app that works offline and has no server.
   3. A server with one store, and copies that follow it.
   4. Many stores on many servers.
-  5. Android, then iOS. Building for iOS needs a Mac, and macOS itself is not supported yet (section 12).
+  5. Shared stores.
+  6. Android, then iOS. Building for iOS needs a Mac, and macOS itself is not supported yet (section 12).
