@@ -380,6 +380,59 @@ fn entities_with_type_parameters() {
 }
 
 #[test]
+fn all_list_functions() {
+    for (code, expected) in [
+        ("[3, 1, 2].sort()", "[1, 2, 3]"),
+        ("[\"bb\", \"a\", \"cc\"].sort_by(s => s.length, descending: true)", "[\"bb\", \"cc\", \"a\"]"),
+        ("([1, 1, 2].is_sorted(), [2, 1].is_sorted())", "(true, false)"),
+        ("([3, 1].min(), [3, 1].max(), [1].drop(1).max())", "(1, 3, none)"),
+        ("[2, 3, 4].reduce((a, b) => a * b)", "24"),
+        ("[1].drop(1).reduce((a, b) => a * b)", "none"),
+        ("[1, 2, 3].running_fold(10, (sum, x) => sum + x)", "[11, 13, 16]"),
+        ("[\"a\", \"bcd\"].sum_by(s => s.length)", "4"),
+        ("[\"1\", \"x\", \"3\"].filter_map(s => Int.parse(s))", "[1, 3]"),
+        ("[[1], [1].drop(1), [2, 3]].flatten()", "[1, 2, 3]"),
+        ("[(1, \"a\"), (2, \"b\")].unzip()", "([1, 2], [\"a\", \"b\"])"),
+        ("[(\"a\", 1), (\"b\", 2), (\"a\", 3)].to_map()", "[\"a\": 3, \"b\": 2]"),
+        ("([1, 2].insert_at(1, 9), [1].insert_at(1, 9))", "([1, 9, 2], [1, 9])"),
+        ("([1, 5, 2].take_while(x => x < 3), [1, 5, 2].drop_while(x => x < 3))", "([1], [5, 2])"),
+        ("[3, 1, 3, 1, 2].unique()", "[3, 1, 2]"),
+        ("[\"aa\", \"b\", \"cc\"].unique_by(s => s.length)", "[\"aa\", \"b\"]"),
+        ("([1, 2, 3].find_last(x => x < 3), [1, 2].find_index(x => x > 1), [1, 2].index_of(2), [1].index_of(5))", "(2, 1, 1, none)"),
+        ("[\"aa\", \"b\", \"cc\"].count_by(s => s.length)", "[2: 2, 1: 1]"),
+        ("[\"aa\", \"b\", \"cc\"].index_by(s => s.length)", "[2: \"cc\", 1: \"b\"]"),
+        ("[1, 2, 3, 4, 5].chunks(2)", "[[1, 2], [3, 4], [5]]"),
+        ("([1, 2, 3].windows(2), [1].windows(2))", "([[1, 2], [2, 3]], [])"),
+        ("[1, 1, 2, 1].chunk_by(x => x)", "[[1, 1], [2], [1]]"),
+        ("[\"a\": 1, \"b\": 2].map_values(n => n * 2)", "[\"a\": 2, \"b\": 4]"),
+        ("[\"a\": 1, \"b\": 2].filter((k, v) => k == \"a\" or v > 5)", "[\"a\": 1]"),
+        ("[\"a\": 1, \"b\": 2].merge([\"b\": 3, \"c\": 4], (x, y) => x - y)", "[\"a\": 1, \"b\": -1, \"c\": 4]"),
+        ("[\"a\": 1].update(\"a\", n => (n ?? 0) + 1).update(\"b\", n => (n ?? 0) + 1)", "[\"a\": 2, \"b\": 1]"),
+        ("([1, 2, 3].to_set().map(x => x / 2), [1, 2].to_set().filter(x => x > 1), [1].to_set().any(x => x > 1), [1].to_set().all(x => x == 1))", "([0, 1], [2], false, true)"),
+        ("(min(2, 1), max(\"a\", \"b\"), clamp(7, 0, 5), clamp(-1, low: 0, high: 5))", "(1, \"b\", 5, 0)"),
+        ("(abs(-3), abs(-2.5), sign(-3), sign(0), sign(-2.5))", "(3, 2.5, -1, 0, -1.0)"),
+        ("(repeat(\"a\", 2), generate(4, i => i * i))", "([\"a\", \"a\"], [0, 1, 4, 9])"),
+    ] {
+        prints(&[(&format!("print(\"{{{code}}}\")"), expected)]);
+    }
+    prints(&[
+        ("Decimal! price = 2.5\nprint(\"{max(0, price)} {min(price, 1)} {abs(-price)} {sign(-price)} {[price, 1].sum_by(p => p * 2)}\")", "2.5 1 2.5 -1 7"),
+        ("var! b = Buffer([3, 1, 2])\nb.sort_by(x => x + b.length)\nvar! sorted = [b[0], b[1], b[2]]\nb.sort_by(x => x, descending: true)\nvar! down = [b[0], b[1], b[2]]\nb.reverse()\nvar! up = b[0]\nb.fill(7)\nprint(\"{sorted} {down} {up} {b.freeze()}\")", "[1, 2, 3] [3, 2, 1] 1 [7, 7, 7]"),
+        // Inside `extend`, the list's own `max` comes before the function with that name.
+        ("extend<T: Ord> T[] {\n    T? top() => max()\n}\nInt max2(Int a, Int b) => max(a, b)\nprint(\"{[1, 5].top()} {max2(1, 2)}\")", "5 2"),
+        ("Int max(Int a, Int b) => 42\nprint(\"{max(1, 2)}\")".replace("Int a, Int b", "Int _a, Int _b").as_str(), "42"),
+        ("data Bad(Int n)\nInt f(Int n) fails Bad => if n > 1 { fail Bad(n) } else { n }\nprint(\"{[1, 2].sum_by(x => try f(x)) catch -1} {generate(3, i => try f(i)) catch []}\")", "-1 []"),
+    ]);
+    stops(&[
+        ("print(\"{[1].chunks(0)}\")", "`chunks` needs a size of 1 or more"),
+        ("print(\"{[1].insert_at(2, 1)}\")", "there is no place 2"),
+        ("print(\"{clamp(1, 5, 2)}\")", "`low` to be at most `high`"),
+        ("print(\"{repeat(1, -1)}\")", "count of 0 or more"),
+        ("print(\"{abs(Int.min)}\")", "too large"),
+    ]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

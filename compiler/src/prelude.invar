@@ -5,10 +5,24 @@
 //   @number    only for lists of numbers
 //   @strings   only for lists of strings
 //   @hash      only for lists whose elements can be keys
+//   @ordered   only for lists whose elements have an order
+//   @lists     only for lists of lists
+//   @pairs     only for lists of pairs; A and B are their types
+//   @numeric   the result must be a number
 //   @called    cannot be passed around, only called
 
 trait Global {
     @io void print(String text)
+    // The first one, if they are equal.
+    X min<X: Ord>(X a, X b)
+    X max<X: Ord>(X a, X b)
+    X clamp<X: Ord>(X value, X low, X high)
+    @numeric X abs<X>(X value)
+    // -1, 0 or 1.
+    @numeric X sign<X>(X value)
+    X[] repeat<X>(X item, Int count)
+    // `make` gets the place of each element, from 0.
+    X[] generate<X>(Int count, (Int) => X make)
     @io (Sender<X>, Receiver<X>) channel<X>(Int capacity)
 }
 
@@ -156,7 +170,11 @@ trait List {
     T? find((T) => Bool test)
     Bool any((T) => Bool test)
     Bool all((T) => Bool test)
-    T[] sort_by<U: Ord>((T) => U key)
+    T[] sort_by<U: Ord>((T) => U key, Bool descending = false)
+    @ordered T[] sort()
+    @ordered Bool is_sorted()
+    @ordered T? min()
+    @ordered T? max()
     Map<U, T[]> group_by<U: Hash>((T) => U key)
     (T[], T[]) partition((T) => Bool test)
     U[] flat_map<U>((T) => U[] change)
@@ -175,6 +193,35 @@ trait List {
     // Each task folds a part of the list from `start`. `combine` then joins the results in order.
     @io @called @parallel U parallel_fold<U: Sendable>(U start, sendable (U, T) => U step, (U, U) => U combine, Int at_once = none)
     @called @parallel Pipeline<T> pipeline()
+    // As `fold`, starting with the first element.
+    T? reduce((T, T) => T combine)
+    // The result after each element.
+    U[] running_fold<U>(U start, (U, T) => U step)
+    @numeric U sum_by<U>((T) => U value)
+    // Leaves out each `none`.
+    U[] filter_map<U>((T) => U? change)
+    @lists T flatten()
+    @pairs (A[], B[]) unzip<A, B>()
+    // The last pair with a key stays.
+    @pairs Map<A, B> to_map<A: Hash, B>()
+    T[] insert_at(Int index, T item)
+    T[] take_while((T) => Bool test)
+    T[] drop_while((T) => Bool test)
+    // The first of equal elements stays.
+    @hash T[] unique()
+    T[] unique_by<U: Hash>((T) => U key)
+    T? find_last((T) => Bool test)
+    Int? find_index((T) => Bool test)
+    Int? index_of(T item)
+    Map<U, Int> count_by<U: Hash>((T) => U key)
+    // The last one with a key stays.
+    Map<U, T> index_by<U: Hash>((T) => U key)
+    // The last one may be shorter.
+    T[][] chunks(Int size)
+    // Every run of `size` neighbours.
+    T[][] windows(Int size)
+    // Splits where the key changes.
+    T[][] chunk_by<U: Eq>((T) => U key)
     @hash Set<T> to_set()
     @number T sum()
     @strings String join(String separator)
@@ -189,6 +236,12 @@ trait Map {
     V[] values()
     Entry<K, V>[] entries()
     Map<K, V> remove(K key)
+    Map<K, U> map_values<U>((V) => U change)
+    Map<K, V> filter((K, V) => Bool keep)
+    // `combine` gets this map's value and the other one's where both have a key.
+    Map<K, V> merge(Map<K, V> other, (V, V) => V combine)
+    // `change` gets the old value or `none`.
+    Map<K, V> update(K key, (V?) => V change)
 }
 
 // Whole numbers. T is the type of a range, which has no name.
@@ -209,6 +262,10 @@ trait Set {
     Bool is_subset_of(Set<T> other)
     // In the order in which the elements were added.
     T[] to_list()
+    Set<U> map<U: Hash>((T) => U change)
+    Set<T> filter((T) => Bool keep)
+    Bool any((T) => Bool test)
+    Bool all((T) => Bool test)
 }
 
 // T is the element type. `buffer[i]` reads and changes an element.
@@ -223,6 +280,10 @@ trait Buffer {
     // Cuts it off, or fills it up with `item`.
     @called void resize(Int length, T item)
     @called void clear()
+    @called void sort_by<U: Ord>((T) => U key, Bool descending = false)
+    @called void reverse()
+    // Replaces every element.
+    @called void fill(T item)
     // Gives what it holds as a list, without copying, and leaves it empty.
     @called T[] freeze()
 }

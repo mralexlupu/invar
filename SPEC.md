@@ -150,15 +150,35 @@ The name is a working name until a trademark check is done. So far a parser, mos
   Provisional goal, to be benchmarked: looping within 1.5 times the cost of an array, random indexing within 4 times.
 - `list[i]` panics when out of range; `list.get(i)` returns an optional. `map[key]` returns an optional.
 - `for var item in items` allows assignment to `item`, which replaces that element of `items`.
-- Library methods cover the usual queries: `map`, `filter`, `find`, `sort_by`, `sum`, `group_by` (a map from key to list)
-  and `partition` (matching and not matching).
-  - `count` says how many match. `flat_map` joins the lists that a function gives. `a.zip(b)` pairs up two lists and is as
-    long as the shorter one.
-  - `min_by` and `max_by` give the first element with the smallest or largest key, or `none` for an empty list.
-  - `items.fold(0, (sum, x) => sum + x)` combines all elements, from the first to the last.
+- Lists have these functions. None of them changes the list:
+
+| Group | Functions |
+|---|---|
+| Change | `map` `filter_map` `flat_map` `flatten` `zip` `unzip` `enumerate` `reverse` `insert_at` `remove_at` |
+| Select | `filter` `take` `drop` `take_while` `drop_while` `unique` `unique_by` |
+| Search | `first` `last` `get` `find` `find_last` `index_of` `find_index` `contains` `any` `all` |
+| Reduce | `fold` `reduce` `running_fold` `count` `sum` `sum_by` `join` |
+| Order | `sort` `sort_by` `min` `max` `min_by` `max_by` `is_sorted` |
+| Group | `group_by` `count_by` `index_by` `partition` `to_map` `to_set` |
+| Split | `chunks` `windows` `chunk_by` |
+
+  - `items.fold(0, (sum, x) => sum + x)` combines all elements, from the first to the last. `reduce` starts with the first
+    element instead, and `running_fold` gives the result after each element.
+  - `count` takes a test and gives a number. `filter_map` leaves out each `none`.
+  - `reduce`, `min`, `max`, `min_by` and `max_by` give `none` for an empty list. Of equal elements, the first counts.
+  - `sort_by(key, descending: true)` sorts the other way. Equal elements stay in the order they had, in both directions.
+  - `group_by` gives a map from key to list, `count_by` from key to number, and `index_by` from key to the last element with
+    it. `to_map` works on a list of pairs, where the last pair with a key stays.
+  - `a.zip(b)` is as long as the shorter list. `chunks(size)` may end with a shorter one, `windows(size)` gives each run of
+    `size` neighbours, and `chunk_by` splits where the key changes. A size below 1 panics.
+- Maps have `map_values`, `filter((key, value) => ...)`, `merge(other, combine)` and `update(key, change)`. `combine` gets both
+  values where both maps have a key, and `change` gets the old value or `none`.
+- Sets have `map`, `filter`, `any` and `all`.
+- `min(a, b)`, `max(a, b)` and `clamp(x, low, high)` work on all types with an order, and `abs(x)` and `sign(x)` on numbers.
+  `repeat(item, count)` and `generate(count, i => i * i)` make lists.
 - `Buffer<T>` is a mutable, contiguous object for performance-critical code. `Buffer<Int>()` makes an empty one and
   `Buffer(items)` one with the elements of a list. `buffer[i] = x` changes an element, for everyone who has the buffer.
-  - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)` and `clear` change it too. `get(i)` gives an optional.
+  - `add`, `add_all`, `remove_last`, `swap`, `resize(length, item)`, `sort_by`, `reverse`, `fill(item)` and `clear` change it too. `get(i)` gives an optional.
   - `buffer.freeze()` turns it into a `T[]` without copying and leaves the buffer empty.
   - `for x in buffer` goes over the elements that were there when the loop began.
   - A function that makes a buffer and keeps it to itself can be pure, and an action may use such a buffer. Any other use
@@ -837,40 +857,10 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - `wait(Duration.seconds(5))` suspends the task, so an action cannot use it. A timer is a loop that waits.
 - `Instant.now()`, `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
 
-### Lists
-| Group | New functions |
-|---|---|
-| Change | `filter_map` `flatten` `unzip` `insert_at` |
-| Select | `take_while` `drop_while` `unique` `unique_by` |
-| Search | `find_last` `index_of` `find_index` |
-| Reduce | `reduce` `running_fold` `sum_by` `combine_all` |
-| Order | `sort` `sort_with` `min` `max` `is_sorted` |
-| Group | `count_by` `index_by` `to_map` |
-| Split | `chunks` `windows` `chunk_by` |
-
-```
-T? reduce((T, T) => T combine)                 // none if the list is empty
-U[] running_fold<U>(U start, (U, T) => U step) // the result after each element
-U[] filter_map<U>((T) => U? change)            // leaves out each none
-T[] sort_with((T, T) => Order compare)
-Map<U, Int> count_by<U: Hash>((T) => U key)
-Map<U, T> index_by<U: Hash>((T) => U key)      // the last one with a key stays
-T[][] chunks(Int size)                         // the last may be shorter
-T[][] windows(Int size)                        // each run of `size` neighbours
-T[][] chunk_by<U: Eq>((T) => U key)            // splits where the key changes
-```
-- `min` and `max` give `none` for an empty list. `unique` keeps the first of equal
-  elements. A size below 1 panics.
-- `sort_by(key, descending: true)` sorts the other way.
-- `to_map` works on a list of pairs. The last pair with a key stays.
-
-### Other values
-- Maps get `map_values`, `filter`, `merge(other, combine)` and `update(key, change)`. The last gives `change` the old value or `none`.
-- Sets get `map`, `filter`, `any` and `all`.
+### Order and combining
+- `T[] sort_with((T, T) => Order compare)` sorts with a function, and `compare(a, b)` gives the `Order` of two values.
+- `items.combine_all()` joins the elements of a type with `Combine`.
 - Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
-- Buffers get `sort_by`, `reverse` and `fill`, which change the buffer.
-- `min(a, b)`, `max(a, b)`, `clamp(x, low, high)` and `compare(a, b)` work on all types with an order; `abs(x)` and `sign(x)` on numbers.
-- `repeat(item, count)` and `generate(count, i => i * i)` make lists.
 
 ### Lazy sequences
 - `items.iterate()` gives an `Iterate<T>` over a collection. Every `Iterate` has `map`, `filter`, `take`, `drop`, `take_while`,
@@ -1061,7 +1051,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. List functions, `Result`, joining functions and lazy sequences.
+1. `Order`, `Result`, joining functions and lazy sequences.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
 3. Actors, `race`, `Limit`, `broadcast` and what is left.
 
