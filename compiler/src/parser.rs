@@ -372,7 +372,8 @@ impl Parser {
                 continue;
             }
             let start = self.pos;
-            if self.is_word("pub") && self.ahead_is(1, "{") {
+            let words = if self.ahead_is(1, "{") { 1 } else { 2 };
+            if self.is_word("pub") && self.ahead_is(words, "{") && (words == 1 || self.name_ahead(1) == Some("ext")) {
                 items.append(&mut self.public_items());
                 continue;
             }
@@ -394,26 +395,28 @@ impl Parser {
         File { items }
     }
 
-    /// Reads `pub { ... }`, which is the same as `pub` before each declaration in it.
+    /// Reads `pub { ... }` or `pub ext { ... }`, which is the same as writing that before each declaration in it.
     fn public_items(&mut self) -> Vec<Item> {
-        self.advance();
+        let visibility = self.visibility();
+        let word = visibility.word();
         let open = self.advance();
         let items = self.entries(open, |p| {
             let start = p.span();
             if p.is_word("import") {
-                return Err(Diag::new(start, "an import cannot be `pub`").help("move this to the top of the file"));
+                return Err(Diag::new(start, format!("an import cannot be `{word}`")).help("move this to the top of the file"));
             }
             if p.is_word("pub") {
-                let diag = Diag::new(start, "everything in this block is already `pub`").help("remove this `pub`");
-                if p.ahead_is(1, "{") {
+                let own = p.visibility();
+                let help = if own > visibility { "move this out of the block".into() } else { format!("remove this `{}`", own.word()) };
+                let diag = Diag::new(start, format!("everything in this block is already `{word}`")).help(help);
+                if p.is("{") {
                     return Err(diag);
                 }
                 p.diags.push(diag);
-                p.advance();
             }
-            let kind = p.item_kind(true)?;
+            let kind = p.item_kind(visibility)?;
             p.end_of_line()?;
-            let mut items = vec![Item { public: true, kind, span: p.since(start) }];
+            let mut items = vec![Item { visibility, kind, span: p.since(start) }];
             items.append(&mut p.extra);
             Ok(items)
         });
@@ -424,15 +427,26 @@ impl Parser {
         items.into_iter().flatten().collect()
     }
 
-    fn item(&mut self) -> Parsed<Item> {
-        let start = self.span();
-        let public = self.eat_word("pub");
-        let kind = self.item_kind(public)?;
-        self.end_of_line()?;
-        Ok(Item { public, kind, span: self.since(start) })
+    /// Reads `pub` or `pub ext`, if there is one.
+    fn visibility(&mut self) -> Visibility {
+        if !self.eat_word("pub") {
+            Visibility::Private
+        } else if self.eat_word("ext") {
+            Visibility::External
+        } else {
+            Visibility::Internal
+        }
     }
 
-    fn item_kind(&mut self, public: bool) -> Parsed<ItemKind> {
+    fn item(&mut self) -> Parsed<Item> {
+        let start = self.span();
+        let visibility = self.visibility();
+        let kind = self.item_kind(visibility)?;
+        self.end_of_line()?;
+        Ok(Item { visibility, kind, span: self.since(start) })
+    }
+
+    fn item_kind(&mut self, visibility: Visibility) -> Parsed<ItemKind> {
         if self.eat_word("import") {
             let mut path = vec![self.label("a module")?];
             while self.eat(".") {
@@ -506,7 +520,7 @@ impl Parser {
                     p.advance();
                     let decl = TypeDecl { foreign: Some(attributes), ..p.type_decl(ParamsOf::Foreign)? };
                     p.end_of_line()?;
-                    p.extra.push(Item { public, kind: ItemKind::Data(decl), span: p.since(start) });
+                    p.extra.push(Item { visibility, kind: ItemKind::Data(decl), span: p.since(start) });
                     return Ok(None);
                 }
                 p.pos = before;
@@ -528,8 +542,8 @@ impl Parser {
         if let Some(function) = self.function_start(BodyRule::Required)? {
             return Ok(ItemKind::Function(function));
         }
-        if public {
-            return Err(self.expected("a declaration after `pub`"));
+        if visibility != Visibility::Private {
+            return Err(self.expected(&format!("a declaration after `{}`", visibility.word())));
         }
         Ok(ItemKind::Stmt(self.stmt()?))
     }
@@ -647,7 +661,8 @@ impl Parser {
     fn member(&mut self) -> Parsed<Member> {
         let start = self.span();
         if self.eat_word("pub") {
-            self.diags.push(Diag::new(start, "members can be used wherever their type can").help("remove `pub`"));
+            let word = if self.eat_word("ext") { "pub ext" } else { "pub" };
+            self.diags.push(Diag::new(start, "members can be used wherever their type can").help(format!("remove `{word}`")));
         }
         let kind = self.member_kind()?;
         self.end_of_line()?;

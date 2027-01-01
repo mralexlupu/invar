@@ -14,9 +14,17 @@ The name is a working name until a trademark check is done. So far a parser, mos
 3. A new feature must replace something or remove a common bug.
 
 ## 1. Files and names
-- Source is UTF-8. A file is a module. Items are private unless marked `pub`.
-- `pub { ... }` makes every declaration in it `pub`. Use it for several in a row. The block is not a scope: its names are
-  visible in the whole file, as if each had `pub` before it. It cannot contain imports, statements or another `pub`.
+- Source is UTF-8. A file is a module. An item is a declaration outside any type. What is written before it says who can use it:
+
+| Written | Who can use it |
+|---|---|
+| nothing | Only the same file |
+| `pub` | Every file of the program, or of the package it is in |
+| `pub ext` | Other packages too |
+
+- `pub { ... }` makes every declaration in it `pub`, and `pub ext { ... }` makes them `pub ext`. Use it for several in a row.
+  The block is not a scope: its names are visible in the whole file, as if each had the words before it. It cannot contain
+  imports, statements or another `pub`.
 
 ```
 pub {
@@ -30,11 +38,13 @@ pub {
 - `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.
 - Standard modules (`fs`, `json`, `ui`, `env`, `hash`) and widgets need no import. `import notes.storage`
   brings in your own module, from `notes/storage.invar` in the folder of the entry file. Imports come first in a file.
-- An import makes every `pub` item of the module usable by its name, or with the module in front: `load()` or
+- An import makes every `pub` and `pub ext` item of the module usable by its name, or with the module in front: `load()` or
   `storage.load()`. A file's own names win over imported ones. If two modules have the same name, using it needs the
   module in front. A name imported by a module is not passed on to those who import it.
 - Files may import each other. The entry file cannot be imported, and an unknown module is a compile error.
-- Members are usable wherever their type is; `pub` is only for items. A `pub` item mentions only types that are `pub`.
+- Members are usable wherever their type is; `pub` is only for items. A `pub` item mentions only types that are `pub` or
+  `pub ext`, and a `pub ext` item only types that are `pub ext`.
+- Where these rules say `pub`, they also mean `pub ext`, unless they name both.
 - `extend` applies to the whole program, whichever file it is in. A type cannot get two members with the same name.
   Members that the library gives a type count too.
 - `invar test app.invar` also runs the tests of the modules. Stores in one program have different names, and so do the
@@ -952,6 +962,8 @@ A single file outside a package needs no declaration.
 - **Short lambdas such as `.title` or `it`:** `b => b.title` is short enough, and a leading dot already means a variant.
 - **Capture lists:** closures see the variables themselves, and those sent to parallel tasks are checked already.
 - **Functions inside functions:** a closure does the same, and a private function beside it can be tested.
+- **Private members:** whoever can use a type can use all of it. Rules keep its data valid, and a helper that others should
+  not call can be a function outside the type, without `pub`.
 - **Overloading:** default arguments, generics and traits cover it, and one name means one function.
 - **Subscribing to events:** it hides what a change sets off, and forgotten listeners keep objects in memory. `after` names
   it in one place.
@@ -1038,11 +1050,6 @@ Percent chosen = try Percent(input)
   changing one needs an upgrade step. Generated test inputs always keep them.
 - `data` in an `extern` block cannot have rules, because C can fill in anything.
 
-### Private members
-- `private` before a member of a type's body lets only the same file use it. Members without it stay open. Fields in the
-  header are always open, because creating the value needs them.
-- A private field is saved like any other. A type in another file cannot `expose` it.
-
 ### After an action
 ```
 store Books {
@@ -1128,13 +1135,15 @@ sign = "signtool sign /fd SHA256 /a {file}"
   differ. There is no central registry for now.
 - A version in `[packages]` is the lowest one that is accepted. If several packages need the same one, the build takes the
   highest of those versions. If their first numbers differ, as in 1.4.0 and 2.3.0, it stops and names the packages.
+- A program can import and use only the `pub ext` items of a package. The others can change without breaking anyone.
 - A package lists what it uses, as in `uses = ["network"]`: `files`, `network`, `programs` or `unsafe`. The compiler checks the
   list. With `unsafe` it cannot, so that approval covers everything.
 - The app approves each package by name, also indirect ones. An update that uses more stops the build until it is approved.
 - `invar build` runs the `sign` command on the finished file. Only the app's own `invar.toml` can set one.
 
 ### Documentation
-- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub` items.
+- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub` items. For a package
+  it shows only those that are `pub ext`.
 - Code between ` ``` ` lines runs with `invar test`, so an example that stops working is noticed.
 
 ### Finding bugs

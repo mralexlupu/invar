@@ -321,3 +321,20 @@ fn the_command_reads_modules_from_disk() {
     assert!(invar("check", "app.invar", &folder).1.contains("its name is written `Text.invar`"));
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn pub_ext_is_pub_for_other_packages_too() {
+    let m = "pub ext data Box(Int n)\npub ext {\n    const Int SIZE = 4\n    enum Kind { A, B }\n}\npub Int near(Box b) => b.n\npub ext Int far() => near(Box(SIZE))";
+    prints(&[("app.invar", "import m\nKind k = .B\nprint(\"{far()} {m.near(Box(2))} {k} {SIZE}\")"), ("m.invar", m)], "4 2 B 4");
+    let import = "import m";
+    rejects(&[
+        (&[("app.invar", import), ("m.invar", "data Hidden(Int n)\npub ext Int f(Hidden h) => h.n")], "`f` is `pub ext`, but `Hidden` in it is not | write `pub ext` before"),
+        (&[("app.invar", import), ("m.invar", "pub data Near(Int n)\npub ext Int f(Near h) => h.n")], "`f` is `pub ext`, but `Near` in it is not | write `pub ext` before"),
+        (&[("app.invar", import), ("m.invar", "pub ext func f() { return 1 }")], "a `pub ext` function states its result"),
+        (&[("app.invar", import), ("m.invar", "pub ext {\n    pub Int f() => 1\n}")], "m.invar:2: everything in this block is already `pub ext` | remove this `pub`"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    pub ext Int f() => 1\n}")], "m.invar:2: everything in this block is already `pub` | move this out"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    pub ext {\n        Int f() => 1\n    }\n}")], "m.invar:2: everything in this block is already `pub`"),
+        (&[("app.invar", "pub ext print(\"x\")")], "expected a declaration after `pub ext`"),
+        (&[("app.invar", "data D(Int n) {\n    pub ext Int m() => n\n}\nprint(\"{D(1).m()}\")")], "members can be used wherever their type can | remove `pub ext`"),
+    ]);
+}
