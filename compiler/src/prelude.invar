@@ -8,6 +8,7 @@
 //   @ordered   only for lists whose elements have an order
 //   @lists     only for lists of lists
 //   @pairs     only for lists of pairs; A and B are their types
+//   @keeps_errors  turns the errors of a closure into part of its result
 //   @combine   only for lists whose elements have `Combine`
 //   @numeric   the result must be a number
 //   @called    cannot be passed around, only called
@@ -23,7 +24,16 @@ trait Order {
     T reverse()
 }
 
+// A `Result`. T is the type of its value, and E that of its error.
+trait Result {
+    T get() fails E
+    Result<U, E> map<U>((T) => U change)
+    Result<T, F> map_error<F>((E) => F change)
+}
+
 trait Global {
+    // Keeps an error of `work` as a value.
+    @keeps_errors Result<X, F> attempt<X, F>(() => X fails F work)
     Order compare<X: Ord>(X a, X b)
     @io void print(String text)
     // The first one, if they are equal.
@@ -260,6 +270,8 @@ trait List {
     // As `fold`, starting with the first element.
     T? reduce((T, T) => T combine)
     @combine T? combine_all()
+    // All results, or all errors.
+    @keeps_errors Result<U[], F[]> validate<U, F>((T) => U fails F check)
     // The result after each element.
     U[] running_fold<U>(U start, (U, T) => U step)
     @numeric U sum_by<U>((T) => U value)

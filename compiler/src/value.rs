@@ -305,6 +305,10 @@ pub(crate) enum Func<'a> {
     Closure { params: &'a [Name], body: &'a Body, used: Option<&'a Captures>, env: Env<'a> },
     /// A declared function, and the value it belongs to.
     Declared(usize, Option<Value<'a>>),
+    /// `f.then(g)`
+    Joined(Value<'a>, Value<'a>),
+    /// `f.partial(value)`
+    Partial(Value<'a>, Value<'a>),
     /// A library function, its group, the value it belongs to and its result type.
     Library(&'static str, &'static crate::ast::Function, Value<'a>, Option<&'a Ty>),
 }

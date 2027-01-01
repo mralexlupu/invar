@@ -1014,7 +1014,18 @@ impl Parser {
         }
         let args = if self.is_op("<") {
             self.advance();
-            self.list(">", Self::ty)?
+            self.list(">", |p| {
+                let start = p.span();
+                let first = p.ty()?;
+                if !p.is("|") {
+                    return Ok(first);
+                }
+                let mut all = vec![first];
+                while p.eat("|") {
+                    all.push(p.ty()?);
+                }
+                Ok(Type { kind: TypeKind::AnyOf(all), span: p.since(start) })
+            })?
         } else {
             Vec::new()
         };

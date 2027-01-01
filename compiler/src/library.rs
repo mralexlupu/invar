@@ -4,8 +4,8 @@ use crate::ast::BinaryOp;
 use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
-use crate::check::{ORDER, library};
-use crate::run::{call_atomic, outside_buffer, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
+use crate::check::{ORDER, RESULT, library};
+use crate::run::{Stop, call_atomic, outside_buffer, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
 use sha2::Digest;
@@ -120,6 +120,17 @@ impl<'a> Machine<'a, '_> {
                 ("reverse", _) => Ok(Value::Range(Arc::new(range.reverse()))),
                 _ => missing(name),
             },
+            (_, Value::Enum(RESULT, i, held)) => match name {
+                "get" if i == 0 => Ok(held[0].clone()),
+                "get" => Err(Stop::Fail(held[0].clone())),
+                // `map` changes the value, and `map_error` the error.
+                "map" | "map_error" if i == usize::from(name == "map_error") => {
+                    let changed = self.call_value(&first, vec![held[0].clone()], span)?;
+                    Ok(Value::Enum(RESULT, i, parts(vec![changed])))
+                }
+                "map" | "map_error" => Ok(Value::Enum(RESULT, i, held)),
+                _ => missing(name),
+            },
             (_, Value::Enum(ORDER, i, _)) => match (name, first) {
                 ("then", other) => Ok(if i == 1 { other } else { order_value(i.cmp(&1)) }),
                 ("reverse", _) => Ok(order_value(1.cmp(&i))),
@@ -231,6 +242,11 @@ impl<'a> Machine<'a, '_> {
         Ok(Some(match (name, args) {
             ("min", [a, b]) => if self.order_of(b, a, span)?.is_lt() { b } else { a }.clone(),
             ("max", [a, b]) => if self.order_of(b, a, span)?.is_gt() { b } else { a }.clone(),
+            ("attempt", [work]) => match self.call_value(work, Vec::new(), span) {
+                Ok(value) => result_value(0, value),
+                Err(Stop::Fail(error)) => result_value(1, error),
+                Err(stop) => return Err(stop),
+            },
             ("compare", [a, b]) => order_value(self.order_of(a, b, span)?),
             ("clamp", [value, low, high]) => {
                 if self.order_of(low, high, span)?.is_gt() {
@@ -554,6 +570,17 @@ impl<'a> Machine<'a, '_> {
                 Value::Enum(ORDER, i, _) => Ok(i.cmp(&1)),
                 _ => unsupported(span, "this order"),
             })?),
+            "validate" => {
+                let mut errors = Vec::new();
+                for item in items.iter() {
+                    match call(item) {
+                        Ok(value) => chosen.push(value),
+                        Err(Stop::Fail(error)) => errors.push(error),
+                        Err(stop) => return Err(stop),
+                    }
+                }
+                if errors.is_empty() { result_value(0, Value::list(chosen)) } else { result_value(1, Value::list(errors)) }
+            }
             "combine_all" => {
                 let Some(mut result) = items.first().cloned() else { return Ok(Some(Value::None)) };
                 let Some(function) = library("Combine", "combine") else { return Ok(None) };
@@ -754,6 +781,10 @@ fn text_method<'a>(text: &str, name: &str, first: &Value<'a>, second: &Value<'a>
         "lines" => list(text.lines()),
         _ => return Ok(None),
     }))
+}
+
+fn result_value<'a>(variant: usize, value: Value<'a>) -> Value<'a> {
+    Value::Enum(RESULT, variant, parts(vec![value]))
 }
 
 fn order_value<'a>(order: Ordering) -> Value<'a> {
