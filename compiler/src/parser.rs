@@ -555,7 +555,7 @@ impl Parser {
         };
         if !is_constant_name(&word) {
             return Err(Diag::new(self.span(), "names of module constants are all capitals")
-                .help(format!("write `{}`", word.to_uppercase())));
+                .help(if word.chars().count() == 1 { "use two letters or more; a single capital is a type parameter".into() } else { format!("write `{}`", word.to_uppercase()) }));
         }
         let name = Name { text: word, span: self.advance() };
         self.expect("=")?;

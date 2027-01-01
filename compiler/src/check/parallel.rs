@@ -704,6 +704,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn uses_local(&mut self, index: usize, span: Span) {
+        if let Some((around, used)) = &mut self.uses_outer {
+            *used |= index < *around;
+        }
         let local = &mut self.body.locals[index];
         for border in self.body.borders.iter_mut().filter(|b| index < b.size) {
             if border.is_task {

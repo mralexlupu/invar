@@ -9,6 +9,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MARK: &[u8; 16] = b"\x00invar program\x01\n";
+/// Comes before the path of an embedded file, which no module has in its name.
+const EMBEDDED: char = '\0';
 /// Length, checksum and mark.
 const TRAILER: usize = 8 + 8 + MARK.len();
 /// How much a signature can add. Real ones are far smaller.
@@ -26,16 +28,22 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 fn pack(sources: &Sources, has_window: bool) -> Vec<u8> {
     let mut out = vec![u8::from(has_window)];
-    let mut add = |text: &str| {
-        out.extend((text.len() as u64).to_le_bytes());
-        out.extend(text.as_bytes());
+    let mut add = |bytes: &[u8]| {
+        out.extend((bytes.len() as u64).to_le_bytes());
+        out.extend(bytes);
     };
-    add(&sources.versions);
+    add(sources.versions.as_bytes());
     for (i, module) in sources.modules.iter().enumerate() {
         // Whoever gets the program should not see the folders of whoever built it.
         let name = if i == 0 { module.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string() } else { format!("{}.invar", module.name.replace('.', "/")) };
-        add(&name);
-        add(&module.text);
+        add(name.as_bytes());
+        add(module.text.as_bytes());
+    }
+    for (path, bytes) in &sources.files {
+        if let Ok(bytes) = bytes {
+            add(format!("{EMBEDDED}{path}").as_bytes());
+            add(bytes);
+        }
     }
     let trailer = [(out.len() as u64).to_le_bytes(), checksum(&out).to_le_bytes()].concat();
     out.extend(trailer);
@@ -45,21 +53,28 @@ fn pack(sources: &Sources, has_window: bool) -> Vec<u8> {
 
 fn unpack(bytes: &[u8]) -> Option<Packed> {
     let (has_window, mut rest) = bytes.split_first()?;
-    let mut texts = Vec::new();
+    let mut pieces = Vec::new();
     while !rest.is_empty() {
         let (length, after) = rest.split_first_chunk::<8>()?;
         let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
-        texts.push(String::from_utf8(after.get(..length)?.to_vec()).ok()?);
+        pieces.push(after.get(..length)?.to_vec());
         rest = &after[length..];
     }
-    let mut texts = texts.into_iter();
-    let (versions, name, text) = (texts.next()?, texts.next()?, texts.next()?);
-    let mut modules = std::collections::HashMap::new();
-    while let (Some(name), Some(text)) = (texts.next(), texts.next()) {
-        modules.insert(name, text);
+    let mut pieces = pieces.into_iter();
+    let text = |bytes: Option<Vec<u8>>| String::from_utf8(bytes?).ok();
+    let (versions, name, entry) = (text(pieces.next())?, text(pieces.next())?, text(pieces.next())?);
+    let (mut modules, mut files) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    while let (Some(name), Some(bytes)) = (pieces.next(), pieces.next()) {
+        let name = String::from_utf8(name).ok()?;
+        match name.strip_prefix(EMBEDDED) {
+            Some(path) => drop(files.insert(path.to_string(), bytes)),
+            None => drop(modules.insert(name, String::from_utf8(bytes).ok()?)),
+        }
     }
     let mut read = |path: &str| modules.remove(path).ok_or_else(|| "it is not in this program".to_string());
-    Some(Packed { sources: Sources::load(&name, text, versions, &mut read), has_window: *has_window != 0 })
+    let mut sources = Sources::load(&name, entry, versions, &mut read);
+    sources.embed(&mut |path| files.remove(path).ok_or_else(|| "it is not in this program".to_string()));
+    Some(Packed { sources, has_window: *has_window != 0 })
 }
 
 /// The packed bytes of a file that `build` made.

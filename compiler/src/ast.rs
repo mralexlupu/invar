@@ -346,6 +346,60 @@ pub enum ExprKind {
     Continue,
 }
 
+impl Expr {
+    /// Visits this expression and those inside it, but not the statements of blocks.
+    pub fn visit<'e>(&'e self, look: &mut dyn FnMut(&'e Expr)) {
+        look(self);
+        let mut all: Vec<&'e Expr> = Vec::new();
+        match &self.kind {
+            ExprKind::Str(parts) => all.extend(parts.iter().filter_map(|p| if let StrPart::Expr(e) = p { Some(e) } else { None })),
+            ExprKind::List(items) | ExprKind::Tuple(items) | ExprKind::Parallel(items) => all.extend(items),
+            ExprKind::Map(entries) => all.extend(entries.iter().flat_map(|(k, v)| [k, v])),
+            ExprKind::Member { object, .. } => all.push(object),
+            ExprKind::Index { object, index } => all.extend([&**object, &**index]),
+            ExprKind::Call { function, args, .. } => {
+                all.push(function);
+                all.extend(args.iter().map(|a| &a.value));
+            }
+            ExprKind::With { object, fields } => {
+                all.push(object);
+                all.extend(fields.iter().map(|(_, v)| v));
+            }
+            ExprKind::Range { start, end, .. } => all.extend([start, end].into_iter().flatten().map(|e| &**e)),
+            ExprKind::Unary { value, .. } | ExprKind::Try(value) | ExprKind::Fail(value) | ExprKind::CatchBlock { value, .. } => all.push(value),
+            ExprKind::Binary { left, right, .. } => all.extend([&**left, &**right]),
+            ExprKind::Fallback { value, fallback } | ExprKind::Catch { value, fallback } => all.extend([&**value, &**fallback]),
+            ExprKind::If { condition, otherwise, .. } => {
+                all.push(condition);
+                all.extend(otherwise.iter().map(|e| &**e));
+            }
+            ExprKind::Match { value, arms } => {
+                all.push(value);
+                all.extend(arms.iter().flat_map(|a| a.guard.iter().chain([&a.body])));
+            }
+            ExprKind::Closure { body, .. } => {
+                if let Body::Expr(value) = &**body {
+                    all.push(value);
+                }
+            }
+            ExprKind::Return(value) => all.extend(value.iter().map(|e| &**e)),
+            _ => {}
+        }
+        all.into_iter().for_each(|e| e.visit(look));
+    }
+
+    /// The path in `embed("icon.png")` or `embed_text("help.txt")`.
+    pub(crate) fn embedded(&self) -> Option<&str> {
+        let ExprKind::Call { function, args, types } = &self.kind else { return None };
+        let (ExprKind::Name(name), [Arg { label: None, value }], []) = (&function.kind, &args[..], &types[..]) else { return None };
+        let ExprKind::Str(parts) = &value.kind else { return None };
+        match &parts[..] {
+            [StrPart::Text(path)] if matches!(name.as_str(), "embed" | "embed_text") => Some(path),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPart {
     Text(String),

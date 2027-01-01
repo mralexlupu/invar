@@ -338,3 +338,36 @@ fn pub_ext_is_pub_for_other_packages_too() {
         (&[("app.invar", "data D(Int n) {\n    pub ext Int m() => n\n}\nprint(\"{D(1).m()}\")")], "members can be used wherever their type can | remove `pub ext`"),
     ]);
 }
+
+#[test]
+fn modules_check_what_they_know_while_compiling() {
+    let entry = "import nums\nprint(\"{PRIMES}\")";
+    let nums = "pub const Int[] PRIMES = [2, 3, 5]\nassert PRIMES.contains(5)\n";
+    prints(&[("app.invar", entry), ("nums.invar", nums)], "[2, 3, 5]");
+    let wrong = |more: &str| errors(&[("app.invar", entry), ("nums.invar", &format!("{nums}{more}"))]);
+    assert_eq!(wrong("assert PRIMES.contains(4)"), ["nums.invar:3: this is not true | "]);
+    assert!(wrong("assert f()\nBool f() {\n print(\"\")\n return true\n}")[0].contains("must be pure"));
+    assert!(wrong("print(\"\")")[0].contains("only the program's first file has statements"));
+}
+
+#[test]
+fn constants_embed_files() {
+    let with = |text: &str| {
+        let mut sources = load(&[("app.invar", text)], "");
+        sources.embed(&mut |path| match path {
+            "a/help.txt" => Ok("one\ntwo".into()),
+            "icon.bin" => Ok(vec![255, 0, 1]),
+            _ => Err("it does not exist".into()),
+        });
+        sources
+    };
+    let sources = with("const String HELP = embed_text(\"a/help.txt\")\nconst Int SIZE = embed(\"icon.bin\").length\nprint(\"{HELP.lines()} {SIZE}\")");
+    let mut out = Vec::new();
+    assert!(matches!(invar::run_all(&sources, vec![], &mut out, &mut NoWindows), Ok(None)));
+    assert_eq!(String::from_utf8(out).unwrap(), "[\"one\", \"two\"] 3\n");
+    for (path, problem) in [("../x", "cannot leave it"), ("/etc/x", "cannot leave it"), ("a//x", "cannot leave it"), ("C:x", "cannot leave it"), ("no", "does not exist"), ("icon.bin", "not text in UTF-8")] {
+        let sources = with(&format!("const String TEXT = embed_text(\"{path}\")\nprint(TEXT)"));
+        let found = invar::check_all(&sources).errors;
+        assert!(found.len() == 1 && found[0].message.contains(problem), "{path}: {found:?}");
+    }
+}

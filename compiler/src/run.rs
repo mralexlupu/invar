@@ -187,6 +187,8 @@ pub(crate) struct Machine<'a, 'o> {
     is_task: bool,
     /// Inside `defer`, which always runs to its end.
     is_cleaning: bool,
+    /// How many more calls and rounds of loops there can be, if the compiler runs this.
+    steps: std::cell::Cell<Option<u32>>,
 }
 
 fn stack_address() -> usize {
@@ -235,6 +237,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             token: Token::new(None),
             is_task: false,
             is_cleaning: false,
+            steps: None.into(),
         };
         for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             machine.declare(item);
@@ -368,7 +371,10 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     /// Runs the entry file's statements.
     pub fn entry(&mut self, file: &'a File) -> Eval<'a, ()> {
+        let program = self.program;
         let statements = file.items.iter().filter_map(|item| match &item.kind {
+            // The compiler has checked these.
+            ItemKind::Stmt(stmt) if program.asserts.iter().any(|s| s.span == stmt.span) => None,
             ItemKind::Stmt(stmt) => Some(stmt),
             _ => None,
         });
@@ -1513,6 +1519,16 @@ impl<'a, 'o> Machine<'a, 'o> {
                 return Err(Stop::Again(values));
             }
         }
+        if self.program.embeds.contains(&span) {
+            let sources = self.sources;
+            let path = match args {
+                [Arg { value: Expr { kind: ExprKind::Str(parts), .. }, .. }] => if let [StrPart::Text(path)] = &parts[..] { path.as_str() } else { "" },
+                _ => "",
+            };
+            let Some(Ok(bytes)) = sources.files.get(path) else { return unsupported(span, "this `embed`") };
+            let is_text = matches!(&function.kind, ExprKind::Name(name) if name == "embed_text");
+            return Ok(Some(if is_text { Value::text(String::from_utf8_lossy(bytes)) } else { Value::Bytes(bytes.clone()) }));
+        }
         match &function.kind {
             ExprKind::Variant(name) => return self.variant(function.span, name, args, env).map(Some),
             ExprKind::Name(name) if local(env, name).is_none() => {
@@ -2150,8 +2166,48 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(None)
     }
 
+    /// Computes the constants that cannot change, and checks each `assert` outside functions and each `data` with rules that is
+    /// made of constants. Gives what is wrong, and the constants for the machine that runs the program.
+    pub fn compute(mut self) -> (Vec<Diag>, Computed<'a>) {
+        let program = self.program;
+        let mut wrong = self.check_certain();
+        for (id, (name, is_fixed)) in program.constant_names.iter().enumerate() {
+            if !is_fixed {
+                continue;
+            }
+            let span = program.constants[id].span;
+            self.steps.set(Some(MAX_STEPS));
+            match self.constant(id, name, span) {
+                // `check_certain` reports a broken rule.
+                Ok(_) | Err(Stop::Fail(_)) => {}
+                Err(stop) => wrong.extend(early_problem(stop, span, &format!("`{name}`"))),
+            }
+        }
+        for stmt in &program.asserts {
+            self.steps.set(Some(MAX_STEPS));
+            if let Err(stop) = self.stmt(stmt, &mut Env::default()) {
+                wrong.extend(early_problem(stop, stmt.span, "this `assert`"));
+            }
+        }
+        let fixed = |(constant, (_, is_fixed)): (Constant<'a>, &(String, bool))| match constant {
+            Constant::Done(value) if *is_fixed => Some(value),
+            _ => None,
+        };
+        let constants = std::mem::take(&mut self.constants).into_iter().zip(&program.constant_names).map(fixed).collect();
+        (wrong, Computed(constants))
+    }
+
+    /// Takes the constants that the compiler computed.
+    pub fn use_computed(&mut self, computed: Computed<'a>) {
+        for (constant, value) in self.constants.iter_mut().zip(computed.0) {
+            if let Some(value) = value {
+                *constant = Constant::Done(value);
+            }
+        }
+    }
+
     /// Makes the `data` with rules that consists of constants, to find the ones that break a rule.
-    pub fn check_certain(&mut self) -> Vec<Diag> {
+    fn check_certain(&mut self) -> Vec<Diag> {
         let program = self.program;
         let mut wrong: Vec<Diag> = Vec::new();
         let mut all: Vec<&'a Expr> = program.certain.iter().collect();
@@ -2161,7 +2217,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             if wrong.iter().any(|d| d.span.start >= expr.span.start && d.span.end <= expr.span.end) {
                 continue;
             }
+            self.steps.set(Some(MAX_STEPS));
             match self.expr(expr, &mut Env::default()) {
+                Err(Stop::Cancel) => wrong.extend(early_problem(Stop::Cancel, expr.span, "this value")),
                 Err(Stop::Fail(Value::Data(_, message))) => wrong.push(Diag::new(expr.span, format!("this breaks the rule \"{}\"", message.first().map_or(String::new(), |m| self.show(m))))),
                 Err(Stop::Crash(problem)) => wrong.push(*problem),
                 _ => {}
@@ -2428,6 +2486,33 @@ fn rebuild<'a>(pattern: &Pattern, value: &Value<'a>, names: &mut std::slice::Ite
             names.next().map_or_else(|| value.clone(), |(_, slot)| slot.borrow().clone())
         }
         _ => value.clone(),
+    }
+}
+
+/// How many calls and rounds of loops the compiler makes for one constant.
+const MAX_STEPS: u32 = 1_000_000;
+
+/// The values of the constants that the compiler computed.
+#[derive(Default)]
+pub(crate) struct Computed<'a>(Vec<Option<Value<'a>>>);
+
+/// What went wrong while the compiler ran something. `what` is at `span`.
+fn early_problem(stop: Stop, span: Span, what: &str) -> Option<Diag> {
+    match stop {
+        Stop::Cancel => Some(Diag::new(span, format!("{what} takes too many steps to compute while compiling")).help("is there an end to it? If so, compute it in a function")),
+        Stop::Crash(problem) => {
+            let is_inside = problem.span.start >= span.start && problem.span.end <= span.end;
+            let note = format!("this happened while the compiler computed {what}");
+            Some(match (&problem.help, is_inside) {
+                (_, true) => *problem,
+                (Some(help), _) => {
+                    let help = format!("{help}; {note}");
+                    problem.help(help)
+                }
+                (None, _) => problem.help(note),
+            })
+        }
+        _ => None,
     }
 }
 

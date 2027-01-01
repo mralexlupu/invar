@@ -818,6 +818,26 @@ fn functions_of_optionals() {
     ]);
 }
 
+#[test]
+fn constants_that_cannot_be_computed() {
+    rejects(&[
+        ("const Int BB = f()\nInt f() {\n while true { }\n return 1\n}", "`BB` takes too many steps"),
+        ("const Int DD = half(0)\nInt half(Int n) => 10 / n", "this happened while the compiler computed `DD`"),
+        ("const Int GG = GG + 1", "needs its own value"),
+        ("const Int GG = deep(1)\nInt deep(Int n) => 1 + deep(n + 1)", "too"),
+        ("assert 1 + 1 == 3", "the left side is 2"),
+        ("const Int AA = f()\npub Int f() => 1", "mark `f` as `pure`"),
+        ("const Int A = 1", "two letters"),
+        ("const String TEXT = embed_text(\"a.txt\")", "cannot embed `a.txt`"),
+        ("String t = embed_text(\"a.txt\")\nprint(t)", "works only in a module constant"),
+        ("const String TEXT = embed_text(\"{1}\")", "needs the path of a file"),
+    ]);
+    accepts(&["const Int AA = f()\npub pure Int f() => 1"]);
+    // Each of a circle is reported.
+    let found = invar::check("const Int AA = BB\nconst Int BB = AA");
+    assert!(found.errors.len() == 2 && found.errors.iter().all(|d| d.message.contains("needs its own value")), "{:?}", found.errors);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

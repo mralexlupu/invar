@@ -73,13 +73,23 @@ fn read(file: &str) -> Result<Sources, String> {
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     let folder = Path::new(file).parent().unwrap_or(Path::new("")).to_path_buf();
-    Ok(Sources::load(file, text, versions, &mut |module| read_module(&folder, module)))
+    let mut sources = Sources::load(file, text, versions, &mut |module| read_module(&folder, module));
+    sources.embed(&mut |path| {
+        let found = find_inside(&folder, path)?;
+        std::fs::read(found).map_err(|e| e.to_string())
+    });
+    Ok(sources)
 }
 
 /// Reads `notes/storage.invar` in a folder.
 fn read_module(folder: &Path, module: &str) -> Result<String, String> {
+    std::fs::read_to_string(find_inside(folder, module)?).map_err(|e| e.to_string())
+}
+
+/// Finds a file by its path from a folder.
+fn find_inside(folder: &Path, inside: &str) -> Result<PathBuf, String> {
     let mut path = folder.to_path_buf();
-    for part in module.split('/') {
+    for part in inside.split('/') {
         // Windows finds `Storage.invar` too, but other systems do not, so the name must be exact everywhere.
         let place = if path.as_os_str().is_empty() { Path::new(".") } else { &path };
         let entries = std::fs::read_dir(place).map_err(|e| e.to_string())?;
@@ -92,7 +102,7 @@ fn read_module(folder: &Path, module: &str) -> Result<String, String> {
         }
         path.push(part);
     }
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    Ok(path)
 }
 
 fn release(file: &str, sources: &Sources) -> u8 {

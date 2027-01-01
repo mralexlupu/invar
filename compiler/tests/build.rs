@@ -139,3 +139,18 @@ fn a_callback_from_another_thread_ends_the_program() {
     let (code, out, problem) = folder.invar(&["run", "app.invar"]);
     assert!(code != Some(0) && out.is_empty() && problem.contains("from another thread"), "{code:?} {out} {problem}");
 }
+
+#[test]
+fn a_built_program_has_its_embedded_files() {
+    let folder = Folder::new("embedded");
+    folder.write("app.invar", "const String HELP = embed_text(\"texts/help.txt\")\nprint(HELP)");
+    folder.write("texts/help.txt", "some help");
+    assert_eq!(folder.invar(&["run", "app.invar"]), (Some(0), "some help\n".into(), String::new()));
+    assert_eq!(folder.invar(&["build", "app.invar"]).0, Some(0));
+    std::fs::remove_dir_all(folder.0.join("texts")).unwrap();
+    assert_eq!(start(&folder.0.join(program("app")), &[], &folder.0), (Some(0), "some help\n".into(), String::new()));
+    // The name is as the folder has it, on every system.
+    folder.write("texts/Help.txt", "x");
+    let (code, _, problem) = folder.invar(&["check", "app.invar"]);
+    assert!(code == Some(1) && problem.contains("its name is written `Help.txt`"), "{problem}");
+}
