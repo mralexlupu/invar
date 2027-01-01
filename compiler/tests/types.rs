@@ -775,6 +775,49 @@ fn pure_function_types() {
     ]);
 }
 
+#[test]
+fn rules_on_data() {
+    let percent = "data Percent(Int value) {\n    rule \"between 0 and 100\": value >= 0 and value <= 100\n}\n";
+    for (code, message) in [
+        ("void f(Int n) { print(\"{Percent(n)}\") }", "can fail with `RuleBroken`"),
+        ("Percent f(Percent p) => p with { value: 3 }", "can fail with `RuleBroken`"),
+        ("data A(Percent p)\nA f(A a) => a with { p.value: 3 }", "can fail with `RuleBroken`"),
+        ("print(\"{Percent(190)}\")", "this breaks the rule \"between 0 and 100\""),
+        ("data A(Percent p = Percent(-1))\nprint(\"{A()}\")", "this breaks the rule"),
+        ("const Int LIMIT = 60 * 60\nPercent[] a = [Percent(LIMIT)]\nprint(\"{a}\")", "this breaks the rule"),
+        ("var p = Percent(1)\np.value = 2\nprint(\"{p}\")", "has rules, so its fields cannot be assigned"),
+        ("data A(Percent p)\nvar a = A(Percent(1))\na.p.value = 2\nprint(\"{a}\")", "has rules, so its fields cannot be assigned"),
+        ("var a = [Percent(1)]\nfor var Percent(v) in a { v = 2 }\nprint(\"{a}\")", "`for var` cannot change its fields"),
+        ("extend Percent {\n rule \"x\": value > 1\n}", "a rule cannot be here"),
+        ("enum E {\n A\n rule \"x\": true\n}", "a rule cannot be here"),
+        ("entity E(Int n)\ndata A(E e) {\n rule \"x\": e.n > 0\n}", "reads only the value's own fields"),
+        ("entity E(Int n) {\n Int m() => n\n}\ndata A(E e) {\n rule \"x\": e.m() > 0\n}", "reads only the value's own fields"),
+        ("data A(Int n) {\n rule \"x\": l(n)\n}\nBool l(Int n) {\n print(\"\")\n return n > 0\n}", "must be pure"),
+        ("data A(Int n) {\n rule \"x\": n\n}", "expected `Bool`"),
+        ("data A(Int n) {\n rule \"x\": 10 / n > 1\n}\nprint(\"{A(0)}\")", "divides by zero"),
+    ] {
+        rejects(&[(&format!("{percent}{code}"), message)]);
+    }
+    accepts(&[
+        &format!("{percent}data A(Percent p, Int n)\nA f(A a) => a with {{ n: 3 }}"),
+        &format!("{percent}Percent f(Int n) fails RuleBroken => try Percent(n)"),
+        &format!("{percent}void f() {{\n var p = Percent(1)\n p = Percent(2)\n print(\"{{p}}\")\n}}"),
+    ]);
+}
+
+#[test]
+fn functions_of_optionals() {
+    accepts(&["Int? f(String? t) => t.map(x => x.length)", "Int? f(String? t) => t.map(x => Int.parse(x))", "pure Int? f(Int? t) => t.filter(x => x > 0).map(x => x + 1)", "Int g(Int x) => x\nInt? f(Int? t) => t.map(g)"]);
+    rejects(&[
+        ("Int? f(String? t) => t.map(x => x)", "expected `Int?`"),
+        ("void f(Int? t) {\n _ = t.map(x => print(\"{x}\"))\n}", "gives something"),
+        ("Int? f(Int? t) => t.filter(x => x)", "expected `Bool`"),
+        ("Int? f(Int? t) => t.map(3)", "needs a function"),
+        ("Int g(String x) => x.length\nInt? f(Int? t) => t.map(g)", "takes `Int`"),
+        ("Int? f(Int? t) => t.map(x => try g(x))\nInt g(Int x) fails E {\n if x > 1 { fail E(1) }\n return x\n}\ndata E(Int n)", "can fail with `E`"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

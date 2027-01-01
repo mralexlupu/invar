@@ -57,15 +57,16 @@ pub(crate) fn problem<'a>(machine: &Machine<'a, '_>, stop: Stop<'a>, whose: &str
 /// Runs a test with many inputs. After a failure, looks for the simplest inputs that fail in the same place.
 fn search<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], body: &'a Block) -> Option<Diag> {
     let program = machine.program;
-    let mut maker = Maker { program, state: 0x9E37_79B9_7F4A_7C15 };
+    let mut maker = Maker { program, state: 0x9E37_79B9_7F4A_7C15, stuck: None, hints: Vec::new() };
     let types: Vec<&'a Ty> = inputs.iter().filter_map(|p| program.notes.get(&p.ty.span)).collect();
     let was_quiet = std::mem::replace(&mut machine.quiet, true);
     let mut found = None;
     for case in 0..CASES {
         // The first case uses the simplest values, and later ones grow.
-        let values: Option<Vec<Value<'a>>> = types.iter().map(|ty| maker.value(ty, case, 0).and_then(|v| machine.tidy(v, inputs[0].ty.span).ok())).collect();
+        let values: Option<Vec<Value<'a>>> = types.iter().map(|ty| maker.value(machine, ty, case, 0).and_then(|v| machine.tidy(v, inputs[0].ty.span).ok())).collect();
         let Some(values) = values.filter(|v| v.len() == inputs.len()) else {
-            found = Some(Diag::new(inputs[0].ty.span, "inputs of this type cannot be made up"));
+            let message = maker.stuck.as_ref().map_or("inputs of this type cannot be made up".into(), |name| format!("no `{name}` was found that keeps its rules"));
+            found = Some(Diag::new(inputs[0].ty.span, message));
             break;
         };
         if let Some(failure) = attempt(machine, inputs, &values, body) {
@@ -82,6 +83,9 @@ fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: 
     'again: loop {
         for i in 0..values.len() {
             for simpler in simpler(&values[i]) {
+                if !matches!(machine.broken_inside(&simpler), Ok(None)) {
+                    continue;
+                }
                 attempts += 1;
                 if attempts > MAX_ATTEMPTS {
                     break 'again;
@@ -108,9 +112,16 @@ fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: 
     failure.help(help)
 }
 
+/// How often it tries to make a value that keeps its rules.
+const MAX_TRIES: usize = 500;
+
 struct Maker<'a> {
     program: &'a Program<'a>,
     state: u64,
+    /// A type for which no value was found that keeps its rules.
+    stuck: Option<String>,
+    /// The numbers in the rules of the value being made, which say where to look.
+    hints: Vec<i128>,
 }
 
 impl<'a> Maker<'a> {
@@ -127,6 +138,9 @@ impl<'a> Maker<'a> {
 
     /// A whole number in a range: often small or at the edge, where mistakes are.
     fn whole(&mut self, low: i128, high: i128, size: usize) -> i128 {
+        if let Some(hint) = self.hinted(size) {
+            return hint.clamp(low, high);
+        }
         let small = self.below(2 * size + 1) as i128 - size as i128;
         let picked = match self.below(8) {
             _ if size == 0 => 0,
@@ -138,6 +152,22 @@ impl<'a> Maker<'a> {
         picked.clamp(low, high)
     }
 
+    /// Often a number next to, between or beyond the numbers in the rules.
+    fn hinted(&mut self, size: usize) -> Option<i128> {
+        if self.hints.is_empty() {
+            return None;
+        }
+        let (i, j) = (self.below(self.hints.len()), self.below(self.hints.len()));
+        let (a, b) = (self.hints[i], self.hints[j]);
+        let (low, high) = match self.below(4) {
+            0 => return None,
+            1 => (a - 1, a + 1),
+            2 => (a.min(b), a.max(b)),
+            _ => (a - size as i128, a + size as i128),
+        };
+        Some(low + i128::from(self.next() >> 1).rem_euclid(high - low + 1))
+    }
+
     fn char(&mut self) -> char {
         const ODD: &[char] = &[' ', '\n', '"', '\\', '{', ',', '0', '-', 'é', 'ß', 'İ', '漢', '🙂'];
         match self.below(4) {
@@ -146,7 +176,7 @@ impl<'a> Maker<'a> {
         }
     }
 
-    fn value(&mut self, ty: &Ty, size: usize, depth: usize) -> Option<Value<'a>> {
+    fn value(&mut self, machine: &mut Machine<'a, '_>, ty: &Ty, size: usize, depth: usize) -> Option<Value<'a>> {
         // Deep inside a value, lists and optionals are empty, so that types which contain themselves end.
         let length = if depth >= MAX_DEPTH { 0 } else { self.below(size.min(12) + 1) };
         Some(match ty {
@@ -155,6 +185,8 @@ impl<'a> Maker<'a> {
                 let (low, high) = sized_range(name);
                 Value::Sized(name, self.whole(low, high, size))
             }
+            Ty::Float if let Some(hint) = self.hinted(size) => Value::Float(hint as f64),
+            Ty::Decimal if let Some(hint) = self.hinted(size) => Value::Decimal(Decimal::whole(hint)),
             Ty::Float => {
                 let edges = [0.0, -0.0, 0.1, 1e300, -1e300, 1e-300, f64::MAX];
                 match self.below(4) {
@@ -175,21 +207,21 @@ impl<'a> Maker<'a> {
             Ty::Instant => Value::Instant(crate::time::near() + self.whole(-1_000_000, 1_000_000, size * 10) as i64 * crate::time::SECOND),
             Ty::Char => Value::Char(self.char()),
             Ty::Str => Value::text((0..self.below(size.min(20) + 1)).map(|_| self.char()).collect::<String>()),
-            Ty::List(inner) => Value::list((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<_>>()?),
+            Ty::List(inner) => Value::list((0..length).map(|_| self.value(machine, inner, size, depth + 1)).collect::<Option<_>>()?),
             Ty::Map(key, value) => {
                 let mut map = Table::default();
                 for _ in 0..length {
-                    map.set(self.value(key, size, depth + 1)?, self.value(value, size, depth + 1)?);
+                    map.set(self.value(machine, key, size, depth + 1)?, self.value(machine, value, size, depth + 1)?);
                 }
                 Value::Map(Arc::new(map))
             }
-            Ty::Set(inner) => Value::set((0..length).map(|_| self.value(inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
+            Ty::Set(inner) => Value::set((0..length).map(|_| self.value(machine, inner, size, depth + 1)).collect::<Option<Vec<_>>>()?),
             Ty::Named(crate::check::BIT_SET) => stored_as(crate::check::BIT_SET, (0..length).map(|_| Value::Int(self.below(size * 2 + 1) as i64)).collect()),
             Ty::Generic(crate::check::GRID, args) => {
                 let columns = self.below(4);
                 let mut items = vec![Value::Int(length as i64), Value::Int(columns as i64)];
                 for _ in 0..length * columns {
-                    items.push(self.value(&args[0], size, depth + 1)?);
+                    items.push(self.value(machine, &args[0], size, depth + 1)?);
                 }
                 Value::Ordered(crate::check::GRID, parts(items))
             }
@@ -197,9 +229,9 @@ impl<'a> Maker<'a> {
                 let key = args.first()?;
                 let mut items = Vec::new();
                 for _ in 0..length {
-                    let first = self.value(key, size, depth + 1)?;
+                    let first = self.value(machine, key, size, depth + 1)?;
                     items.push(match args.get(1) {
-                        Some(value) => Value::Entry(Arc::new((first, self.value(value, size, depth + 1)?))),
+                        Some(value) => Value::Entry(Arc::new((first, self.value(machine, value, size, depth + 1)?))),
                         None => first,
                     });
                 }
@@ -211,12 +243,32 @@ impl<'a> Maker<'a> {
                 }
             }
             Ty::Optional(inner) => {
-                if length == 0 || self.below(4) == 0 { Value::None } else { self.value(inner, size, depth + 1)? }
+                if length == 0 || self.below(4) == 0 { Value::None } else { self.value(machine, inner, size, depth + 1)? }
             }
-            Ty::Tuple(types) => Value::Tuple(parts(types.iter().map(|t| self.value(t, size, depth + 1)).collect::<Option<_>>()?)),
+            Ty::Tuple(types) => Value::Tuple(parts(types.iter().map(|t| self.value(machine, t, size, depth + 1)).collect::<Option<_>>()?)),
             Ty::Named(id) | Ty::Generic(id, _) => match &self.program.types[*id].kind {
-                TypeKindInfo::Distinct(base) => Value::Distinct(*id, Arc::new(self.value(base, size, depth)?)),
-                TypeKindInfo::Data(fields) => Value::Data(*id, parts(self.fields(&self.program.types[*id].filled(fields, ty.args()), size, depth)?)),
+                TypeKindInfo::Distinct(base) => Value::Distinct(*id, Arc::new(self.value(machine, base, size, depth)?)),
+                TypeKindInfo::Data(fields) if self.program.data_rules.contains_key(id) => {
+                    let fields = self.program.types[*id].filled(fields, ty.args());
+                    // Larger and larger values, until one keeps the rules.
+                    let mut hints = Vec::new();
+                    self.program.data_rules[id].iter().for_each(|(_, condition)| numbers_in(condition, &mut hints));
+                    for attempt in 0..MAX_TRIES {
+                        // The first ones are as simple as they can be.
+                        let outer = std::mem::replace(&mut self.hints, if attempt > 0 { hints.clone() } else { Vec::new() });
+                        let fields = self.fields(machine, &fields, size + attempt * attempt, depth);
+                        self.hints = outer;
+                        let made = Value::Data(*id, parts(fields?));
+                        if let Ok(made) = machine.tidy(made, Span::default())
+                            && matches!(machine.broken_inside(&made), Ok(None))
+                        {
+                            return Some(made);
+                        }
+                    }
+                    self.stuck.get_or_insert(self.program.types[*id].name.clone());
+                    return None;
+                }
+                TypeKindInfo::Data(fields) => Value::Data(*id, parts(self.fields(machine, &self.program.types[*id].filled(fields, ty.args()), size, depth)?)),
                 TypeKindInfo::Enum(variants) => {
                     let plain: Vec<usize> = (0..variants.len()).filter(|i| variants[*i].1.is_empty()).collect();
                     let index = if depth >= MAX_DEPTH && !plain.is_empty() {
@@ -224,7 +276,7 @@ impl<'a> Maker<'a> {
                     } else {
                         self.below(variants.len())
                     };
-                    Value::Enum(*id, index, parts(self.fields(&self.program.types[*id].filled(&variants[index].1, ty.args()), size, depth)?))
+                    Value::Enum(*id, index, parts(self.fields(machine, &self.program.types[*id].filled(&variants[index].1, ty.args()), size, depth)?))
                 }
                 _ => return None,
             },
@@ -232,12 +284,33 @@ impl<'a> Maker<'a> {
         })
     }
 
-    fn fields(&mut self, fields: &[ParamInfo], size: usize, depth: usize) -> Option<Vec<Value<'a>>> {
+    fn fields(&mut self, machine: &mut Machine<'a, '_>, fields: &[ParamInfo], size: usize, depth: usize) -> Option<Vec<Value<'a>>> {
         // A type that always contains itself has no end.
         if depth > MAX_DEPTH * 8 {
             return None;
         }
-        fields.iter().map(|f| self.value(&f.ty, size, depth + 1)).collect()
+        fields.iter().map(|f| self.value(machine, &f.ty, size, depth + 1)).collect()
+    }
+}
+
+/// The whole numbers in a condition.
+fn numbers_in(expr: &Expr, out: &mut Vec<i128>) {
+    match &expr.kind {
+        ExprKind::Int(text) => {
+            // Also for `-5`, which is a `-` and a 5.
+            if let Ok(n) = text.parse::<i64>() {
+                out.extend([i128::from(n), -i128::from(n)]);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => [left, right].into_iter().for_each(|e| numbers_in(e, out)),
+        ExprKind::Unary { value, .. } => numbers_in(value, out),
+        ExprKind::Call { function, args, .. } => {
+            numbers_in(function, out);
+            args.iter().for_each(|a| numbers_in(&a.value, out));
+        }
+        ExprKind::Member { object, .. } => numbers_in(object, out),
+        ExprKind::Range { start, end, .. } => [start, end].into_iter().flatten().for_each(|e| numbers_in(e, out)),
+        _ => {}
     }
 }
 

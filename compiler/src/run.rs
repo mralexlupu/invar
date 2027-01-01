@@ -839,7 +839,23 @@ impl<'a, 'o> Machine<'a, 'o> {
                     let value = self.expr(value, env)?;
                     self.set_field(id, &mut values, path, value, span)?;
                 }
-                Value::Data(id, values)
+                let made = Value::Data(id, values);
+                if !self.program.data_rules.is_empty() {
+                    // The innermost ones first.
+                    for (path, _) in fields {
+                        let mut inside = vec![made.clone()];
+                        for name in &path[..path.len() - 1] {
+                            let Some(Value::Data(id, parts)) = inside.last() else { break };
+                            let Some(i) = self.data_field(*id, &name.text) else { break };
+                            inside.push(parts[i].clone());
+                        }
+                        for value in inside.iter().skip(1).rev() {
+                            self.must_keep_rules(value)?;
+                        }
+                    }
+                    self.must_keep_rules(&made)?;
+                }
+                made
             }
             ExprKind::Unary { op: UnaryOp::Not, value } => Value::Bool(!self.expr(value, env)?.is_true()),
             ExprKind::Unary { op: UnaryOp::Negate, value } => {
@@ -1578,6 +1594,14 @@ impl<'a, 'o> Machine<'a, 'o> {
                 {
                     return self.wait_until_saved(store).map(Some);
                 }
+                if let ([arg], true) = (args, self.program.optionals.contains(&name.span)) {
+                    let function = self.expr(&arg.value, env)?;
+                    if value == Value::None {
+                        return Ok(Some(value));
+                    }
+                    let found = self.call_value(&function, vec![value.clone()], span)?;
+                    return Ok(Some(if name.text == "map" { found } else if found.is_true() { value } else { Value::None }));
+                }
                 if let (Value::Func(_), "then" | "partial", [arg]) = (&value, name.text.as_str(), args) {
                     let other = self.expr(&arg.value, env)?;
                     return Ok(Some(Value::Func(Rc::new(if name.text == "then" { Func::Joined(value, other) } else { Func::Partial(value, other) }))));
@@ -1860,7 +1884,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                     // A built-in error, or a type of an older version.
                     None => self.plain_args(args, fields, env)?,
                 };
-                Ok(Value::Data(id, parts(values)))
+                let value = Value::Data(id, parts(values));
+                self.must_keep_rules(&value)?;
+                Ok(value)
             }
             TypeKindInfo::Entity(_) => {
                 let header = self.headers.get(&id).copied().unwrap_or(&[]);
@@ -2081,6 +2107,67 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
         self.wide = wide;
         Ok(Ok(()))
+    }
+
+    /// The first rule that a `data` value breaks. This looks only at the value itself, and not at those inside it.
+    fn broken_by(&mut self, value: &Value<'a>) -> Eval<'a, Option<&'a str>> {
+        let Value::Data(id, _) = value else { return Ok(None) };
+        let program = self.program;
+        for (text, condition) in program.data_rules.get(id).into_iter().flatten() {
+            if !self.expr(condition, &mut Env { vars: Vec::new(), this: Some(value.clone()), kinds: None })?.is_true() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    fn must_keep_rules(&mut self, value: &Value<'a>) -> Eval<'a, ()> {
+        match self.broken_by(value)? {
+            Some(text) => self.failure("RuleBroken", text),
+            None => Ok(()),
+        }
+    }
+
+    /// What is wrong if a value is or holds `data` that breaks a rule. This is for values that no code of the program made.
+    pub fn broken_inside(&mut self, value: &Value<'a>) -> Eval<'a, Option<String>> {
+        let program = self.program;
+        if program.data_rules.is_empty() {
+            return Ok(None);
+        }
+        let mut ruled = Vec::new();
+        any_inside(value, &mut |v| {
+            if matches!(v, Value::Data(id, _) if program.data_rules.contains_key(id)) {
+                ruled.push(v.clone());
+            }
+            false
+        });
+        // Those inside others come later, and a rule can count on the values inside.
+        for value in ruled.iter().rev() {
+            if let (Some(text), Value::Data(id, _)) = (self.broken_by(value)?, value) {
+                return Ok(Some(format!("`{}` breaks the rule \"{text}\"", program.types[*id].name)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Makes the `data` with rules that consists of constants, to find the ones that break a rule.
+    pub fn check_certain(&mut self) -> Vec<Diag> {
+        let program = self.program;
+        let mut wrong: Vec<Diag> = Vec::new();
+        let mut all: Vec<&'a Expr> = program.certain.iter().collect();
+        // The ones inside others first, so that each mistake is reported once.
+        all.sort_by_key(|e| e.span.end - e.span.start);
+        for expr in all {
+            if wrong.iter().any(|d| d.span.start >= expr.span.start && d.span.end <= expr.span.end) {
+                continue;
+            }
+            match self.expr(expr, &mut Env::default()) {
+                Err(Stop::Fail(Value::Data(_, message))) => wrong.push(Diag::new(expr.span, format!("this breaks the rule \"{}\"", message.first().map_or(String::new(), |m| self.show(m))))),
+                Err(Stop::Crash(problem)) => wrong.push(*problem),
+                _ => {}
+            }
+        }
+        wrong
     }
 
     /// The first rule that an entity breaks, and whether its rules read other entities.

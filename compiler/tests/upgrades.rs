@@ -523,3 +523,30 @@ for a in s.all { print(\"{a.m.entries().map(e => (e.key.size, e.key.name, e.valu
 ";
     upgrades("collections", &[first, second], "[(0, \"b\", 1), (9, \"a\", 2)] [\"x\", \"y\"]");
 }
+
+#[test]
+fn rules_on_data_need_a_step() {
+    let first = "
+data Percent(Int value)
+entity A(Percent p)
+store S {
+    table A all
+    action make() { _ = all.add(A(Percent(500))) }
+}
+S! s = try S.open(\"FILE\")
+try s.make()
+";
+    let second = "
+data Percent(Int value) {
+    rule \"at most 100\": value <= 100
+}
+entity A(Percent p)
+store S version 2 {
+    upgrade 2 { A.p = old => if old.p.value > 100 { Percent(100) } else { old.p } }
+    table A all
+}
+S! s = try S.open(\"FILE\")
+for a in s.all { print(\"{a.p.value}\") }
+";
+    upgrades("data_rules", &[first, second], "100");
+}

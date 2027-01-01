@@ -150,8 +150,29 @@ pub {
 - `==` compares `data` and enums by content, and entities by identity.
 - Comparing two types that can never be equal, such as an `Invoice` and a `Customer`, is a compile error.
 
+### Rules on data
+```
+data Percent(Int value) {
+    rule "between 0 and 100": value >= 0 and value <= 100
+}
+
+Percent vat = Percent(19)
+Percent chosen = try Percent(input)
+```
+- A rule in `data` may read only the value's own fields and must be pure, so every value that exists keeps its rules. Only the
+  declaration of `data` can have them, and not `extend`.
+- If all arguments are literals or module constants, the compiler checks the rules. Otherwise, creating a value can fail with
+  `RuleBroken` and needs `try` or `catch`. `with` always does, also if the changed field is in `data` inside the value.
+- The fields of a value with rules cannot be assigned, as in `chosen.value = 5`. Make a changed copy with `with`.
+- Reading JSON that breaks a rule fails with `JsonError`, and `open` checks these rules like those of entities. Adding or
+  changing one needs an upgrade step. Generated test inputs always keep them. If none can be found, the test fails and says so.
+- `data` in an `extern` block cannot have rules, because C can fill in anything.
+
 ### Optionals
 - `T?` holds a `T` or `none`. A `T` is accepted wherever a `T?` is expected.
+- `name.map(n => n.length)` changes the value if there is one, and `age.filter(a => a > 18)` keeps it only if the function says
+  so. Both give an optional. The function given to `map` may itself give one: `text.map(t => Int.parse(t))`. On an `Int[]?`, they
+  work with the whole list, not with its elements.
 - After a check against `none`, including one earlier in the same `and` or `or`, a constant or an uncaptured local is
   treated as a `T`. An entity's variable fields are not, because another task may change them; name the value with
   `if var!` instead.
@@ -1034,9 +1055,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - When clocks change, a time that occurs twice means the first one, and a time that is skipped moves on by the gap.
 - `Zone.local()` and `Locale.user()` read the computer's settings, so they are not pure.
 
-### Optionals
-- Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
-
 ### More collections
 - The trait `Collection<T>` has `iterate`, `length`, `contains`, `any`, `all`, `count`, `fold` and `to_list`, and all collections have it.
 
@@ -1048,22 +1066,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 - `assert RATES.contains(DEFAULT_RATE)` outside any function is checked while compiling. It may use only constants.
 - `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text. Both work only in a `const`. The path
   is written out, starts at the folder of the entry file and cannot leave it. `invar build` puts the file in the executable.
-
-### Rules on data
-```
-data Percent(Int value) {
-    rule "between 0 and 100": value >= 0 and value <= 100
-}
-
-Percent vat = Percent(19)
-Percent chosen = try Percent(input)
-```
-- A rule in `data` may read only the value's own fields and must be pure, so every value that exists keeps its rules.
-- If all arguments are constants, the compiler checks the rules. Otherwise, creating a value can fail with `RuleBroken`
-  and needs `try` or `catch`. The same goes for `with`.
-- Reading JSON that breaks a rule fails with `JsonError`, and `open` checks these rules like those of entities. Adding or
-  changing one needs an upgrade step. Generated test inputs always keep them.
-- `data` in an `extern` block cannot have rules, because C can fill in anything.
 
 ### After an action
 ```

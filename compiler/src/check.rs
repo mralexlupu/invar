@@ -157,6 +157,12 @@ pub(crate) struct Program<'a> {
     pub kinds: HashMap<Span, Vec<(String, Ty)>>,
     /// Where entities are made that belong in a table.
     pub for_tables: HashSet<Span>,
+    /// The rules of each `data` that has any: what they say, and their conditions.
+    pub data_rules: HashMap<usize, Vec<(&'a str, &'a Expr)>>,
+    /// Creations of such values from constants, which are checked before the program runs.
+    pub certain: Vec<Expr>,
+    /// Where `map` or `filter` is called on an optional, by the place of its name.
+    pub optionals: HashSet<Span>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
     /// The calls with which a function ends by calling itself.
@@ -226,8 +232,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, kinds, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, kinds, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, defaults, kinds, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, defaults, kinds, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -436,6 +442,8 @@ struct Effects {
     /// Changes to entities.
     changes: Option<(Span, String)>,
     calls: Vec<(usize, Span, String)>,
+    /// Reading a field of an entity.
+    reads: Option<(Span, String)>,
     /// Where it must know what number type a type parameter stands for, and that type parameter.
     asks: Option<(Span, String)>,
     /// Calls that pass on what a type parameter stands for.
@@ -580,6 +588,13 @@ struct Checker<'a> {
     opens_parallel_for: bool,
     has_window: bool,
     for_tables: HashSet<Span>,
+    data_rules: HashMap<usize, Vec<(&'a str, &'a Expr)>>,
+    /// The headers of `data` with rules, for the default values.
+    ruled_headers: HashMap<usize, &'a [Param]>,
+    certain: Vec<Expr>,
+    optionals: HashSet<Span>,
+    /// Rules of `data`, which may not read entities.
+    must_read_own: Vec<(usize, Span)>,
     defaults: HashMap<Span, usize>,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, Ty>,
@@ -635,6 +650,11 @@ impl<'a> Checker<'a> {
             in_loop_head: false,
             opens_parallel_for: false,
             for_tables: HashSet::new(),
+            data_rules: HashMap::new(),
+            ruled_headers: HashMap::new(),
+            certain: Vec::new(),
+            optionals: HashSet::new(),
+            must_read_own: Vec::new(),
             defaults: HashMap::new(),
             saved_names: HashMap::new(),
             body: Body::default(),
@@ -957,6 +977,11 @@ impl<'a> Checker<'a> {
                 let fields = self.params(&decl.header, "field");
                 if let Some(id) = self.type_id(&decl.name) {
                     self.types[id].kind = TypeKindInfo::Data(fields);
+                    let rules: Vec<(&str, &Expr)> = decl.members.iter().filter_map(|m| if let MemberKind::Rule { text, condition } = &m.kind { Some((text.as_str(), condition)) } else { None }).collect();
+                    if !rules.is_empty() {
+                        self.data_rules.insert(id, rules);
+                        self.ruled_headers.insert(id, &decl.header);
+                    }
                     self.attach(ty, &decl.traits, &decl.members);
                 }
                 self.body.generics.clear();
@@ -1385,6 +1410,13 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 _ if is_entity => continue,
+                MemberKind::Rule { condition, .. } => {
+                    let is_own = ty.id().and_then(|id| self.data_rules.get(&id)).is_some_and(|all| all.iter().any(|(_, c)| c.span == condition.span));
+                    if !is_own {
+                        self.error_help(member.span, "a rule cannot be here", "rules are in the declaration of `data`, an entity or a store");
+                    }
+                    continue;
+                }
                 MemberKind::Field { name, .. } => {
                     self.error_help(name.span, "only entities have fields in their body", "put it in the header");
                     continue;
@@ -2526,7 +2558,11 @@ impl<'a> Checker<'a> {
             ItemKind::Data(decl) => {
                 let generics = self.type_id(&decl.name).map_or(Vec::new(), |id| self.types[id].generics.clone());
                 self.check_defaults(node, &generics, &decl.header);
+                self.check_entity(&decl.name, &decl.members);
                 if let Some(attributes) = &decl.foreign {
+                    if let Some(rule) = decl.members.iter().find(|m| matches!(m.kind, MemberKind::Rule { .. })) {
+                        self.error(rule.span, "`data` for C cannot have rules, because C can fill in anything");
+                    }
                     self.check_foreign_data(decl, attributes);
                 }
             }
@@ -2570,7 +2606,7 @@ impl<'a> Checker<'a> {
         for member in members {
             let node = self.node();
             match &member.kind {
-                MemberKind::Field { ty, name, value: Some(value), .. } => {
+                MemberKind::Field { ty, name, value: Some(value), .. } if self.entity(id).is_some() => {
                     self.body.generics = generics.clone();
                     let ty = self.resolve(ty);
                     self.body.generics.clear();
@@ -2582,6 +2618,9 @@ impl<'a> Checker<'a> {
                 }
                 MemberKind::Rule { condition, .. } => {
                     self.must_be_pure.push((node, condition.span, "a rule".into()));
+                    if self.entity(id).is_none() {
+                        self.must_read_own.push((node, condition.span));
+                    }
                     self.fresh_body(node, this.clone(), Some(Vec::new()), |c| {
                         c.body.generics = generics.clone();
                         c.check(condition, &Ty::Bool);
@@ -2669,6 +2708,13 @@ impl<'a> Checker<'a> {
         self.check_asked();
         self.spread(|e| &mut e.outside, "does something outside the program");
         self.spread(|e| &mut e.changes, "changes an entity");
+        self.spread(|e| &mut e.reads, "reads an entity");
+        for (node, span) in std::mem::take(&mut self.must_read_own) {
+            if let Some((_, why)) = &self.effects[node].reads {
+                let message = format!("a rule of `data` reads only the value's own fields, but this {why}");
+                self.error_help(span, message, "an entity can change later, and then the value would break its rule");
+            }
+        }
         for (node, span, what) in std::mem::take(&mut self.must_be_pure) {
             let effects = &self.effects[node];
             if let Some((_, why)) = effects.outside.as_ref().or(effects.changes.as_ref()) {
@@ -3185,6 +3231,11 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Member { object, name, .. } => {
                 let ty = self.place(object)?;
+                if ty.id().is_some_and(|id| self.data_rules.contains_key(&id)) {
+                    let help = format!("make a changed copy, as in `try value with {{ {}: ... }}`", name.text);
+                    self.error_help(place.span, format!("`{}` has rules, so its fields cannot be assigned", self.show(&ty)), help);
+                    return None;
+                }
                 match self.member(&ty, &name.text) {
                     _ if ty == Ty::Unknown => Some(Ty::Unknown),
                     Found::Value { ty, computed: false } => Some(ty),
@@ -3462,6 +3513,10 @@ impl<'a> Checker<'a> {
                 } else if !fits {
                     let message = format!("this is `{}`, not `{}`", self.show(ty), self.show(&wanted));
                     self.error(written.span, message);
+                }
+                if kind == Kind::Variable && wanted.id().is_some_and(|id| self.data_rules.contains_key(&id)) {
+                    let message = format!("`{}` has rules, so `for var` cannot change its fields", self.show(&wanted));
+                    self.error_help(pattern.span, message, "give the whole value a name, and assign a new one");
                 }
                 let name = self.show(&wanted);
                 let parts = self.field_patterns(&name, types.as_deref(), fields, pattern.span, kind);
@@ -4447,6 +4502,7 @@ impl<'a> Checker<'a> {
         fn text(path: &[Name]) -> Vec<&str> {
             path.iter().map(|n| n.text.as_str()).collect()
         }
+        let mut is_ruled = ty.id().is_some_and(|id| self.data_rules.contains_key(&id));
         for (i, (path, value)) in changes.iter().enumerate() {
             let (this, last) = (text(path), &path[path.len() - 1]);
             if let Some((other, _)) = changes[..i].iter().find(|(p, _)| text(p).starts_with(&this) || this.starts_with(&text(p))) {
@@ -4457,6 +4513,16 @@ impl<'a> Checker<'a> {
                 Some(field) => self.check(value, &field),
                 None => drop(self.expr(value, None)),
             }
+            let mut inner = ty.clone();
+            for name in &path[..path.len() - 1] {
+                let found = self.data_fields(&inner).and_then(|all| all.into_iter().find(|f| f.name == name.text));
+                let Some(field) = found else { break };
+                inner = field.ty;
+                is_ruled |= inner.id().is_some_and(|id| self.data_rules.contains_key(&id));
+            }
+        }
+        if is_ruled {
+            self.raise(&[self.rule_broken()], object.span);
         }
         ty
     }
@@ -5016,6 +5082,9 @@ impl<'a> Checker<'a> {
     }
 
     fn remember(&mut self, ty: &Ty, found: &Found<'a>, name: &str, span: Span) {
+        if matches!(found, Found::Value { .. }) && name != "id" && self.entity_of(ty).is_some() {
+            self.effects[self.body.node].reads.get_or_insert((span, format!("reads `{name}` of an entity")));
+        }
         let target = match found {
             Found::TraitFunction(function, _) => Target::Trait(function),
             // The type as its members know it, such as `Page<T>`.
@@ -5305,6 +5374,9 @@ impl<'a> Checker<'a> {
                     let signature = Signature { name: "join".into(), generics: Vec::new(), params: Vec::new(), result: (**result).clone(), fails: fails.clone(), passes_errors: false };
                     return (self.call(signature, Known::new(), &[], args, span, None), stops);
                 }
+                if ty.is_optional() && matches!(name.text.as_str(), "map" | "filter") {
+                    return (self.optional_call(&ty, name, args, span), stops);
+                }
                 if let (Ty::Func { .. }, "then" | "partial") = (&ty, name.text.as_str()) {
                     return (self.join_functions(&ty, &name.text, args, span), stops);
                 }
@@ -5456,6 +5528,53 @@ impl<'a> Checker<'a> {
         self.call(signature, Known::new(), &[], args, span, None)
     }
 
+    /// `text.map(t => t.length)` or `text.filter(t => t != "")`, where `text` may be `none`.
+    fn optional_call(&mut self, ty: &Ty, name: &Name, args: &[Arg], span: Span) -> Ty {
+        self.optionals.insert(name.span);
+        let [Arg { label: None, value }] = args else {
+            self.quiet_args(args);
+            self.error(span, format!("`{}` takes 1 value", name.text));
+            return Ty::Unknown;
+        };
+        let keeps = name.text == "filter";
+        let result = if keeps { Ty::Bool } else { Ty::Param("?U".into()) };
+        let wanted = Ty::Func { pure: false, sendable: false, params: vec![ty.present().clone()], result: Box::new(result), fails: Vec::new() };
+        let found = self.separate(|c| c.expr(value, Some(&wanted)));
+        let Ty::Func { params, result, fails, .. } = &found else {
+            if found != Ty::Unknown {
+                let message = format!("`{}` needs a function, and this is `{}`", name.text, self.show(&found));
+                self.error(value.span, message);
+            }
+            return Ty::Unknown;
+        };
+        self.raise(fails, span);
+        if params.len() != 1 || !self.fits(ty.present(), &params[0]) {
+            if !params.iter().any(Ty::is_unknown) {
+                let message = format!("`{}` needs a function that takes `{}`, and this is `{}`", name.text, self.show(ty.present()), self.show(&found));
+                self.error_help(value.span, message, "on an optional, it works with the value itself");
+            }
+            return Ty::Unknown;
+        }
+        match &**result {
+            Ty::Unknown => Ty::Unknown,
+            Ty::Void => {
+                self.error_help(value.span, format!("`{}` needs a function that gives something", name.text), "use `if var!` to do something with the value");
+                Ty::Unknown
+            }
+            result if keeps => {
+                if !self.fits(result, &Ty::Bool) {
+                    self.mismatch(result, &Ty::Bool, value.span);
+                }
+                ty.clone()
+            }
+            Ty::Never | Ty::None => {
+                self.error(value.span, "the result of this function is not clear");
+                Ty::Unknown
+            }
+            result => result.present().clone().optional(),
+        }
+    }
+
     /// `f.then(g)` or `f.partial(value)`
     fn join_functions(&mut self, f: &Ty, name: &str, args: &[Arg], span: Span) -> Ty {
         let Ty::Func { pure, sendable, params, result, fails } = f else { return Ty::Unknown };
@@ -5552,6 +5671,49 @@ impl<'a> Checker<'a> {
     }
 
     /// `Config(...)` or `UserId(5)`
+    /// A value of `data` with rules may not come to be, unless it is made of constants. Those are checked before the program runs.
+    fn keeps_rules(&mut self, id: usize, name: &str, at: Span, types: &[Type], args: &[Arg], span: Span) {
+        let Some(header) = self.ruled_headers.get(&id).copied() else { return };
+        let has_defaults = args.len() < header.len();
+        let is_certain = args.iter().all(|a| self.is_certain(&a.value, true)) && (!has_defaults || header.iter().filter_map(|p| p.default.as_ref()).all(|e| self.is_certain(e, false)));
+        if !is_certain {
+            return self.raise(&[self.rule_broken()], span);
+        }
+        if !self.certain.iter().any(|e| e.span == span) {
+            let function = Box::new(Expr { kind: ExprKind::Name(name.into()), span: at });
+            self.certain.push(Expr { kind: ExprKind::Call { function, types: types.to_vec(), args: args.to_vec() }, span });
+        }
+    }
+
+    fn rule_broken(&self) -> Ty {
+        Ty::Named(self.names.types["RuleBroken"].expect("a built-in type"))
+    }
+
+    /// Whether an expression has the same value each time, and is made of literals and constants. `names` allows names.
+    fn is_certain(&self, expr: &Expr, names: bool) -> bool {
+        let all = |args: &[Arg]| args.iter().all(|a| self.is_certain(&a.value, names));
+        let is_type = |name: &str| names && self.local(name).is_none() && (name == "Date" || matches!(self.names.types.get(name), Some(Some(id)) if matches!(self.types[*id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Distinct(_) | TypeKindInfo::Enum(_))));
+        match &expr.kind {
+            // What a type parameter stands for is known only in the call.
+            ExprKind::Int(_) | ExprKind::Float(_) => !matches!(self.notes.get(&expr.span), Some(Ty::Param(_))),
+            ExprKind::Char(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Variant(_) => true,
+            ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, StrPart::Text(_))),
+            ExprKind::List(items) | ExprKind::Tuple(items) => items.iter().all(|e| self.is_certain(e, names)),
+            ExprKind::Map(entries) => entries.iter().all(|(k, v)| self.is_certain(k, names) && self.is_certain(v, names)),
+            ExprKind::Unary { value, .. } => self.is_certain(value, names),
+            ExprKind::Binary { left, right, .. } => self.is_certain(left, names) && self.is_certain(right, names),
+            ExprKind::Name(name) => names && self.local(name).is_none() && matches!(self.globals.get(&expr.span), Some(Global::Constant(_))),
+            ExprKind::Call { function, args, .. } => match &function.kind {
+                ExprKind::Variant(_) => all(args),
+                ExprKind::Name(name) => is_type(name) && all(args),
+                ExprKind::Member { object, .. } => matches!(&object.kind, ExprKind::Name(name) if is_type(name)) && all(args),
+                _ => false,
+            },
+            ExprKind::Member { object, .. } => matches!(&object.kind, ExprKind::Name(name) if is_type(name)),
+            _ => false,
+        }
+    }
+
     fn make_value(&mut self, name: &str, types: &[Type], args: &[Arg], at: Span, span: Span, expected: Option<&Ty>) -> Ty {
         if name == "Date" {
             let part = |name: &str| ParamInfo { name: name.into(), ty: Ty::Int, has_default: false };
@@ -5600,6 +5762,7 @@ impl<'a> Checker<'a> {
                     self.for_tables.insert(span);
                 }
             }
+            self.keeps_rules(id, name, at, types, args, span);
             return made;
         }
         if !types.is_empty() && !matches!(self.types[id].kind, TypeKindInfo::Collection) {
@@ -5641,6 +5804,7 @@ impl<'a> Checker<'a> {
             }
         };
         self.separate(|c| c.build(name, fields, args, span));
+        self.keeps_rules(id, name, at, types, args, span);
         Ty::Named(id)
     }
 

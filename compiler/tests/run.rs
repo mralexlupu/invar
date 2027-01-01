@@ -653,6 +653,28 @@ fn functions_that_must_be_pure() {
 }
 
 #[test]
+fn rules_on_data_and_functions_of_optionals() {
+    prints(&[
+        ("data Percent(Int value) {\n    rule \"between 0 and 100\": value >= 0 and value <= 100\n    Int doubled => value * 2\n}\ndata Span<T: Ord>(T from, T to) {\n    rule \"in order\": from <= to\n}\ndata Line(String text, Percent vat = Percent(19)) {\n    rule \"has text\": not text.is_empty()\n}\nPercent! half = Percent(50)\nLine! fixed = Line(\"a\", Percent(50))\nPercent? read(Int n) => Percent(n) catch none\nPercent made(Int n) fails RuleBroken => try Percent(n)\nprint(\"{half} {fixed} {read(5)} {read(500)} {Span(1, 2)}\")\n_ = made(101) catch e {\n    print(\"{e}\")\n    half\n}\nLine! other = Line(\"b\") with { vat.value: 7 } catch fixed\nprint(\"{other}\")\n_ = other with { vat.value: 700 } catch e {\n    print(\"{e.message}\")\n    fixed\n}\n_ = other with { text: \"\" } catch e {\n    print(\"{e.message}\")\n    fixed\n}\nPercent[] all = json.decode(\"[\\{\\\"value\\\": 5}, \\{\\\"value\\\": 101}]\") catch e {\n    print(\"{e.message}\")\n    []\n}\nprint(\"{all}\")\nString? name = \"ann\"\nString? no = none\nprint(\"{name.map(n => n.length)} {no.map(n => n.length)} {name.filter(n => n == \"x\")} {name.map(n => if n == \"ann\" { none } else { 1 })}\")\nInt[]? list = [1, 2]\nprint(\"{list.map(l => l.length)} {name.map(n => \"{n}!\") ?? \"none\"}\")", "Percent(value: 50) Line(text: \"a\", vat: Percent(value: 50)) Percent(value: 5) none Span(from: 1, to: 2)\nRuleBroken(message: \"between 0 and 100\")\nLine(text: \"b\", vat: Percent(value: 7))\nbetween 0 and 100\nhas text\n`Percent` breaks the rule \"between 0 and 100\"\n[]\n3 none none none\n2 ann!"),
+        ("String? a = \"12\"\nInt? length(String? t) fails E {\n    return try t.map(x => if x == \"\" { fail E(1) } else { x.length })\n}\ndata E(Int n)\nprint(\"{length(a) catch 9} {length(\"\") catch 9} {length(none) catch 9}\")", "2 9 none"),
+        ("const Int MOST = 100\ndata Percent(Int value) {\n    rule \"between 0 and 100\": value >= 0 and value <= 100\n}\nconst Percent FULL = Percent(MOST)\nprint(\"{FULL.value}\")", "100"),
+        // A computed rule, and one that uses a pure function.
+        ("Bool is_even(Int n) => n % 2 == 0\ndata Even(Int n) {\n    rule \"even\": is_even(half * 2) and is_even(n)\n    Int half => n / 2\n}\nfor i in 1..=3 {\n    print(\"{(Even(i) catch Even(0)).n}\")\n}", "0\n2\n0"),
+    ]);
+}
+
+#[test]
+fn made_up_inputs_keep_their_rules() {
+    let narrow = "data Percent(Int value) {\n    rule \"narrow\": value >= 1000 and value <= 1100\n}\ndata Price(Decimal d, String unit) {\n    rule \"some\": d > 5000 and unit.length <= 3\n}\n";
+    assert_eq!(tests(&format!("{narrow}test \"t\" for Percent[] all, Price p {{\n    assert all.all(x => x.value >= 1000 and x.value <= 1100)\n    assert p.d > 5000 and p.unit.length <= 3\n}}")), ["ok"]);
+    // The simplest input that fails keeps the rule too.
+    let failed = tests(&format!("{narrow}test \"t\" for Percent p {{\n    assert p.value < 1050\n}}"));
+    assert!(failed[0].contains("p = Percent(value: 1050)"), "{failed:?}");
+    let never = tests("data Never(Int n) {\n    rule \"no\": n != n\n}\ntest \"t\" for Never _n { assert true }");
+    assert!(never[0].contains("no `Never` was found that keeps its rules"), "{never:?}");
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

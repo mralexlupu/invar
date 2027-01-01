@@ -108,6 +108,11 @@ impl<'a> Machine<'a, '_> {
         // The rules may be newer than the file, or something else may have changed it.
         let mut wide = Vec::new();
         for entity in all.iter().flatten() {
+            let fields = Value::Tuple(Arc::new(entity.fields.borrow().clone()));
+            if let Some(problem) = self.broken_inside(&fields)? {
+                let problem = format!("`{}` {}: {problem}", program.types[entity.ty].name, entity.id);
+                return Err(io(self, problem));
+            }
             let (broken, reads_others) = self.broken_rule(entity)?;
             if let Some(rule) = broken {
                 let problem = format!("`{}` {} breaks the rule \"{rule}\"", program.types[entity.ty].name, entity.id);
@@ -193,7 +198,12 @@ impl<'a> Machine<'a, '_> {
             return Err(stop);
         }
         match result {
-            Ok(value) => self.tidy(value, Span::default()).map(Ok),
+            Ok(value) => {
+                let value = self.tidy(value, Span::default())?;
+                // `open` looks at the rules itself, after the upgrade steps.
+                let broken = if links.is_none() { self.broken_inside(&value)? } else { None };
+                Ok(broken.map_or(Ok(value), Err))
+            }
             Err(problem) => Ok(Err(problem)),
         }
     }

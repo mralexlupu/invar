@@ -830,11 +830,11 @@ impl<'a> Checker<'a> {
         self.upgrades.insert(id, Upgrades { version: number, released, is_opened, lines, shapes, steps: done });
     }
 
-    /// One line for each rule of the saved entities.
+    /// One line for each rule of the saved types.
     fn rule_lines(&self, sources: &Sources, saved: &[Ty]) -> Vec<String> {
         let mut out = Vec::new();
         for item in sources.modules.iter().flat_map(|m| &m.file.items) {
-            let (ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. }) = &item.kind else { continue };
+            let (ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Data(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. }) = &item.kind else { continue };
             let id = self.type_id(name);
             for ty in saved.iter().filter(|t| t.id() == id) {
                 for member in members {

@@ -488,3 +488,22 @@ for b in s.boxes {
     prints(source, &file, &format!("{start} []{rest}"));
     prints(&source.replace("else { try s.drop_book() }", ""), &file, &format!("{start} []{rest}"));
 }
+
+#[test]
+fn rules_on_data_hold_in_files() {
+    let file = Temp::new("data_rules");
+    let source = |rule: &str| format!(r#"
+data Percent(Int value) {{{{{rule}}}}}
+entity Item(Percent[] all)
+store S {{{{
+    table Item items
+    action fill() {{{{ _ = items.add(Item([Percent(5), Percent(50)])) }}}}
+}}}}
+S! s = try S.open("FILE")
+if s.items.is_empty() {{{{ try s.fill() }}}}
+for i in s.items {{{{ print("{{{{i.all.length}}}}") }}}}
+"#).replace("{{", "{").replace("}}", "}");
+    prints(&source(""), &file, "2");
+    prints(&source("\n rule \"small\": value <= 100\n"), &file, "2");
+    fails(&source("\n rule \"tiny\": value <= 10\n").replace("Percent(50)", "Percent(5)"), &file, "`Item` 2: `Percent` breaks the rule");
+}
