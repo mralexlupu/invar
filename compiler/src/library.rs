@@ -23,6 +23,15 @@ impl<'a> Machine<'a, '_> {
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
         let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
         match (group, this) {
+            ("Iterate", this) => self.sequence_method(&this, name, first, second, span),
+            (_, this @ (Value::List(_) | Value::Set(_) | Value::Map(_) | Value::Range(_))) if name == "iterate" => {
+                let items = match this {
+                    Value::Set(set) => Value::list(set.keys().cloned().collect()),
+                    Value::Map(map) => Value::list(map.entries().iter().map(|e| Value::Entry(Arc::new(e.clone()))).collect()),
+                    items => items,
+                };
+                Ok(self.sequence(Sequence::Items, vec![items, Value::Int(0)]))
+            }
             ("Ui", _) => self.call_ui(name, first, second, span),
             ("Global" | "Env" | "Fs" | "Hash" | "Json", _) => match (name, first, second) {
                 ("print", Value::Str(text), _) => self.write(&text, span),
@@ -235,6 +244,8 @@ impl<'a> Machine<'a, '_> {
                 Err(Stop::Fail(error)) => result_value(1, error),
                 Err(stop) => return Err(stop),
             },
+            ("iterate", [start, next]) => self.sequence(Sequence::Repeat, vec![start.clone(), next.clone(), Value::Bool(false)]),
+            ("unfold", [start, step]) => self.sequence(Sequence::Unfold, vec![start.clone(), step.clone()]),
             ("compare", [a, b]) => order_value(self.order_of(a, b, span)?),
             ("clamp", [value, low, high]) => {
                 if self.order_of(low, high, span)?.is_gt() {

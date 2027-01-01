@@ -473,6 +473,42 @@ fn results_and_joined_functions() {
 }
 
 #[test]
+fn lazy_sequences() {
+    for (code, expected) in [
+        ("[1, 2, 3, 4].iterate().map(x => x * 10).filter(x => x > 10).to_list()", "[20, 30, 40]"),
+        ("iterate(1, x => x * 2).take(5).to_list()", "[1, 2, 4, 8, 16]"),
+        ("iterate(1, x => x + 1).drop(2).take_while(x => x < 6).to_list()", "[3, 4, 5]"),
+        ("unfold(3, n => if n == 0 { none } else { (n * n, n - 1) }).to_list()", "[9, 4, 1]"),
+        ("[\"a\", \"b\"].iterate().enumerate().to_list()", "[(0, \"a\"), (1, \"b\")]"),
+        ("[\"a\", \"b\"].iterate().zip(iterate(1, x => x + 1)).to_list()", "[(\"a\", 1), (\"b\", 2)]"),
+        ("[1, 2, 0].iterate().flat_map(n => repeat(n, n)).to_list()", "[1, 2, 2]"),
+        ("(1..=5).iterate().chunks(2).to_list()", "[[1, 2], [3, 4], [5]]"),
+        ("[1, 2].iterate().cycle().take(5).to_list()", "[1, 2, 1, 2, 1]"),
+        ("[1].drop(1).iterate().cycle().to_list()", "[]"),
+        ("[1, 2].to_set().iterate().map(x => x + 1).to_list()", "[2, 3]"),
+        ("[\"a\": 1].iterate().map(e => e.value).to_list()", "[1]"),
+        ("iterate(1, x => x + 1).find(x => x * x > 50)", "8"),
+        ("(iterate(1, x => x + 1).any(x => x > 9), [1, 2].iterate().all(x => x > 1), [1, 2].iterate().count(x => x > 1), [1, 2, 3].iterate().fold(\"\", (s, x) => \"{s}{x}\"))", "(true, false, 1, \"123\")"),
+        ("[1, 2].iterate().drop(5).to_list()", "[]"),
+    ] {
+        prints(&[(&format!("print(\"{{{code}}}\")"), expected)]);
+    }
+    prints(&[
+        // Nothing happens before an element is asked for, and nothing more than is needed.
+        ("var! s = [1, 2, 3].iterate().map(x => {\n    print(\"make {x}\")\n    return x\n}).take(2)\nprint(\"start\")\nfor x in s { print(\"got {x}\") }\nprint(\"{s.next()}\")", "start\nmake 1\ngot 1\nmake 2\ngot 2\nnone"),
+        ("enum Tree<T> {\n    Leaf\n    Node(T value, Tree<T> next)\n}\nvar! s = iterate<Tree<Int>>(.Node(1, .Leaf), t => match t {\n    .Leaf => .Leaf\n    .Node(_, next) => next\n})\nprint(\"{s.take(3).to_list()}\")", "[Node(1, Leaf), Leaf, Leaf]"),
+        // A loop that stops early leaves the rest.
+        ("var! s = [1, 2, 3, 4].iterate()\nfor x in s {\n    if x == 2 { break }\n}\nprint(\"{s.next()} {s.to_list()} {s.to_list()}\")", "3 [4] []"),
+        ("entity Down(Int n): Iterate<Int> {\n    Int? next() {\n        if n == 0 { return none }\n        n -= 1\n        return n + 1\n    }\n}\nfor x in Down(2) { print(\"{x}\") }\nprint(\"{Down(3).map(x => x * 2).to_list()} {Down(4).find(x => x < 3)}\")\n\
+          Int total(Iterate<Int> all) => all.fold(0, (a, b) => a + b)\nprint(\"{total(Down(3))} {total([5].iterate())}\")\nT? start<T, I: Iterate<T>>(I items) => items.next()\nprint(\"{start(Down(7))} {start([8].iterate())}\")", "2\n1\n[6, 4, 2] 2\n6 5\n7 8"),
+        ("data Bad(Int n)\nentity Lines(Int n): Iterate<Int> {\n    Int? next() fails Bad {\n        n += 1\n        if n > 2 { fail Bad(n) }\n        return n\n    }\n}\nvoid go() fails Bad {\n    for x in try Lines(0) { print(\"{x}\") }\n}\ngo() catch e { print(\"bad {e.n}\") }", "1\n2\nbad 3"),
+        ("Int sum = 0\nfor x in iterate(0, n => n + 1).take(200000) { sum += x }\nprint(\"{sum}\")", "19999900000"),
+        ("pure Int f(Int[] a) {\n    var! s = a.iterate().map(x => x + 1)\n    return s.fold(0, (x, y) => x + y)\n}\nprint(\"{f([1, 2])}\")", "5"),
+    ]);
+    stops(&[("print(\"{[1].iterate().take(-1).to_list()}\")", "0 or more"), ("print(\"{[1].iterate().chunks(0).to_list()}\")", "1 or more")]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

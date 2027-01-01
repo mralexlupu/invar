@@ -36,6 +36,8 @@ pub(crate) enum Value<'a> {
     /// The elements are the keys, and every value is `Void`.
     Set(Arc<Table<'a>>),
     Buffer(Rc<Buffer<'a>>),
+    /// An `Iterate`. The buffer holds its state, which each element changes.
+    Sequence(Sequence, Rc<Buffer<'a>>),
     Tuple(Arc<Parts<'a>>),
     Entry(Arc<(Value<'a>, Value<'a>)>),
     Data(usize, Arc<Parts<'a>>),
@@ -100,6 +102,35 @@ impl<'a> Items<'a> {
             Items::Range(range) => ((i as i128) < range.count).then(|| Value::Int(range.at(i as i128))),
         }
     }
+}
+
+/// The kinds of `Iterate` that the library makes, and the state of each.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sequence {
+    /// A list or range, and the place of the next element.
+    Items,
+    /// The last element, the function, and whether it has begun.
+    Repeat,
+    /// The next state, or `none` at the end, and the function.
+    Unfold,
+    /// For the others, the first value is the `Iterate` they take their elements from. Then a function:
+    Map,
+    Filter,
+    /// How many are left.
+    Take,
+    Drop,
+    /// The function, and whether it has ended.
+    TakeWhile,
+    /// The next number.
+    Enumerate,
+    /// The other `Iterate`.
+    Zip,
+    /// The function, the list that it gave last, and the place in it.
+    FlatMap,
+    /// The size.
+    Chunks,
+    /// The elements so far, and the place in them once the first value is `none`.
+    Cycle,
 }
 
 /// A list that changes in place. It shares its elements with a frozen list until one of them changes.
@@ -178,7 +209,7 @@ impl Drop for Parts<'_> {
                         waiting.append(&mut entity.fields.get_mut().0);
                     }
                 }
-                Value::Buffer(buffer) => waiting.extend(Rc::into_inner(buffer).map(|b| Value::List(b.items.into_inner()))),
+                Value::Buffer(buffer) | Value::Sequence(_, buffer) => waiting.extend(Rc::into_inner(buffer).map(|b| Value::List(b.items.into_inner()))),
                 _ => {}
             }
         }
@@ -269,7 +300,7 @@ fn is_simple(value: &Value) -> bool {
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
         Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
-        Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
+        Value::Buffer(_) | Value::Sequence(..) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
     }
 }
 
@@ -386,7 +417,7 @@ impl PartialEq for Value<'_> {
             (Enum(s, i, a), Enum(t, j, b)) => s == t && i == j && a == b,
             (Distinct(s, a), Distinct(t, b)) => s == t && a == b,
             (Entity(a), Entity(b)) => Rc::ptr_eq(a, b),
-            (Buffer(a), Buffer(b)) => Rc::ptr_eq(a, b),
+            (Buffer(a), Buffer(b)) | (Sequence(_, a), Sequence(_, b)) => Rc::ptr_eq(a, b),
             (File(a), File(b)) => Rc::ptr_eq(a, b),
             (Id(s, a), Id(t, b)) => s == t && a == b,
             (Func(a), Func(b)) => Rc::ptr_eq(a, b),
@@ -412,7 +443,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Shared(_) | Atomic(_) => {}
+            Void | None | Float(_) | Range(_) | Sequence(..) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Shared(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -536,6 +567,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Actor(_) => "an actor".into(),
         Value::Shared(_) => "a shared value".into(),
         Value::Buffer(_) => "a buffer".into(),
+        Value::Sequence(..) => "a sequence".into(),
         Value::File(_) => "a file".into(),
         Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),

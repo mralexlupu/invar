@@ -9,6 +9,7 @@ mod pipelines;
 mod shared;
 mod stores;
 mod turns;
+mod sequences;
 mod upgrades;
 mod windows;
 
@@ -535,7 +536,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             Value::Buffer(buffer) => Items::List(buffer.items.borrow().clone()),
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
             Value::Pipeline(pipeline) => return self.for_pipeline(&pipeline, pattern, body, items.span, env),
-            other => return self.for_received(&other, pattern, body, items.span, env),
+            other @ Value::Receiver(_) => return self.for_received(&other, pattern, body, items.span, env),
+            other => return self.for_sequence(&other, pattern, body, items.span, env),
         };
         let mut next = 0;
         while let Some(item) = list.get(next) {
@@ -1038,7 +1040,8 @@ impl<'a, 'o> Machine<'a, 'o> {
         if !with_library {
             return Ok(None);
         }
-        let group = group_of(value);
+        // The program's own types get these from `Iterate`.
+        let group = Some(group_of(value)).filter(|g| !g.is_empty()).unwrap_or("Iterate");
         let Some(function) = library(group, name) else { return Ok(None) };
         let ty = self.program.notes.get(&span);
         if crate::check::has_attribute(function, "property") {
@@ -2180,6 +2183,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Actor(_) => "Actor",
         Value::Shared(shared) => shared.group(),
         Value::Buffer(_) => "Buffer",
+        Value::Sequence(..) => "Iterate",
         Value::File(_) => "File",
         Value::Atomic(_) => "Atomic",
         _ => "",

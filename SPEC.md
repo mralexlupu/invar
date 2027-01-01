@@ -417,6 +417,33 @@ data Task(Int urgency, String text): Ord {
 - Where a type has a function with the name of a library function, as with `compare` above, the number of values decides
   which one a call means.
 
+### Lazy sequences
+```
+Int? found = iterate(1, n => n * 2).find(n => n > 1000)
+
+entity Countdown(Int n): Iterate<Int> {
+    Int? next() {
+        if n == 0 { return none }
+        n -= 1
+        return n + 1
+    }
+}
+for n in Countdown(3) { print("{n}") }
+```
+- `Iterate<T>` has one function, `T? next()`, which gives `none` at the end. A type that has it can be used in `for`, and gets
+  the functions below.
+- `items.iterate()` gives one for a list, set, map or range. `iterate(start, next)` repeats a function without end.
+  `unfold(start, step)` calls `step` with a state, which gives an element and a new state, or `none` at the end.
+- `map`, `filter`, `take`, `drop`, `take_while`, `enumerate`, `zip`, `flat_map` and `chunks` do their work only as elements are
+  asked for. So their closures cannot fail. `cycle` starts again at the end.
+- `to_list`, `fold`, `find`, `any`, `all`, `count` and `for` ask for elements. A loop that stops early leaves the rest.
+- An `Iterate` is used up by going over it, and belongs to one domain. Use it for long or endless sequences. For ordinary lists
+  the list functions are simpler.
+- A pure function can use an `Iterate` that it makes itself. Going over any other one counts as an effect.
+- A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
+  `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
+- A program can have its own type named `Iterate`. The library then still means the built-in one.
+
 ### Combining
 - `: Combine` with `Money combine(Money other)` says how two values of a type become one. It must be pure, and the grouping
   must not matter: `a.combine(b).combine(c)` equals `a.combine(b.combine(c))`. The compiler cannot check that, but a test
@@ -854,9 +881,6 @@ data Vec(Float x, Float y): Add {
     Vec add(Vec other) => Vec(x + other.x, y + other.y)
 }
 ```
-- `Iterate<T>` has one function, `T? next()`, which gives `none` at the end. A type that has it can be used in `for`.
-- A type's own `next` may declare `fails`. The loop is then written `for line in try lines`, and `try` covers both getting
-  `lines` and each step. Such a type cannot be used where an `Iterate<T>` is expected, because that would hide the errors.
 
 ### Generic functions
 ```
@@ -919,16 +943,6 @@ const Regex PHONE = Regex(r"\d{3}-\d{4}")
 
 ### Optionals
 - Optionals get `map` and `filter`. The function given to `map` may itself give an optional: `text.map(t => parse(t))`.
-
-### Lazy sequences
-- `items.iterate()` gives an `Iterate<T>` over a collection. Every `Iterate` has `map`, `filter`, `take`, `drop`, `take_while`,
-  `enumerate`, `zip`, `flat_map` and `chunks`, which do their work only as elements are asked for.
-- `to_list`, `fold`, `find`, `any`, `all`, `count` and `for` ask for them.
-- `iterate(start, next)` repeats a function without end, and `items.iterate().cycle()` repeats a collection.
-  `unfold(start, step)` calls `step` with a state, and ends when it gives `none` and not an element and a new state.
-- An `Iterate` can be the source of a pipeline.
-- An `Iterate` is used up by going over it, and belongs to one domain. Use it for long or endless sequences. For ordinary lists
-  the list methods are simpler.
 
 ### More collections
 | Type | Order | Use for |
@@ -1091,7 +1105,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Lazy sequences, `with` inside `data`, `memo` and calls that need no stack.
+1. `with` inside `data`, `memo` and calls that need no stack.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
 3. `Duration`, and then `retry`, `every`, `within`, `debounce` and `throttle`.
 
