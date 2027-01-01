@@ -2,6 +2,8 @@
 //!
 //! Text is written exactly as the interpreter writes it, because both use the same functions of Rust's library.
 
+mod collections;
+
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::io::Write;
 use std::ptr::null_mut;
@@ -95,6 +97,12 @@ fn stop(message: &str) -> ! {
     std::process::exit(1)
 }
 
+/// As `invar_crash`, for a message with one or two numbers, which go where it has `\u{1}` and `\u{2}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_crash_numbers(message: *const Text, a: i64, b: i64) -> ! {
+    stop(&unsafe { read(message) }.replacen('\u{1}', &a.to_string(), 1).replacen('\u{2}', &b.to_string(), 1))
+}
+
 /// `problem` is the message for when this fails, with `\u{1}` where the reason goes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_print(text: *const Text, problem: *const Text) {
@@ -125,16 +133,23 @@ pub struct Object {
 #[repr(C)]
 pub struct Kind {
     drop_fields: unsafe extern "C" fn(*mut Object),
+    /// Counts one more reference for each field. `None` if an object of this kind is never copied this way.
+    keep_fields: Option<unsafe extern "C" fn(*mut Object)>,
     show: unsafe extern "C" fn(*const Object) -> *mut Text,
     /// For two objects of this kind.
     equal: unsafe extern "C" fn(*const Object, *const Object) -> bool,
+    hash: unsafe extern "C" fn(*const Object) -> u64,
     size: usize,
     /// The number of the type, which is the same for all variants of an enum.
     id: i64,
+    /// For a collection, the types of its elements, or of its keys and values.
+    first: *const collections::Type,
+    second: *const collections::Type,
 }
 
 fn object_layout(size: usize) -> Layout {
-    Layout::from_size_align(size, align_of::<Object>()).expect("the object is too large")
+    // Enough for the widest fields.
+    Layout::from_size_align(size, 16).expect("the object is too large")
 }
 
 /// The fields have no values yet.
@@ -184,6 +199,25 @@ pub unsafe extern "C" fn invar_drop_object(object: *mut Object) {
             dealloc(next.cast(), object_layout(kind.size));
         }
         IS_FREEING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The same object, or a copy if somebody else holds it too. Takes it over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_unique_object(object: *mut Object) -> *mut Object {
+    unsafe {
+        if (*object).counter == 1 {
+            return object;
+        }
+        let kind = (*object).kind;
+        let new = invar_make_object(kind);
+        new.cast::<u8>().copy_from_nonoverlapping(object.cast(), kind.size);
+        (*new).counter = 1;
+        if let Some(keep_fields) = kind.keep_fields {
+            keep_fields(new);
+        }
+        invar_drop_object(object);
+        new
     }
 }
 

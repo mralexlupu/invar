@@ -383,6 +383,9 @@ impl Checker<'_> {
 
     pub(super) fn uses_local(&mut self, index: usize, span: Span) {
         let local = &mut self.body.locals[index];
+        if self.body.borders.iter().any(|b| index < b.size) {
+            self.shared.insert(local.span);
+        }
         for border in self.body.borders.iter_mut().filter(|b| index < b.size) {
             if border.is_task {
                 local.sent.get_or_insert(span);
@@ -401,6 +404,9 @@ impl Checker<'_> {
 
     pub(super) fn changes_local(&mut self, index: usize, span: Span) {
         let name = &self.body.locals[index].name;
+        if self.body.borders.iter().any(|b| index < b.size) {
+            self.shared.insert(self.body.locals[index].span);
+        }
         for border in self.body.borders.iter_mut().filter(|b| index < b.size) {
             border.changes.get_or_insert_with(|| name.clone());
         }

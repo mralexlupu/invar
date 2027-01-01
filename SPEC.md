@@ -574,8 +574,10 @@ A single file outside a package needs no declaration.
 - `invar build --native app.invar` makes machine code instead, with LLVM. It works on Linux and needs `clang`. The executable
   has no interpreter, and of the source only the lines that its messages show.
   - So far it covers whole numbers, `Float`, `Bool`, `Char`, `String`, `data`, enums, distinct types, optionals, errors,
-    constants, functions without type parameters, `if`, `match`, `while`, `for` over a range, `print`, `fs.read_text` and
-    `fs.write_text`.
+    lists, maps, sets, tuples, ranges, closures, constants, functions without type parameters, `if`, `match`, `while`, `for`,
+    `print`, `env.args`, `fs.read_text` and `fs.write_text`.
+  - It does not find circles of references yet. A closure that uses the variable which holds it is such a circle, and stays in
+    memory until the program ends.
   - Anything else that the program uses is an error while building. What is compiled does the same as in the interpreter,
     including the messages of bugs.
 - macOS is not supported yet, because every change to an executable there needs a new signature.

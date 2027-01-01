@@ -1,7 +1,7 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, text, `data`, enums, optionals, errors, constants, functions, conditions, loops and a little of the
-//! library. Anything else is refused with a message, and never compiled into something that behaves differently from the
+//! It covers numbers, text, `data`, enums, optionals, errors, lists, maps, sets, closures, constants, functions, conditions,
+//! loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
 //! Variables are places on the stack; LLVM turns them into registers. Every text or object that an expression gives
@@ -9,8 +9,13 @@
 //!
 //! - A value of `data` or an enum is an object. It starts with a counter and a pointer to its kind, which knows the type.
 //!   So an error that can have one of several types looks the same as an error of one type.
+//! - Collections, tuples and functions are objects too. What an element of a collection is, a `Type` tells the runtime.
+//! - A variable that a closure uses is not on the stack but in an object, a box, which both hold. Constants are copied.
 //! - `T?` is a pointer that can be null, or else a pair: whether there is a value, and the value.
 //! - A function that can fail returns a pair: the error, which is null if all went well, and the result.
+
+mod collections;
+mod functions;
 
 use crate::ast::*;
 use crate::check::{Global, ParamInfo, Program, Target, TypeKindInfo, library};
@@ -33,7 +38,47 @@ declare void @invar_print(ptr, ptr)
 declare void @invar_keep(ptr)
 declare void @invar_drop(ptr)
 declare void @invar_fail(ptr, ptr) noreturn cold
+declare void @invar_crash_numbers(ptr, i64, i64) noreturn cold
 declare ptr @invar_make_object(ptr)
+declare ptr @invar_unique_object(ptr)
+declare ptr @invar_make_list(ptr, i64)
+declare ptr @invar_unique_list(ptr)
+declare void @invar_list_push(ptr, ptr)
+declare ptr @invar_joined(ptr, ptr)
+declare ptr @invar_part(ptr, i64, i64)
+declare ptr @invar_reverse(ptr)
+declare ptr @invar_remove_at(ptr, i64)
+declare zeroext i1 @invar_list_contains(ptr, ptr)
+declare ptr @invar_sorted(ptr, ptr)
+declare ptr @invar_join_list(ptr, ptr)
+declare void @invar_list_free(ptr)
+declare ptr @invar_list_show(ptr)
+declare zeroext i1 @invar_list_equal(ptr, ptr)
+declare i64 @invar_list_hash(ptr)
+declare ptr @invar_split(ptr, ptr, ptr)
+declare ptr @invar_split_whitespace(ptr, ptr)
+declare ptr @invar_lines(ptr, ptr)
+declare ptr @invar_args(ptr)
+declare ptr @invar_make_map(ptr)
+declare ptr @invar_unique_map(ptr)
+declare void @invar_map_set(ptr, ptr, ptr)
+declare ptr @invar_map_find(ptr, ptr)
+declare i64 @invar_map_length(ptr)
+declare ptr @invar_map_remove(ptr, ptr)
+declare ptr @invar_keys(ptr, ptr)
+declare ptr @invar_values(ptr, ptr)
+declare ptr @invar_to_set(ptr, ptr)
+declare ptr @invar_set_union(ptr, ptr)
+declare ptr @invar_set_filter(ptr, ptr, i1 zeroext)
+declare zeroext i1 @invar_is_subset(ptr, ptr)
+declare void @invar_map_free(ptr)
+declare ptr @invar_map_show(ptr)
+declare zeroext i1 @invar_map_equal(ptr, ptr)
+declare i64 @invar_map_hash(ptr)
+declare i64 @invar_mix(i64, i64)
+declare i64 @invar_hash_text(ptr)
+declare i64 @invar_hash_object(ptr)
+declare i32 @invar_compare_float(double, double)
 declare void @invar_drop_object(ptr)
 declare ptr @invar_show_object(ptr)
 declare zeroext i1 @invar_same_object(ptr, ptr)
@@ -83,10 +128,13 @@ impl Val {
     }
 }
 
+#[derive(Clone)]
 struct Local {
     name: String,
     ty: Ty,
     place: String,
+    /// The object that the place is in, if a closure shares it.
+    shared: Option<String>,
 }
 
 /// A reference that the running code has to drop.
@@ -97,6 +145,8 @@ struct Held {
     in_place: bool,
     /// The function that drops it.
     drop: &'static str,
+    /// Not a reference, but an element of a `for var` that goes back into its list: its place in `returns`.
+    back: Option<usize>,
 }
 
 /// Where a `try` or `catch` takes the errors of the calls in it.
@@ -141,7 +191,7 @@ struct Loop {
 
 /// The function that is being written.
 #[derive(Default)]
-struct Body_ {
+struct Body_<'a> {
     /// The stack places, which all belong at the start.
     places: String,
     code: String,
@@ -150,8 +200,9 @@ struct Body_ {
     loops: Vec<Loop>,
     handlers: Vec<Handler>,
     chains: Vec<Chain>,
-    /// The type of `self`, and where it is.
-    this: Option<(Ty, String)>,
+    returns: Vec<collections::Return<'a>>,
+    /// For a closure, what it uses from around it.
+    captured: Option<Vec<functions::Capture>>,
     result: Option<Ty>,
     outcome: Outcome,
     /// The code so far has left, so what follows cannot run and is not written.
@@ -167,6 +218,14 @@ enum Job {
     Computed(usize, usize),
     /// The functions of a kind of object: a type and its variant.
     Kind(usize, usize),
+    /// What the runtime has to know about the elements of a collection.
+    Type(Ty, String),
+    /// As `Kind`, for a collection or tuple.
+    Shape(Ty, String),
+    /// A closure object for a declared function.
+    Wrapper(usize),
+    /// The kind of a box or closure: what it holds, and the text of a closure.
+    Holder(String, Vec<Ty>, Option<String>),
 }
 
 /// What a call can give a value for.
@@ -192,7 +251,13 @@ struct Writer<'a> {
     headers: HashMap<(usize, usize), &'a [Param]>,
     /// The type of each constant that was asked for.
     constants: HashMap<usize, Ty>,
-    body: Body_,
+    /// The number of each type in the names of its `Type` and its kind.
+    numbers: HashMap<Ty, usize>,
+    /// Names that are being declared can change.
+    variable: bool,
+    body: Body_<'a>,
+    /// The code around the closure that is being written, from the outside in.
+    outer: Vec<Body_<'a>>,
     count: usize,
 }
 
@@ -222,7 +287,10 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         wanted: HashSet::new(),
         headers: HashMap::new(),
         constants: HashMap::new(),
+        numbers: HashMap::new(),
+        variable: false,
         body: Body_::default(),
+        outer: Vec::new(),
         count: 0,
     };
     for item in sources.modules.iter().flat_map(|m| &m.file.items) {
@@ -249,6 +317,10 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
             Job::Constant(id) => writer.constant(id)?,
             Job::Computed(attached, i) => writer.computed(attached, i)?,
             Job::Kind(id, variant) => writer.kind(id, variant)?,
+            Job::Type(ty, name) => writer.element_type(&ty, &name)?,
+            Job::Shape(ty, name) => writer.shape(&ty, &name)?,
+            Job::Wrapper(id) => writer.wrapper(id)?,
+            Job::Holder(name, types, text) => writer.holder(&name, &types, text.as_deref())?,
         }
     }
     Ok(format!(
@@ -284,6 +356,29 @@ impl<'a> Writer<'a> {
             Ty::Char => "i32",
             Ty::Str | Ty::Errors(_) => "ptr",
             Ty::Void => "void",
+            // Only closures hold these: the address of their code.
+            Ty::Pointer => "ptr",
+            Ty::Range => "{ i128, i128, i128 }",
+            Ty::List(a) | Ty::Set(a) => {
+                self.machine_type(&a).filter(|a| a != "void")?;
+                "ptr"
+            }
+            Ty::Map(a, b) | Ty::Entry(a, b) => {
+                self.machine_type(&a)?;
+                self.machine_type(&b)?;
+                "ptr"
+            }
+            Ty::Tuple(parts) => {
+                parts.iter().map(|part| self.machine_type(part)).collect::<Option<Vec<_>>>()?;
+                "ptr"
+            }
+            Ty::Func { params, result, .. } => {
+                params.iter().map(|part| self.machine_type(part)).collect::<Option<Vec<_>>>()?;
+                if *result != Ty::Never {
+                    self.machine_type(&result)?;
+                }
+                "ptr"
+            }
             Ty::Named(id) => match self.program.types[id] {
                 crate::check::TypeInfo { kind: TypeKindInfo::Data(_) | TypeKindInfo::Enum(_), foreign: None, .. } => "ptr",
                 _ => return None,
@@ -307,7 +402,7 @@ impl<'a> Writer<'a> {
         match self.bare(ty) {
             Ty::Str => Some("invar_drop"),
             Ty::Optional(inner) => self.dropper(&inner),
-            Ty::Errors(_) | Ty::Named(_) => Some("invar_drop_object"),
+            Ty::Errors(_) | Ty::Named(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } => Some("invar_drop_object"),
             _ => None,
         }
     }
@@ -320,11 +415,15 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// How LLVM writes an object with its fields.
-    fn object_type(&self, id: usize, variant: usize, span: Span) -> Made<String> {
+    fn field_types(&self, id: usize, variant: usize) -> Vec<Ty> {
+        self.fields(id, variant).iter().map(|f| f.ty.clone()).collect()
+    }
+
+    /// How LLVM writes an object with fields of these types.
+    fn object_type(&self, types: &[Ty], span: Span) -> Made<String> {
         let mut out = "{ i64, ptr".to_string();
-        for field in self.fields(id, variant) {
-            let _ = write!(out, ", {}", self.known(&field.ty, span)?);
+        for ty in types {
+            let _ = write!(out, ", {}", self.known(ty, span)?);
         }
         Ok(out + " }")
     }
@@ -344,83 +443,126 @@ impl<'a> Writer<'a> {
         if values.is_empty() {
             return Ok(Val::new(ty, format!("{kind}.only")));
         }
-        let layout = self.object_type(id, variant, span)?;
+        let code = self.object_of(&kind, values, span)?;
+        Ok(Val::new(ty, code))
+    }
+
+    fn object_of(&mut self, kind: &str, values: &[Val], span: Span) -> Made<String> {
+        let types: Vec<Ty> = values.iter().map(|v| v.ty.clone()).collect();
+        let layout = self.object_type(&types, span)?;
         let object = self.value(format!("call ptr @invar_make_object(ptr {kind})"));
         for (i, value) in values.iter().enumerate() {
             let place = self.value(format!("getelementptr {layout}, ptr {object}, i64 0, i32 {}", i + 2));
             let ty = self.known(&value.ty, span)?;
             self.line(format!("store {ty} {}, ptr {place}", value.code));
         }
-        Ok(Val::new(ty, object))
+        Ok(object)
     }
 
     /// Reads a field, without a reference of its own.
-    fn field(&mut self, object: &str, id: usize, variant: usize, i: usize, span: Span) -> Made {
-        let layout = self.object_type(id, variant, span)?;
-        let ty = self.fields(id, variant)[i].ty.clone();
-        let place = self.value(format!("getelementptr {layout}, ptr {object}, i64 0, i32 {}", i + 2));
-        let code = self.value(format!("load {}, ptr {place}", self.known(&ty, span)?));
-        Ok(Val::new(ty, code))
+    fn field(&mut self, object: &str, types: &[Ty], i: usize, span: Span) -> Made {
+        let place = self.field_place(object, types, i, span)?;
+        let code = self.value(format!("load {}, ptr {place}", self.known(&types[i], span)?));
+        Ok(Val::new(types[i].clone(), code))
     }
 
-    /// Writes what the runtime has to know about a kind of object.
+    fn field_place(&mut self, object: &str, types: &[Ty], i: usize, span: Span) -> Made<String> {
+        let layout = self.object_type(types, span)?;
+        Ok(self.value(format!("getelementptr {layout}, ptr {object}, i64 0, i32 {}", i + 2)))
+    }
+
+    /// Writes what the runtime has to know about a `data` type or a variant.
     fn kind(&mut self, id: usize, variant: usize) -> Made<()> {
-        let span = Span::default();
-        let (name, layout, fields) = (format!("@k{id}.{variant}"), self.object_type(id, variant, span)?, self.fields(id, variant));
-        let size = format!("ptrtoint (ptr getelementptr ({layout}, ptr null, i32 1) to i64)");
-        let _ = writeln!(self.globals, "{name} = internal constant {{ ptr, ptr, ptr, i64, i64 }} {{ ptr {name}.drop, ptr {name}.show, ptr {name}.equal, i64 {size}, i64 {id} }}");
-        if fields.is_empty() {
-            let _ = writeln!(self.globals, "{name}.only = internal constant {{ i64, ptr }} {{ i64 -1, ptr {name} }}");
-        }
-
-        for i in 0..fields.len() {
-            if self.dropper(&fields[i].ty).is_some() {
-                let value = self.field("%a", id, variant, i, span)?;
-                self.drop_value(&value);
-            }
-        }
-        self.line("ret void");
-        self.body.ended = true;
-        self.finish(&format!("void {name}.drop(ptr %a)"));
-
-        let info = &self.program.types[id];
+        let (name, fields, info) = (format!("@k{id}.{variant}"), self.fields(id, variant), &self.program.types[id]);
         let (title, named) = match &info.kind {
             TypeKindInfo::Enum(all) => (&all[variant].0, false),
             _ => (&info.name, true),
         };
+        if fields.is_empty() {
+            let _ = writeln!(self.globals, "{name}.only = internal constant {{ i64, ptr }} {{ i64 -1, ptr {name} }}");
+            return self.write_kind(&name, &[], &[], title, id as i64);
+        }
+        let before: Vec<String> = fields.iter().enumerate().map(|(i, field)| {
+            let start = if i == 0 { format!("{title}(") } else { ", ".into() };
+            if named { format!("{start}{}: ", field.name) } else { start }
+        }).collect();
+        let types = self.field_types(id, variant);
+        self.write_kind(&name, &types, &before, ")", id as i64)
+    }
+
+    /// Writes the functions of a kind of object with these fields. `before` is what the text of each field follows, and `end`
+    /// what follows them all.
+    fn write_kind(&mut self, name: &str, types: &[Ty], before: &[String], end: &str, id: i64) -> Made<()> {
+        let span = Span::default();
+        self.write_counting(name, types)?;
+
         let mut parts = Vec::new();
-        for (i, field) in fields.iter().enumerate() {
-            let before = match (i, named) {
-                (0, false) => format!("{title}("),
-                (0, true) => format!("{title}({}: ", field.name),
-                (_, false) => ", ".into(),
-                (_, true) => format!(", {}: ", field.name),
-            };
-            parts.push(Val::new(Ty::Str, self.text(&before)));
-            let value = self.field("%a", id, variant, i, span)?;
+        for (i, before) in before.iter().enumerate() {
+            parts.push(Val::new(Ty::Str, self.text(before)));
+            let value = self.field("%a", types, i, span)?;
             self.keep(&value);
             parts.push(self.show(value, true, span)?);
         }
-        parts.push(Val::new(Ty::Str, self.text(if fields.is_empty() { title } else { ")" })));
+        parts.push(Val::new(Ty::Str, self.text(end)));
         let text = self.join_text(&parts);
-        self.line(format!("ret ptr {text}"));
-        self.body.ended = true;
+        self.end_with(&format!("ret ptr {text}"));
         self.finish(&format!("ptr {name}.show(ptr %a)"));
 
         let differ = self.fresh("differ");
-        for i in 0..fields.len() {
-            let (a, b) = (self.field("%a", id, variant, i, span)?, self.field("%b", id, variant, i, span)?);
+        for i in 0..types.len() {
+            let (a, b) = (self.field("%a", types, i, span)?, self.field("%b", types, i, span)?);
             let same = self.equal(&a, &b, span)?;
             let next = self.fresh("same");
             self.split(&same, &next, &differ);
             self.label_after_jump(&next);
         }
-        self.line("ret i1 true");
-        self.label_after_jump(&differ);
-        self.line("ret i1 false");
-        self.body.ended = true;
+        self.end_with("ret i1 true");
+        self.label(&differ);
+        self.end_with("ret i1 false");
         self.finish(&format!("zeroext i1 {name}.equal(ptr %a, ptr %b)"));
+
+        // The variants of an enum start differently.
+        let mut hash = self.value(format!("ptrtoint ptr {name} to i64"));
+        for i in 0..types.len() {
+            let value = self.field("%a", types, i, span)?;
+            let part = self.hash(&value, span)?;
+            hash = self.value(format!("call i64 @invar_mix(i64 {hash}, i64 {part})"));
+        }
+        self.end_with(&format!("ret i64 {hash}"));
+        self.finish(&format!("i64 {name}.hash(ptr %a)"));
+
+        let size = self.size_of(&self.object_type(types, span)?);
+        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &format!("{name}.show"), &format!("{name}.equal"), &format!("{name}.hash")], &size, id, ["null", "null"]);
         Ok(())
+    }
+
+    /// Writes what drops the fields of an object, and what counts one more reference for each.
+    fn write_counting(&mut self, name: &str, types: &[Ty]) -> Made<()> {
+        for keeps in [false, true] {
+            for (i, ty) in types.iter().enumerate() {
+                if self.dropper(ty).is_some() {
+                    let value = self.field("%a", types, i, Span::default())?;
+                    if keeps { self.keep(&value) } else { self.drop_value(&value) }
+                }
+            }
+            self.end_with("ret void");
+            self.finish(&format!("void {name}.{}(ptr %a)", if keeps { "keep" } else { "drop" }));
+        }
+        Ok(())
+    }
+
+    fn size_of(&self, ty: &str) -> String {
+        format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)")
+    }
+
+    /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash.
+    fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, parts: [&str; 2]) {
+        let functions = functions.map(|f| format!("ptr {f}")).join(", ");
+        let _ = writeln!(
+            self.globals,
+            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr }} {{ {functions}, i64 {size}, i64 {id}, ptr {}, ptr {} }}",
+            parts[0], parts[1]
+        );
     }
 
     // ------------------------------------------------------------ Optionals
@@ -467,6 +609,18 @@ impl<'a> Writer<'a> {
                 let inner = self.known(inner, span)?;
                 Ok(Val::new(to.clone(), self.value(format!("insertvalue {ty} {{ i1 true, {inner} undef }}, {inner} {}, 1", value.code))))
             }
+            (Ty::Tuple(from), Ty::Tuple(wanted)) => {
+                let mut parts = Vec::new();
+                for (i, wanted) in wanted.iter().enumerate() {
+                    let part = self.field(&value.code, from, i, span)?;
+                    self.keep(&part);
+                    parts.push(self.convert(part, wanted, span)?);
+                }
+                self.drop_value(&value);
+                self.tuple(to.clone(), &parts, span)
+            }
+            (Ty::Func { result: a, .. }, Ty::Func { result: b, .. }) if a == b || (**a == Ty::Never && **b == Ty::Void) => Ok(Val::new(to.clone(), value.code)),
+            (Ty::Func { .. }, Ty::Func { .. }) => self.adapt(value, to, span),
             _ => refuse(span, "this conversion"),
         }
     }
@@ -489,6 +643,12 @@ impl<'a> Writer<'a> {
         let name = self.fresh("%v");
         self.line(format!("{name} = {}", text.as_ref()));
         name
+    }
+
+    /// Writes the last line of a function or of a branch of it.
+    fn end_with(&mut self, text: &str) {
+        self.line(text);
+        self.body.ended = true;
     }
 
     fn use_label(&mut self, label: &str) {
@@ -569,6 +729,17 @@ impl<'a> Writer<'a> {
         self.label_after_jump(&good);
     }
 
+    /// As `crash_if`, for a message with numbers where it has `\u{1}` and `\u{2}`.
+    fn crash_with(&mut self, condition: &str, span: Span, message: &str, a: &str, b: &str) {
+        let (bad, good) = (self.fresh("bad"), self.fresh("good"));
+        let message = self.message(span, message);
+        self.split(condition, &bad, &good);
+        self.label_after_jump(&bad);
+        self.line(format!("call void @invar_crash_numbers(ptr {message}, i64 {a}, i64 {b})"));
+        self.end_with("unreachable");
+        self.label_after_jump(&good);
+    }
+
     /// As `label`, where the code before it has always left.
     fn label_after_jump(&mut self, label: &str) {
         self.body.ended = true;
@@ -579,7 +750,7 @@ impl<'a> Writer<'a> {
 
     fn hold(&mut self, value: &Val) {
         if let Some(drop) = self.dropper(&value.ty) {
-            self.body.held.push(Held { code: value.code.clone(), in_place: false, drop });
+            self.body.held.push(Held { code: value.code.clone(), in_place: false, drop, back: None });
         }
     }
 
@@ -603,24 +774,29 @@ impl<'a> Writer<'a> {
     }
 
     /// Drops what came to be held after the first `size`, but remembers it for the other ways out.
-    fn leave(&mut self, size: usize) {
-        for Held { code, in_place, drop } in self.body.held[size..].to_vec().into_iter().rev() {
+    fn leave(&mut self, size: usize) -> Made<()> {
+        for Held { code, in_place, drop, back } in self.body.held[size..].to_vec().into_iter().rev() {
+            if let Some(back) = back {
+                self.put_back(back)?;
+                continue;
+            }
             let code = if in_place { self.value(format!("load ptr, ptr {code}")) } else { code };
             self.line(format!("call void @{drop}(ptr {code})"));
         }
+        Ok(())
     }
 
     /// Runs `work` with names of its own, and drops what they hold.
     fn scoped<T>(&mut self, work: impl FnOnce(&mut Self) -> Made<T>) -> Made<T> {
         let (locals, held) = (self.body.locals.len(), self.body.held.len());
         let result = work(self)?;
-        self.leave(held);
+        self.leave(held)?;
         self.body.locals.truncate(locals);
         self.body.held.truncate(held);
         Ok(result)
     }
 
-    /// Makes a variable, which takes over the reference.
+    /// Makes a name, which takes over the reference. `span` is where it is declared.
     fn bind(&mut self, name: &str, value: &Val, span: Span) -> Made<()> {
         if value.ty == Ty::Never {
             return Ok(());
@@ -629,21 +805,33 @@ impl<'a> Writer<'a> {
         if ty == "void" {
             return refuse(span, "a name for nothing");
         }
-        let place = self.place(&ty);
-        self.line(format!("store {ty} {}, ptr {place}", value.code));
-        self.hold_place(&value.ty, &place);
-        self.body.locals.push(Local { name: name.into(), ty: value.ty.clone(), place });
+        let (place, shared) = if self.variable && self.program.shared.contains(&span) {
+            let kind = self.box_name(&value.ty);
+            let object = self.object_of(&kind, std::slice::from_ref(value), span)?;
+            self.body.held.push(Held { code: object.clone(), in_place: false, drop: "invar_drop_object", back: None });
+            (self.field_place(&object, std::slice::from_ref(&value.ty), 0, span)?, Some(object))
+        } else {
+            let place = self.place(&ty);
+            self.line(format!("store {ty} {}, ptr {place}", value.code));
+            self.hold_place(&value.ty, &place);
+            (place, None)
+        };
+        self.body.locals.push(Local { name: name.into(), ty: value.ty.clone(), place, shared });
         Ok(())
+    }
+
+    /// As `bind`, for a name that can change.
+    fn bind_variable(&mut self, name: &str, value: &Val, span: Span) -> Made<()> {
+        let outer = std::mem::replace(&mut self.variable, true);
+        let result = self.bind(name, value, span);
+        self.variable = outer;
+        result
     }
 
     fn hold_place(&mut self, ty: &Ty, place: &str) {
         if let Some(drop) = self.dropper(ty) {
-            self.body.held.push(Held { code: place.into(), in_place: true, drop });
+            self.body.held.push(Held { code: place.into(), in_place: true, drop, back: None });
         }
-    }
-
-    fn local(&self, name: &str) -> Option<(Ty, String)> {
-        self.body.locals.iter().rev().find(|l| l.name == name).map(|l| (l.ty.clone(), l.place.clone()))
     }
 
     fn load(&mut self, ty: Ty, place: &str, span: Span) -> Made {
@@ -691,10 +879,7 @@ impl<'a> Writer<'a> {
     /// Writes the parameter for `self`, which takes over the reference.
     fn take_self(&mut self, ty: &Ty, span: Span) -> Made<String> {
         let written = self.known(ty, span)?;
-        let place = self.place(&written);
-        self.line(format!("store {written} %self, ptr {place}"));
-        self.hold_place(ty, &place);
-        self.body.this = Some((ty.clone(), place));
+        self.bind("self", &Val::new(ty.clone(), "%self"), span)?;
         Ok(format!("{written} %self"))
     }
 
@@ -726,11 +911,11 @@ impl<'a> Writer<'a> {
         let fails = self.body.outcome == Outcome::Returned;
         if matches!(result, Ty::Void | Ty::Never) {
             self.drop_value(&value);
-            self.leave(0);
+            self.leave(0)?;
             self.line(if fails { "ret ptr null" } else { "ret void" });
         } else {
             let value = self.convert(value, &result, span)?;
-            self.leave(0);
+            self.leave(0)?;
             let ty = self.known(&result, span)?;
             if fails {
                 let both = self.value(format!("insertvalue {{ ptr, {ty} }} {{ ptr null, {ty} undef }}, {ty} {}, 1", value.code));
@@ -755,7 +940,7 @@ impl<'a> Writer<'a> {
                 self.line("unreachable");
             }
             Outcome::Returned => {
-                self.leave(0);
+                self.leave(0)?;
                 let result = self.body.result.clone().unwrap_or(Ty::Void);
                 let ty = self.result_type(&result, true, span)?;
                 if ty == "ptr" {
@@ -774,7 +959,7 @@ impl<'a> Writer<'a> {
     fn raise(&mut self, error: &str, span: Span) -> Made<()> {
         let Some(Handler { label, place, held }) = self.body.handlers.last() else { return refuse(span, "an error here") };
         let (label, place, held) = (label.clone(), place.clone(), *held);
-        self.leave(held);
+        self.leave(held)?;
         self.line(format!("store ptr {error}, ptr {place}"));
         self.jump(&label);
         Ok(())
@@ -849,8 +1034,19 @@ impl<'a> Writer<'a> {
     fn stmt(&mut self, stmt: &'a Stmt) -> Made<()> {
         match &stmt.kind {
             StmtKind::Expr(value) => self.run(value),
-            StmtKind::Declare { ty, names, value, .. } => {
-                let [name] = names.as_slice() else { return refuse(stmt.span, "a declaration of several names") };
+            StmtKind::Declare { names, value: Some(value), constant, .. } if names.len() > 1 => {
+                let tuple = self.expr(value)?;
+                let Ty::Tuple(types) = &tuple.ty else { return if tuple.ty == Ty::Never { Ok(()) } else { refuse(stmt.span, "this declaration") } };
+                for (i, name) in names.iter().enumerate() {
+                    let part = self.field(&tuple.code, types, i, name.span)?;
+                    self.keep(&part);
+                    if *constant { self.bind(&name.text, &part, name.span)? } else { self.bind_variable(&name.text, &part, name.span)? }
+                }
+                self.drop_value(&tuple);
+                Ok(())
+            }
+            StmtKind::Declare { ty, names, value, constant } => {
+                let [name] = names.as_slice() else { return refuse(stmt.span, "this declaration") };
                 let declared = ty.as_ref().and_then(|ty| self.program.notes.get(&ty.span));
                 let value = match (value, declared) {
                     (Some(value), None) => self.expr(value)?,
@@ -860,6 +1056,7 @@ impl<'a> Writer<'a> {
                         self.convert(value, ty, span)?
                     }
                     (None, Some(Ty::Optional(_))) => self.none(declared.unwrap_or(&Ty::Unknown), stmt.span)?,
+                    (None, Some(ty @ (Ty::List(_) | Ty::Set(_) | Ty::Map(..)))) => self.empty(ty, stmt.span)?,
                     (None, Some(ty)) => {
                         let code = match ty {
                             Ty::Str => self.text(""),
@@ -873,7 +1070,7 @@ impl<'a> Writer<'a> {
                 if let Some(ty) = declared {
                     self.known(ty, stmt.span)?;
                 }
-                self.bind(&name.text, &value, name.span)
+                if *constant { self.bind(&name.text, &value, name.span) } else { self.bind_variable(&name.text, &value, name.span) }
             }
             StmtKind::Assign { place, op, value } => self.assign(place, *op, value, stmt.span),
             StmtKind::While { name, condition, body } => {
@@ -888,8 +1085,10 @@ impl<'a> Writer<'a> {
                 self.label_after_jump(&end);
                 Ok(())
             }
-            StmtKind::For { variable: false, pattern, items, body } => self.for_range(pattern, items, body),
-            StmtKind::For { .. } => refuse(stmt.span, "`for var`"),
+            StmtKind::For { variable, pattern, items, body } => match &items.kind {
+                ExprKind::Range { .. } => self.for_range(pattern, items, body),
+                _ => self.for_each(*variable, pattern, items, body),
+            },
             StmtKind::Use { .. } => refuse(stmt.span, "`use`"),
             StmtKind::Defer(_) => refuse(stmt.span, "`defer`"),
             StmtKind::Assert { .. } => refuse(stmt.span, "`assert`"),
@@ -961,40 +1160,6 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn assign(&mut self, place: &'a Expr, op: AssignOp, value: &'a Expr, span: Span) -> Made<()> {
-        let ExprKind::Name(name) = &place.kind else { return refuse(place.span, "a change to a part of a value") };
-        let new = self.expr(value)?;
-        if name == "_" {
-            self.drop_value(&new);
-            return Ok(());
-        }
-        let Some((ty, place)) = self.local(name) else { return refuse(span, "this assignment") };
-        if new.ty == Ty::Never {
-            return Ok(());
-        }
-        let written = self.known(&ty, span)?;
-        let old = self.value(format!("load {written}, ptr {place}"));
-        let old = Val::new(ty.clone(), old);
-        let op = match op {
-            AssignOp::Set => None,
-            AssignOp::Add => Some(BinaryOp::Add),
-            AssignOp::Sub => Some(BinaryOp::Sub),
-            AssignOp::Mul => Some(BinaryOp::Mul),
-            AssignOp::Div => Some(BinaryOp::Div),
-        };
-        let new = match op {
-            None => new,
-            Some(op) => {
-                let old = self.unwrap(&old, span)?;
-                self.arithmetic(op, &old, &new, span)?
-            }
-        };
-        let new = self.convert(new, &ty, span)?;
-        self.line(format!("store {written} {}, ptr {place}", new.code));
-        self.drop_value(&old);
-        Ok(())
-    }
-
     // ------------------------------------------------------------ Expressions
 
     /// Runs code whose value nobody needs. Its branches may give values of different types.
@@ -1023,9 +1188,10 @@ impl<'a> Writer<'a> {
             ExprKind::Str(parts) => self.string(parts)?,
             ExprKind::Name(name) => {
                 let value = match (self.local(name), self.program.globals.get(&span)) {
+                    (_, Some(Global::Function(id))) => self.function_value(*id, span)?,
                     (_, Some(Global::Constant(id))) => self.read_constant(*id, name, span)?,
                     (Some((ty, place)), None) => self.load(ty, &place, span)?,
-                    (None, None) if self.body.this.is_some() => {
+                    (None, None) if self.local("self").is_some() => {
                         let this = self.this(span)?;
                         self.part(this, name, span)?
                     }
@@ -1095,11 +1261,11 @@ impl<'a> Writer<'a> {
             ExprKind::Break | ExprKind::Continue => {
                 let Some(Loop { next, end, held }) = self.body.loops.last() else { return refuse(span, "this") };
                 let (to, held) = (if expr.kind == ExprKind::Break { end.clone() } else { next.clone() }, *held);
-                self.leave(held);
+                self.leave(held)?;
                 self.jump(&to);
                 Val::never()
             }
-            ExprKind::Call { .. } | ExprKind::Member { .. } => self.chain(expr)?,
+            ExprKind::Call { .. } | ExprKind::Member { .. } | ExprKind::Index { .. } => self.chain(expr)?,
             ExprKind::None => Val::new(Ty::None, ""),
             ExprKind::SelfValue => self.this(span)?,
             ExprKind::Variant(name) => self.variant(span, name, &[])?,
@@ -1122,19 +1288,26 @@ impl<'a> Writer<'a> {
                 Val::never()
             }
             ExprKind::With { object, fields } => self.with(object, fields, span)?,
-            ExprKind::List(_) => return refuse(span, "a list or set"),
-            ExprKind::Map(_) => return refuse(span, "a map"),
-            ExprKind::Tuple(_) => return refuse(span, "a tuple"),
-            ExprKind::Index { .. } => return refuse(span, "`[ ]` after a value"),
-            ExprKind::Range { .. } => return refuse(span, "a range outside `for`"),
-            ExprKind::Closure { .. } => return refuse(span, "a closure"),
+            ExprKind::List(items) => self.list(items, span)?,
+            ExprKind::Map(entries) => self.map(entries, span)?,
+            ExprKind::Tuple(parts) => {
+                let Some(ty @ Ty::Tuple(types)) = self.program.values.get(&span).map(Ty::present) else { return refuse(span, "this tuple") };
+                let pairs: Vec<_> = parts.iter().zip(types.iter().cloned().map(Some)).collect();
+                match self.all(&pairs)? {
+                    Some(values) => self.tuple(ty.clone(), &values, span)?,
+                    None => Val::never(),
+                }
+            }
+            ExprKind::Range { start: Some(start), end: Some(end), inclusive } => self.range(start, end, *inclusive)?,
+            ExprKind::Range { .. } => return refuse(span, "a range without an end"),
+            ExprKind::Closure { params, body, .. } => self.closure(params, body, span)?,
             ExprKind::Unsafe(_) => return refuse(span, "`unsafe`"),
         };
         Ok(if self.body.ended { Val::never() } else { value })
     }
 
     fn this(&mut self, span: Span) -> Made {
-        match self.body.this.clone() {
+        match self.local("self") {
             Some((ty, place)) => self.load(ty, &place, span),
             None => refuse(span, "`self` here"),
         }
@@ -1159,7 +1332,7 @@ impl<'a> Writer<'a> {
             all.push(match value {
                 Some(value) => value,
                 None => {
-                    let value = self.field(&old.code, id, 0, i, span)?;
+                    let value = self.field(&old.code, &self.field_types(id, 0), i, span)?;
                     self.keep(&value);
                     value
                 }
@@ -1239,7 +1412,8 @@ impl<'a> Writer<'a> {
                 self.drop_value(&value);
                 return Ok(Val::new(Ty::Str, text));
             }
-            Ty::Named(_) | Ty::Errors(_) => {
+            Ty::Range => return Ok(Val::new(Ty::Str, self.text("a range"))),
+            Ty::Named(_) | Ty::Errors(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } => {
                 self.known(&value.ty, span)?;
                 let text = self.value(format!("call ptr @invar_show_object(ptr {})", value.code));
                 self.drop_value(&value);
@@ -1292,6 +1466,16 @@ impl<'a> Writer<'a> {
                 self.value(format!("and i1 {both_or_neither}, {fits}"))
             }
             Ty::Float => self.value(format!("fcmp oeq double {}, {}", a.code, b.code)),
+            Ty::Func { .. } => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
+            Ty::Range => {
+                let mut same = "true".to_string();
+                for i in 0..3 {
+                    let (a, b) = (self.value(format!("extractvalue {written} {}, {i}", a.code)), self.value(format!("extractvalue {written} {}, {i}", b.code)));
+                    let part = self.value(format!("icmp eq i128 {a}, {b}"));
+                    same = self.value(format!("and i1 {same}, {part}"));
+                }
+                same
+            }
             _ if written == "ptr" => {
                 let what = if self.dropper(&ty) == Some("invar_drop") { "text" } else { "object" };
                 self.value(format!("call zeroext i1 @invar_same_{what}(ptr {}, ptr {})", a.code, b.code))
@@ -1339,11 +1523,17 @@ impl<'a> Writer<'a> {
         Ok(Val::new(Ty::Bool, self.value(code)))
     }
 
-    /// `+`, `-` and so on. Results that do not fit stop the program.
+    /// `+`, `-` and so on. Results that do not fit stop the program. Takes over the references of both.
     fn arithmetic(&mut self, op: BinaryOp, a: &Val, b: &Val, span: Span) -> Made {
         use BinaryOp::*;
         if a.ty == Ty::Never || b.ty == Ty::Never {
             return Ok(Val::never());
+        }
+        match (&a.ty, op) {
+            (Ty::List(_), Add) => return Ok(Val::new(a.ty.clone(), self.value(format!("call ptr @invar_joined(ptr {}, ptr {})", a.code, b.code)))),
+            (Ty::Set(_), Add) => return Ok(Val::new(a.ty.clone(), self.value(format!("call ptr @invar_set_union(ptr {}, ptr {})", a.code, b.code)))),
+            (Ty::Set(_), Sub) => return Ok(Val::new(a.ty.clone(), self.value(format!("call ptr @invar_set_filter(ptr {}, ptr {}, i1 zeroext false)", a.code, b.code)))),
+            _ => {}
         }
         let (ty, x, y) = (self.known(&a.ty, span)?, &a.code, &b.code);
         if a.ty == Ty::Float {
@@ -1496,7 +1686,7 @@ impl<'a> Writer<'a> {
                         w.pattern(&arm.pattern, &value, &next, held)?;
                         if let Some(guard) = &arm.guard {
                             let guard = w.expr(guard)?;
-                            w.go_on_if(&guard.code, &next, held);
+                            w.go_on_if(&guard.code, &next, held)?;
                         }
                         if wanted { w.expr(&arm.body) } else { w.run(&arm.body).map(|()| Val::void()) }
                     })?;
@@ -1545,13 +1735,14 @@ impl<'a> Writer<'a> {
     }
 
     /// Drops what came to be held after the first `held` and jumps to `next`, unless the condition is true.
-    fn go_on_if(&mut self, condition: &str, next: &str, held: usize) {
+    fn go_on_if(&mut self, condition: &str, next: &str, held: usize) -> Made<()> {
         let (yes, no) = (self.fresh("fits"), self.fresh("not"));
         self.split(condition, &yes, &no);
         self.label_after_jump(&no);
-        self.leave(held);
+        self.leave(held)?;
         self.jump(next);
         self.label_after_jump(&yes);
+        Ok(())
     }
 
     /// Goes on if the value fits, and otherwise jumps to `next`. Names in the pattern get references of their own.
@@ -1561,10 +1752,10 @@ impl<'a> Writer<'a> {
             let present = self.is_present(value, span)?;
             if matches!(&pattern.kind, PatternKind::Literal(literal) if literal.kind == ExprKind::None) {
                 let absent = self.value(format!("xor i1 {present}, true"));
-                self.go_on_if(&absent, next, held);
+                self.go_on_if(&absent, next, held)?;
                 return Ok(());
             }
-            self.go_on_if(&present, next, held);
+            self.go_on_if(&present, next, held)?;
             let value = self.unwrap(value, span)?;
             return self.pattern(pattern, &value, next, held);
         }
@@ -1594,7 +1785,7 @@ impl<'a> Writer<'a> {
             PatternKind::Data { ty, fields } => {
                 let Some(wanted @ Ty::Named(id)) = self.program.notes.get(&ty.span) else { return refuse(span, "this pattern") };
                 self.has_type(value, wanted, next, held, span)?;
-                self.field_patterns(*id, 0, fields, value, next, held)?;
+                self.field_patterns(&self.field_types(*id, 0), fields, value, next, held)?;
             }
             PatternKind::Variant { name, fields, .. } => {
                 let Ty::Named(id) = value.ty else { return refuse(span, "this pattern") };
@@ -1602,24 +1793,28 @@ impl<'a> Writer<'a> {
                 let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else { return refuse(span, "this pattern") };
                 let (found, wanted) = (self.kind_of(value), self.kind_name(id, variant));
                 let fits = self.value(format!("icmp eq ptr {found}, {wanted}"));
-                self.go_on_if(&fits, next, held);
-                self.field_patterns(id, variant, fields, value, next, held)?;
+                self.go_on_if(&fits, next, held)?;
+                self.field_patterns(&self.field_types(id, variant), fields, value, next, held)?;
             }
-            PatternKind::Tuple(_) | PatternKind::List { .. } => return refuse(span, "this pattern"),
+            PatternKind::Tuple(parts) => {
+                let Ty::Tuple(types) = &value.ty else { return refuse(span, "this pattern") };
+                self.field_patterns(types, parts, value, next, held)?;
+            }
+            PatternKind::List { before, rest, after } => self.list_pattern(before, rest.as_ref(), after, value, next, held, span)?,
         }
         for (op, literal) in tests {
             let literal = self.expr(literal)?;
             let fits = self.compare(op, value, &literal, span)?;
             self.drop_value(&literal);
-            self.go_on_if(&fits.code, next, held);
+            self.go_on_if(&fits.code, next, held)?;
         }
         Ok(())
     }
 
-    fn field_patterns(&mut self, id: usize, variant: usize, patterns: &'a [Pattern], value: &Val, next: &str, held: usize) -> Made<()> {
+    fn field_patterns(&mut self, types: &[Ty], patterns: &'a [Pattern], value: &Val, next: &str, held: usize) -> Made<()> {
         for (i, pattern) in patterns.iter().enumerate() {
             if pattern.kind != PatternKind::Any {
-                let field = self.field(&value.code, id, variant, i, pattern.span)?;
+                let field = self.field(&value.code, types, i, pattern.span)?;
                 self.pattern(pattern, &field, next, held)?;
             }
         }
@@ -1636,10 +1831,10 @@ impl<'a> Writer<'a> {
         let (Ty::Errors(_), Ty::Named(id)) = (&value.ty, wanted) else { return Ok(()) };
         self.known(wanted, span)?;
         let kind = self.kind_of(value);
-        let place = self.value(format!("getelementptr {{ ptr, ptr, ptr, i64, i64 }}, ptr {kind}, i64 0, i32 4"));
+        let place = self.value(format!("getelementptr {{ ptr, ptr, ptr, ptr, ptr, i64, i64 }}, ptr {kind}, i64 0, i32 6"));
         let found = self.value(format!("load i64, ptr {place}"));
         let fits = self.value(format!("icmp eq i64 {found}, {id}"));
-        self.go_on_if(&fits, next, held);
+        self.go_on_if(&fits, next, held)?;
         Ok(())
     }
 
@@ -1678,11 +1873,10 @@ impl<'a> Writer<'a> {
                 }
                 None => None,
             };
-            let locals = std::mem::take(&mut self.body.locals);
-            let owner = std::mem::replace(&mut self.body.this, owner);
+            let owner = owner.map(|(ty, place)| Local { name: "self".into(), ty, place, shared: None });
+            let locals = std::mem::replace(&mut self.body.locals, owner.into_iter().collect());
             let value = self.expr(default);
             self.body.locals = locals;
-            self.body.this = owner;
             let value = value?;
             let value = match &slot.ty {
                 Some(ty) => self.convert(value, ty, default.span)?,
@@ -1760,6 +1954,7 @@ impl<'a> Writer<'a> {
         match &expr.kind {
             ExprKind::Member { object, name, optional } => self.member(object, name, *optional, None, expr.span),
             ExprKind::Call { function, args, .. } => self.call(function, args, expr.span),
+            ExprKind::Index { object, index } => self.index(object, index),
             _ => self.expr(expr),
         }
     }
@@ -1769,7 +1964,10 @@ impl<'a> Writer<'a> {
             ExprKind::Variant(name) => return self.variant(function.span, name, args),
             ExprKind::Member { object, name, optional } => return self.member(object, name, *optional, Some(args), span),
             ExprKind::Name(name) if self.local(name).is_none() => name,
-            _ => return refuse(span, "a call to a function in a variable"),
+            _ => {
+                let function = self.expr(function)?;
+                return self.call_value(function, args, span);
+            }
         };
         match self.program.globals.get(&function.span) {
             Some(Global::Function(id)) => return self.call_declared(*id, None, args, span),
@@ -1777,11 +1975,15 @@ impl<'a> Writer<'a> {
             Some(_) => return refuse(span, "a call to a value"),
             None => {}
         }
-        if self.body.this.is_some() && self.program.targets.contains_key(&function.span) {
+        if self.program.targets.contains_key(&function.span) {
             let this = self.this(span)?;
             return self.call_attached(this, name, function.span, args, span);
         }
         if name != "print" {
+            if self.program.values.contains_key(&function.span) {
+                let function = self.expr(function)?;
+                return self.call_value(function, args, span);
+            }
             return refuse(span, &format!("`{name}`"));
         }
         let Some(args) = self.args(args, &[Slot { name: "text", ty: Some(Ty::Str), default: None }], None, span)? else { return Ok(Val::never()) };
@@ -1813,11 +2015,6 @@ impl<'a> Writer<'a> {
         if !signature.generics.is_empty() {
             return refuse(span, "a generic function");
         }
-        let fails = !signature.fails.is_empty();
-        let result = self.result_type(&signature.result, fails, span)?;
-        if self.wanted.insert(format!("@f{id}")) {
-            self.jobs.push(Job::Function(id));
-        }
         let slots: Vec<Slot> = signature.params.iter().zip(&info.decl.params).map(|(p, written)| Slot { name: &p.name, ty: Some(p.ty.clone()), default: written.default.as_ref() }).collect();
         if let Some(this) = &this {
             self.hold(this);
@@ -1827,37 +2024,38 @@ impl<'a> Writer<'a> {
             self.let_go(this);
         }
         let Some(values) = values else { return Ok(Val::never()) };
+        let values: Vec<Val> = this.into_iter().chain(values).collect();
+        self.call_ready(id, &values, span)
+    }
+
+    /// Calls a function whose arguments, with `self` first, are worked out. It takes over their references.
+    fn call_ready(&mut self, id: usize, values: &[Val], span: Span) -> Made {
+        let Some(signature) = &self.program.functions[id].signature else { return refuse(span, "this function") };
+        if self.wanted.insert(format!("@f{id}")) {
+            self.jobs.push(Job::Function(id));
+        }
         self.guard_stack(span);
         let mut list = Vec::new();
-        for value in this.iter().chain(&values) {
+        for value in values {
             list.push(format!("{} {}", self.known(&value.ty, span)?, value.code));
         }
-        let call = format!("call {result} @f{id}({})", list.join(", "));
-        let nothing = matches!(signature.result, Ty::Void | Ty::Never);
-        let mut code = String::new();
-        if nothing && !fails {
-            self.line(call);
-        } else {
-            code = self.value(call);
-        }
+        let fails = !signature.fails.is_empty();
+        let written = self.result_type(&signature.result, fails, span)?;
+        let call = format!("call {written} @f{id}({})", list.join(", "));
         if fails {
-            let error = if nothing { code.clone() } else { self.value(format!("extractvalue {result} {code}, 0")) };
-            let (failed, fine) = (self.fresh("failed"), self.fresh("fine"));
-            let bad = self.value(format!("icmp ne ptr {error}, null"));
-            self.split(&bad, &failed, &fine);
-            self.label_after_jump(&failed);
-            self.raise(&error, span)?;
-            self.label_after_jump(&fine);
-            if !nothing {
-                code = self.value(format!("extractvalue {result} {code}, 1"));
+            let both = self.value(call);
+            return self.outcome_of(&both, &written, &signature.result, true, span);
+        }
+        match signature.result {
+            Ty::Void => self.line(call),
+            Ty::Never => {
+                self.line(call);
+                self.end_with("unreachable");
+                return Ok(Val::never());
             }
+            _ => return Ok(Val::new(signature.result.clone(), self.value(call))),
         }
-        if signature.result == Ty::Never {
-            self.line("unreachable");
-            self.body.ended = true;
-            return Ok(Val::never());
-        }
-        Ok(Val::new(signature.result.clone(), code))
+        Ok(Val::void())
     }
 
     /// A call to a function that belongs to the type of `this`.
@@ -1877,7 +2075,7 @@ impl<'a> Writer<'a> {
             match &self.program.types[id].kind {
                 TypeKindInfo::Data(fields) => {
                     if let Some(i) = fields.iter().position(|f| f.name == name) {
-                        let field = self.field(&value.code, id, 0, i, span)?;
+                        let field = self.field(&value.code, &self.field_types(id, 0), i, span)?;
                         self.keep(&field);
                         self.drop_value(&value);
                         return Ok(field);
@@ -1886,6 +2084,12 @@ impl<'a> Writer<'a> {
                 TypeKindInfo::Distinct(inner) if name == "value" => return Ok(Val::new(inner.clone(), value.code)),
                 _ => {}
             }
+        }
+        if let (Ty::Entry(key, held), "key" | "value") = (&value.ty, name) {
+            let part = self.field(&value.code, &[(**key).clone(), (**held).clone()], usize::from(name == "value"), span)?;
+            self.keep(&part);
+            self.drop_value(&value);
+            return Ok(part);
         }
         if let Some(Target::Attached(ty)) = self.program.targets.get(&span) {
             for (i, attached) in self.program.attached.iter().enumerate().filter(|(_, a)| a.ty == *ty) {
@@ -1921,6 +2125,11 @@ impl<'a> Writer<'a> {
                 Some((sized, ..)) => Ty::Sized(sized),
                 // The checker has found it in `self`, which `values` tells. Otherwise it is a module or another type.
                 None if self.program.values.contains_key(&object.span) => return Ok(None),
+                None if first == "env" && name.text == "args" => {
+                    let ty = Ty::List(Box::new(Ty::Str));
+                    let kind = self.shape_name(&ty);
+                    return Ok(Some(Val::new(ty, self.value(format!("call ptr @invar_args(ptr {kind})")))));
+                }
                 None if first == "fs" => return self.files(name, args, span).map(Some),
                 None => return refuse(span, &format!("`{first}.{}`", name.text)),
             },
@@ -2009,7 +2218,7 @@ impl<'a> Writer<'a> {
             let Some(Chain { label, held }) = self.body.chains.last() else { return refuse(span, "`?.` here") };
             let (label, held) = (label.clone(), *held);
             let present = self.is_present(&value, span)?;
-            self.go_on_if(&present, &label, held);
+            self.go_on_if(&present, &label, held)?;
             value = self.unwrap(&value, span)?;
         }
         if let (Some(args), true) = (args, self.program.targets.contains_key(&name.span)) {
@@ -2018,16 +2227,24 @@ impl<'a> Writer<'a> {
         let group = match value.ty {
             Ty::Str => "Text",
             Ty::Int | Ty::Sized(_) => "Whole",
+            Ty::List(_) => "List",
+            Ty::Map(..) => "Map",
+            Ty::Set(_) => "Set",
+            Ty::Range => "Range",
             _ => "",
         };
         let declared = library(group, &name.text).filter(|_| !self.program.targets.contains_key(&name.span));
         let Some(declared) = declared else {
-            if args.is_some() {
-                return refuse(span, "a call to a function in a field");
-            }
-            return self.part(value, &name.text, name.span);
+            let part = self.part(value, &name.text, name.span)?;
+            return match args {
+                Some(args) => self.call_value(part, args, span),
+                None => Ok(part),
+            };
         };
         let result = match name.text.as_str() {
+            // These say themselves what they give.
+            _ if !matches!(group, "Text" | "Whole") => Ty::Unknown,
+            "split" | "split_whitespace" | "lines" => Ty::Unknown,
             "length" => Ty::Int,
             "is_empty" | "is_blank" | "contains" | "starts_with" | "ends_with" => Ty::Bool,
             "lowercase" | "uppercase" | "trim" | "replace" => Ty::Str,
@@ -2035,13 +2252,16 @@ impl<'a> Writer<'a> {
             _ => return refuse(name.span, &format!("`{}`", name.text)),
         };
         if args.is_none() != crate::check::has_attribute(declared, "property") {
-            return refuse(span, "a function as a value");
+            return refuse(span, "a function of the library as a value");
         }
         let slots: Vec<Slot> = declared.params.iter().map(|p| Slot { name: &p.name.text, ty: None, default: None }).collect();
         self.hold(&value);
         let args = self.args(args.unwrap_or(&[]), &slots, None, span)?;
         self.let_go(&value);
         let Some(args) = args else { return Ok(Val::never()) };
+        if result == Ty::Unknown {
+            return self.collection_call(value, &name.text, args, span);
+        }
         if group == "Whole" {
             let word = if is_signed(&value.ty) { "sitofp" } else { "uitofp" };
             let ty = self.known(&value.ty, span)?;

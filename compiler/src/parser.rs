@@ -1177,9 +1177,12 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Parsed<Expr> {
-        self.deeper(|p| match p.closure_params() {
-            Some((params, types)) => p.closure(params, types),
-            None => p.fallback(),
+        self.deeper(|p| {
+            let start = p.span();
+            match p.closure_params() {
+                Some((params, types)) => p.closure(start, params, types),
+                None => p.fallback(),
+            }
         })
     }
 
@@ -1221,8 +1224,9 @@ impl Parser {
         })
     }
 
-    fn closure(&mut self, params: Vec<Name>, types: Vec<Type>) -> Parsed<Expr> {
-        let start = types.first().map(|t| t.span).or(params.first().map(|p| p.span)).unwrap_or(self.span());
+    /// `start` is where its parameters begin. Without any, its place must still differ from that of its body.
+    fn closure(&mut self, start: Span, params: Vec<Name>, types: Vec<Type>) -> Parsed<Expr> {
+        let start = types.first().map(|t| t.span).or(params.first().map(|p| p.span)).unwrap_or(start);
         let body = if self.is("{") {
             Body::Block(self.within(Context::default(), Self::block)?)
         } else {

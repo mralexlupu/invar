@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
+const MORE: &str = "runtime/collections.rs";
 
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|e| panic!("cannot start {command:?}: {e}"));
@@ -14,6 +15,7 @@ fn run(command: &mut Command) {
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed={SOURCE}");
+    println!("cargo::rerun-if-changed={MORE}");
     if var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
         return;
     }
@@ -26,7 +28,7 @@ fn main() {
     run(&mut rustc);
 
     // Keeps only what the exported functions use: under 1 MB of more than 8.
-    let source = std::fs::read_to_string(SOURCE).unwrap();
+    let source = std::fs::read_to_string(SOURCE).unwrap() + &std::fs::read_to_string(MORE).unwrap();
     let exported = source.split("extern \"C\" fn ").skip(1).filter_map(|rest| rest.split('(').next()).filter(|name| name.starts_with("invar_"));
     let mut ld = Command::new("ld");
     ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end"]);

@@ -60,9 +60,11 @@ fn stops(name: &str, cases: &[(&str, &str)]) {
 }
 
 #[test]
-fn the_first_sample() {
+fn samples() {
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/01_hello.invar")).unwrap();
     prints("hello", &source, "Hello, world!");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/03_shapes.invar")).unwrap();
+    prints("shapes", &source, "12.56636\n12.0");
 }
 
 #[test]
@@ -383,6 +385,291 @@ for i in 1..=3 {
 }
 
 #[test]
+fn lists() {
+    prints(
+        "lists",
+        r#"
+data P(Int x, String name = "p")
+data Box(P[] items, Map<String, Int[]> more)
+Int[] a = [3, 1, 2]
+Int[]! b = a
+a += [4]
+a[0] += 10
+a[1] = a.length
+print("{a} {b} {a.length} {a.first} {a.last} {a.get(1)} {a.get(-1)} {a.get(9)} {a[2]}")
+String[] words = ["b", "a"]
+words += words
+words[3] = "z{words[0]}"
+print("{words} {words.join("-")} {words.contains("a")} {words.contains("q")} {words == ["b", "a", "b", "zb"]} {words.to_set()}")
+Box box = Box([P(1), P(2, "q")], ["k": [1, 2]])
+Box! copy = box
+box.items[1].name = "changed"
+box.items[0].x += 5
+box.more["k"][1] = 7
+box.more["new"] = a
+print("{box} {copy}")
+Int[][] grid = [[1, 2], [3]]
+Int[]! row = grid[0]
+grid[0][1] = 9
+grid[1] += [4]
+print("{grid} {row} {grid.map(r => r.sum())}")
+Int[] none_yet
+Float[]! floats = [0.5, 1, 2]
+UInt8[]! small = [1, 2]
+Bool[]! flags = [true, false]
+Char[]! signs = ['a', '\n']
+print("{none_yet} {none_yet.first} {none_yet.sum()} {floats} {floats.sum()} {small.sum()} {flags} {signs} {none_yet.is_empty()}")
+print("{a.take(2)} {a.drop(3)} {a.take(99)} {a.reverse()} {a.remove_at(1)} {a[1..<3]} {a[2..]} {a[..=0]} {a[4..]} {a}")
+print("{a.enumerate()} {a.zip(words)} {"a,b,,c".split(",")} {" x  y ".split_whitespace()} {"1\n2\n".lines()}")
+(Int, String) pair = (1, "one")
+var! (n, text) = pair
+var (count, rest) = ([1, 2, 3].length, ["r"])
+count += n
+rest += [text]
+print("{pair} {n} {text} {count} {rest} {pair == (1, "one")}")
+String shape(Int[] l) => match l {
+    [] => "empty"
+    [x] => "one {x}"
+    [0, .., 0] => "zeros"
+    [first, ..middle, last] => "{first} {middle} {last}"
+}
+print("{shape([])} {shape([5])} {shape([0, 1, 0])} {shape([1, 2])} {shape([1, 2, 3, 4])}")
+String both(Int x, String? y) => match (x, y) {
+    (1, none) => "one"
+    (_, name) => "{x}{name}"
+}
+print("{both(1, none)} {both(1, "a")}")
+"#,
+        "[13, 4, 2, 4] [3, 1, 2] 4 13 4 4 none none 2\n\
+        [\"b\", \"a\", \"b\", \"zb\"] b-a-b-zb true false true [\"b\", \"a\", \"zb\"]\n\
+        Box(items: [P(x: 6, name: \"p\"), P(x: 2, name: \"changed\")], more: [\"k\": [1, 7], \"new\": [13, 4, 2, 4]]) \
+        Box(items: [P(x: 1, name: \"p\"), P(x: 2, name: \"q\")], more: [\"k\": [1, 2]])\n\
+        [[1, 9], [3, 4]] [1, 2] [10, 7]\n\
+        [] none 0 [0.5, 1.0, 2.0] 3.5 3 [true, false] ['a', '\\n'] true\n\
+        [13, 4] [4] [13, 4, 2, 4] [4, 2, 4, 13] [13, 2, 4] [4, 2] [2, 4] [13] [] [13, 4, 2, 4]\n\
+        [(0, 13), (1, 4), (2, 2), (3, 4)] [(13, \"b\"), (4, \"a\"), (2, \"b\"), (4, \"zb\")] [\"a\", \"b\", \"\", \"c\"] [\"x\", \"y\"] [\"1\", \"2\"]\n\
+        (1, \"one\") 1 one 4 [\"r\", \"one\"] true\nempty one 5 zeros 1 [] 2 1 [2, 3] 4\none 1a",
+    );
+}
+
+#[test]
+fn maps_and_sets() {
+    prints(
+        "maps",
+        r#"
+enum Color { Red, Mix(Int a, Int b) }
+data Key(String name, Int[] parts)
+Map<String, Int> counts
+for word in "the cat and the dog and the end".split(" ") { counts[word] = (counts[word] ?? 0) + 1 }
+Map<String, Int>! before = counts
+counts["cat"] = (counts["cat"] ?? 0) + 10
+print("{counts} {before["cat"]} {counts["nobody"]} {counts.length} {counts.contains_key("dog")}")
+for entry in counts.entries().sort_by(e => -e.value).take(2) { print("{entry.key}={entry.value} {entry}") }
+counts = counts.remove("the").remove("missing")
+print("{counts.keys()} {counts.values()} {before.length} {counts.is_empty()}")
+counts["the"] = 0
+print("{counts}")
+Map<Key, Color>! odd = [Key("a", [1]): .Red, Key("a", [1, 2]): .Mix(1, 2)]
+print("{odd[Key("a", [1, 2])]} {odd[Key("b", [])]} {odd == [Key("a", [1, 2]): Color.Mix(1, 2), Key("a", [1]): Color.Red]}")
+Map<Int, Map<Color, String[]>> deep = [1: [Color.Red: ["x"]]]
+deep[2] = [:]
+deep[1][Color.Red] = ["x", "y"]
+print("{deep}")
+Set<Int> primes = [2, 3, 5, 3]
+Set<Int>! even = [2, 4]
+primes += [7]
+print("{primes} {primes + even} {primes - even} {primes.intersect(even)} {primes.contains(5)} {primes.remove(2)} {primes.length}")
+print("{primes == [7, 5, 3, 2]} {even.is_subset_of(primes)} {primes.intersect(even).is_subset_of(primes)} {primes.to_list().reverse()}")
+for p in primes { print("{p}") }
+Map<Int, Int> many
+for i in 0..<5000 { many[i * 7919 % 5003] = i }
+Int found
+for i in 0..<5003 { if many.contains_key(i) { found += 1 } }
+for i in 0..<4000 { many = many.remove(i) }
+print("{found} {many.length} {many[4500] != none}")
+"#,
+        "[\"the\": 3, \"cat\": 11, \"and\": 2, \"dog\": 1, \"end\": 1] 1 none 5 true\n\
+        cat=11 \"cat\": 11\nthe=3 \"the\": 3\n[\"cat\", \"and\", \"dog\", \"end\"] [11, 2, 1, 1] 5 false\n\
+        [\"cat\": 11, \"and\": 2, \"dog\": 1, \"end\": 1, \"the\": 0]\nMix(1, 2) none true\n\
+        [1: [Red: [\"x\", \"y\"]], 2: [:]]\n[2, 3, 5, 7] [2, 3, 5, 7, 4] [3, 5, 7] [2] true [3, 5, 7] 4\n\
+        true false true [7, 5, 3, 2]\n2\n3\n5\n7\n5000 1002 true",
+    );
+}
+
+#[test]
+fn closures() {
+    prints(
+        "closures",
+        r#"
+data Bad(Int n)
+data Counter(Int start) {
+    (() => Int) reader() => () => start * 2
+}
+extend Int { Int plus(Int b) => self + b }
+Int twice(Int x) => x * 2
+Int? maybe(Int x) => if x > 1 { x } else { none }
+Int half(Int x) fails Bad => if x % 2 == 0 { x / 2 } else { fail Bad(x) }
+Int apply((Int) => Int f, Int x) => f(f(x))
+Int? weak((Int) => Int? f) => f(1)
+Int risky((Int) => Int fails Bad f, Int x) fails Bad => try f(x)
+void each((Int) => void f) { for i in 1..=3 { f(i) } }
+(Int) => Int adder(Int by) => x => x + by
+Int count
+var! add = () => { count += 1 }
+add()
+add()
+count *= 10
+add()
+print("{count} {adder(3)(4)} {apply(twice, 3)} {apply(x => x - count, 50)} {weak(twice)} {weak(x => x)}")
+String[] log
+each(i => { log += ["{i}"] })
+var! nested = (Int a) => (Int b) => {
+    count += a * b
+    return "{a}{b}{count}{log}"
+}
+print(nested(2)(3))
+print("{log} {count}")
+(() => Int)[] all
+for i in [1, 2, 3] {
+    Int mine = i
+    all += [() => {
+        mine += 1
+        return mine * i
+    }]
+}
+print("{all.map(f => f())} {all.map(f => f())}")
+print("{risky(half, 8) catch 0} {risky(half, 7) catch 0} {risky(twice, 7) catch 0} {risky(x => try half(x + 1), 7) catch 0}")
+print("{[2, 4].map(half) catch []} {[2, 3].map(half) catch e { [e.n] }} {[1, 2, 3].map(n => try half(n) ) catch [0]}")
+print("{Counter(4).reader()()} {5.plus(6)}")
+(Int) => Int f = twice
+f = x => x + count
+print("{f(1)} {[1, 2].map(f)} {maybe(1)}")
+(() => Int) simple = () => count
+simple = () => if count > 0 { 1 } else { simple() }
+var! deep = () => () => () => "deep"
+print("{simple()} {deep()()()}")
+"#,
+        "21 7 12 8 2 1\n2327[\"1\", \"2\", \"3\"]\n[\"1\", \"2\", \"3\"] 27\n[2, 6, 12] [3, 8, 15]\n\
+        4 0 14 4\n[1, 2] [3] [0]\n8 11\n28 [28, 29] none\n1 deep",
+    );
+}
+
+#[test]
+fn list_functions() {
+    prints(
+        "functions",
+        r#"
+data Person(String name, Int age, String? pet)
+data Bad(Int n)
+Person[]! all = [Person("Ana", 30, none), Person("Bo", 25, "cat"), Person("Cy", 30, none), Person("Di", 7, "dog")]
+print("{all.map(p => p.name)} {all.filter(p => p.pet != none).length} {all.find(p => p.age < 20)?.name} {all.find(p => p.age > 99)}")
+print("{all.any(p => p.age == 7)} {all.all(p => p.age > 7)} {all.count(p => p.age == 30)}")
+print("{all.sort_by(p => p.age).map(p => p.name)} {all.sort_by(p => p.name).last?.name} {all.group_by(p => p.age).entries().map(e => "{e.key}{e.value.map(p => p.name)}")}")
+var! (old, young) = all.partition(p => p.age > 25)
+print("{old.length} {young.map(p => p.age)} {all.min_by(p => p.age)?.name} {all.max_by(p => p.age)?.name} {all.max_by(p => p.name)?.name}")
+print("{all.flat_map(p => [p.name, p.pet ?? "-"])} {all.fold("", (s, p) => "{s}{p.name}")} {all.fold<String[]>([], (l, p) => [p.name] + l)}")
+Float zero
+print("{[2.5, zero / zero, 1].sort_by(x => x)} {[1.5, 0.5].min_by(x => x)} {["b", "a", "c"].sort_by(x => x)}")
+Int seen
+Int check(Int n) fails Bad {
+    if n == 3 { fail Bad(n) }
+    return n
+}
+for round in 0..=5 {
+    String! result = match round {
+        0 => "{[1, 2, 3, 4].fold(0, (s, n) => s + try check(n)) catch -1}"
+        1 => "{[1, 2, 3, 4].fold("x", (s, n) => "{s}{try check(n)}") catch "failed"}"
+        2 => "{[1, 2, 3, 4].sort_by(n => "k{try check(n)}") catch []}"
+        3 => "{[1, 2, 3, 4].group_by(n => try check(n) % 2) catch [:]}"
+        4 => "{[1, 2, 4].max_by(n => "{try check(n)}") catch none}"
+        _ => "{[1, 2, 3, 4].any(n => try check(n) == 2) catch false}"
+    }
+    print(result)
+}
+for i in (1..=10).step(3) { seen += i }
+for i in (1..=10).reverse().step(4) { print("{i}") }
+var! range = 0..<3
+for i in range { seen += i }
+print("{seen}")
+"#,
+        "[\"Ana\", \"Bo\", \"Cy\", \"Di\"] 2 Di none\ntrue false 2\n\
+        [\"Di\", \"Bo\", \"Ana\", \"Cy\"] Di [\"30[\\\"Ana\\\", \\\"Cy\\\"]\", \"25[\\\"Bo\\\"]\", \"7[\\\"Di\\\"]\"]\n\
+        2 [25, 7] Di Ana Di\n[\"Ana\", \"-\", \"Bo\", \"cat\", \"Cy\", \"-\", \"Di\", \"dog\"] AnaBoCyDi [\"Di\", \"Cy\", \"Bo\", \"Ana\"]\n\
+        [1.0, 2.5, NaN] 0.5 [\"a\", \"b\", \"c\"]\n-1\nfailed\n[]\n[:]\n4\ntrue\n10\n6\n2\n25",
+    );
+}
+
+#[test]
+fn for_var_changes_the_list() {
+    prints(
+        "for_var",
+        r#"
+data P(Int x, String s)
+data Box(Int[] items)
+P[] all = [P(1, "a"), P(2, "b"), P(3, "c"), P(4, "d")]
+P[]! before = all
+for var p in all {
+    if p.x == 2 { continue }
+    p.x *= 10
+    p.s = "{p.s}!"
+    if p.x == 30 { break }
+}
+print("{all} {before}")
+for var P(x, s) in all { x += s.length }
+print("{all.map(p => p.x)}")
+Int[][] grid = [[1, 2], [3]]
+for var row in grid { for var cell in row { cell += 1 } }
+print("{grid}")
+Box held = Box([1, 2])
+for var n in held.items { n = 0 }
+print("{held}")
+(Int, String)[] pairs = [(1, "a")]
+for var (n, s) in pairs { s = "{s}{n}" }
+print("{pairs}")
+Int[] numbers = [1, 2, 3]
+var! early = () => {
+    for var n in numbers {
+        n += 100
+        if n == 102 { return n }
+    }
+    return 0
+}
+print("{early()} {numbers}")
+"#,
+        "[P(x: 10, s: \"a!\"), P(x: 2, s: \"b\"), P(x: 30, s: \"c!\"), P(x: 4, s: \"d\")] [P(x: 1, s: \"a\"), P(x: 2, s: \"b\"), P(x: 3, s: \"c\"), P(x: 4, s: \"d\")]\n\
+        [12, 3, 32, 5]\n[[2, 3], [4]]\nBox(items: [0, 0])\n[(1, \"a1\")]\n102 [101, 102, 3]",
+    );
+}
+
+#[test]
+fn collections_stop_with_the_same_message() {
+    stops("collections", &[
+        ("Int[] a = [1, 2]\nprint(\"{a[2]}\")", "there is no element 2; the list has 2, counted from 0"),
+        ("Int[] a = [1, 2]\nInt i = -1\na[i] = 3\nprint(\"{a}\")", "there is no element -1"),
+        ("Int[] a\nprint(\"{a.remove_at(0)}\")", "there is no element 0; the list has 0"),
+        ("Int[] a = [1, 2]\nprint(\"{a[1..<3]}\")", "3 lies outside the list, which has 2"),
+        ("Int[] a\nprint(\"{a[..=0]}\")", "0 lies outside the list"),
+        ("Int[] a\nInt n = -4\nprint(\"{a.take(n)}\")", "`take` needs a count of 0 or more, and this is -4"),
+        ("for i in (0..<3).step(0) { print(\"{i}\") }", "`step` needs a number of 1 or more, and this is 0"),
+        ("data P(Int x)\nMap<Int, P> m\nm[1].x = 2\nprint(\"{m}\")", "the map has no such key"),
+        ("print(\"{[Int.max, 1].sum()}\")", "the result is too large"),
+        ("print(\"{\"a\".split(\"\")}\")", "`split` cannot look for empty text"),
+        ("data P(Int x)\nP[] a = [P(1)]\nInt late() {\n    print(\"late\")\n    return 1\n}\na[3].x = late()\nprint(\"{a}\")", "there is no element 3"),
+    ]);
+}
+
+#[test]
+fn a_program_gets_its_arguments() {
+    let folder = Folder::new("args");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/02_word_count.invar"), folder.0.join("count.invar")).unwrap();
+    folder.write("words.txt", "the cat and The dog\nand the end");
+    assert_eq!(folder.invar(&["build", "--native", "count.invar"]).0, Some(0));
+    assert_eq!(folder.start("./count", &["words.txt"]), (Some(0), "3  the\n2  and\n1  cat\n1  dog\n1  end\n".into(), String::new()));
+    let (code, _, error) = folder.start("./count", &[]);
+    assert!(code == Some(1) && error.contains("the program failed with MissingArgument"), "{error}");
+}
+
+#[test]
 fn long_chains_are_freed() {
     prints(
         "chain",
@@ -448,7 +735,27 @@ Int work(String text, Int i) {
 }
 String! text = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
 Int total
-for i in 1..=1000000 { total += grow(text, i).length + work(text, i) }
+Int lists(String text, Int i) {
+    Int calls
+    String[] all = [text, "{i}"]
+    var! note = (String s) => {
+        calls += 1
+        if s.length == i % 7 { fail Bad(s) }
+        return "{s}{calls}"
+    }
+    for var s in all {
+        s = note(s) catch "bad"
+        if i % 5 == 0 { break }
+        if i % 11 == 0 { return s.length }
+    }
+    Map<String, String[]> groups = all.group_by(s => try note(s)) catch [:]
+    groups["new"] = all
+    groups["new"] = (groups["new"] ?? []) + (all.sort_by(s => try note(s)) catch [])
+    groups["new"][0] = all.fold("", (a, s) => "{a}{try note(s)}") catch "none"
+    Set<String>! set = groups["new"]?.to_set() ?? []
+    return calls + (set - ["bad"]).length + groups.entries().map(e => e.value.length).sum() + (all.max_by(s => try note(s)) catch none ?? "").length
+}
+for i in 1..=300000 { total += grow(text, i).length + work(text, i) + lists(text, i) }
 print("{total}")
 "#;
     folder.write("app.invar", source);
@@ -484,14 +791,14 @@ fn a_closed_output_is_reported() {
 fn what_cannot_be_compiled_is_refused() {
     let folder = Folder::new("refused");
     for (source, expected) in [
-        ("Int[] a = [1]\nprint(\"{a}\")", "a list or set cannot be compiled"),
+        ("Decimal[] a = [1]\nprint(\"{a}\")", "a `Decimal` cannot be compiled"),
         ("Date? a\nprint(\"{a}\")", "a value of this type cannot be compiled"),
         ("trait T { Int f() }\ndata A(): T { Int f() => 1 }\nT! a = A()\nprint(\"{a.f()}\")", "a value of this type cannot be compiled"),
         ("Decimal a = 1.5\nprint(\"{a}\")", "a `Decimal` cannot be compiled"),
         ("defer print(\"a\")", "`defer` cannot be compiled"),
         ("entity A(Int n) { }\nA! a = A(1)\nprint(\"{a.n}\")", "a value of this type cannot be compiled"),
         ("T same<T>(T a) => a\nprint(\"{same(1)}\")", "a generic function cannot be compiled"),
-        ("var! f = () => 1\nprint(\"{f()}\")", "a closure cannot be compiled"),
+        ("var! a = Buffer<Int>()\nprint(\"{a.length}\")", "`Buffer` cannot be compiled"),
     ] {
         folder.write("app.invar", source);
         let (code, out, error) = folder.invar(&["build", "--native", "app.invar"]);
