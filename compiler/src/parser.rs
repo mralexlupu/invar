@@ -563,9 +563,8 @@ impl Parser {
         let name = self.type_name(if of != ParamsOf::Entity { "a data type" } else { "an entity" })?;
         let at = self.span();
         let generics = self.type_params()?;
-        if !generics.is_empty() && of != ParamsOf::Data {
-            let what = if of == ParamsOf::Entity { "an entity cannot have type parameters yet" } else { "C has no type parameters" };
-            return Err(Diag::new(at, what).help("only `data` and enums can have them"));
+        if !generics.is_empty() && of == ParamsOf::Foreign {
+            return Err(Diag::new(at, "C has no type parameters").help("remove them"));
         }
         let header = if self.is_op("(") { self.params(of)? } else { Vec::new() };
         let traits = self.traits()?;

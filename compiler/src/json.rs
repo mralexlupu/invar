@@ -203,7 +203,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
         (Ty::Entry(key, value), Json::List(pair)) if pair.len() == 2 => {
             Value::Entry(Rc::new((build(program, &pair[0], key, links, defaults)?, build(program, &pair[1], value, links, defaults)?)))
         }
-        (Ty::Id(ty), Json::Number(text)) if links.is_some() => Value::Id(*ty, text.parse().map_err(|_| "this `id` is not valid")?),
+        (Ty::Id(ty, _), Json::Number(text)) if links.is_some() => Value::Id(*ty, text.parse().map_err(|_| "this `id` is not valid")?),
         (Ty::Named(id) | Ty::Generic(id, _), _) => match (&program.types[*id].kind, json) {
             (TypeKindInfo::Distinct(base), _) => Value::Distinct(*id, Rc::new(build(program, json, base, links, defaults)?)),
             (TypeKindInfo::Data(fields), Json::Object(entries)) => {

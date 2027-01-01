@@ -357,6 +357,29 @@ fn traits_with_type_parameters() {
 }
 
 #[test]
+fn entities_with_type_parameters() {
+    prints(&[
+        ("entity Selection<T>(T[] items) {\n    Int index\n    T? last\n    T? current => items.get(index)\n    void next() {\n        last = current\n        index += 1\n    }\n}\n\
+          var! s = Selection([\"a\", \"b\"])\ns.next()\nvar! n = Selection([1])\nprint(\"{s.last} {s.current} {n.current} {n.last}\")", "a b 1 none"),
+        // Each choice of types has its own table, and links are followed in both.
+        ("entity Book(String title)\nentity Loan<T>(T what, Shelf<T> shelf) {\n    T? spare\n}\nentity Shelf<T>(String name) {\n    many Loan<T> loans by shelf\n    rule \"few\": loans.length < 3\n}\n\
+          store S {\n    table Book books\n    table Shelf<Book> shelves\n    table Loan<Book> loans\n    table Shelf<Int> others\n    table Loan<Int> numbers\n    \
+          action fill() {\n        Book! b = books.add(Book(\"a\"))\n        var! s = shelves.add(Shelf(\"s\"))\n        _ = loans.add(Loan(b, s))\n        var! o = others.add(Shelf(\"o\"))\n        \
+          for n in 1..=2 { _ = numbers.add(Loan(n, o)) }\n    }\n    action more() {\n        for n in 3..=4 { _ = numbers.add(Loan(n, others.first ?? return)) }\n    }\n    \
+          action drop_book() { try books.remove(books.first ?? return) }\n    action drop_loan() { try loans.remove(loans.first ?? return) }\n}\n\
+          S! s = S.in_memory()\ntry s.fill()\nprint(\"{s.shelves.map(x => x.loans.length)} {s.others.map(x => x.loans.map(l => l.what))}\")\n\
+          s.more() catch e { print(\"{e}\") }\ns.drop_book() catch e { print(\"{e}\") }\ntry s.drop_loan()\ntry s.drop_book()\nprint(\"{s.books.length} {s.numbers.length}\")",
+         "[1] [[1, 2]]\nRuleBroken(message: \"few\")\nStillReferenced(message: \"a `Loan` still needs this `Book`\")\n0 2"),
+        ("entity Named<T>(String name, T[] parts) {\n    Int size => parts.length\n}\nentity Role<T>(Named<T>! who) {\n    expose who.name, who.parts, who.size\n}\n\
+          var! r = Role(Named(\"a\", [1, 2]))\nInt total = r.parts.sum() + r.size\nprint(\"{r.name} {total}\")", "a 5"),
+        // Only some of them have a table, so others can be made freely, also in an action.
+        ("entity Free<T>(T item)\nstore R {\n    table Free<Int> all\n    String? seen\n    action go() {\n        seen = Free(\"x\").item\n        _ = all.add(Free(1))\n    }\n}\n\
+          R! r = R.in_memory()\ntry r.go()\nprint(\"{r.seen} {r.all.length} {Free(\"y\").item}\")", "x 1 y"),
+    ]);
+    stops(&[("entity Free<T>(T item)\nstore R {\n    table Free<Int> all\n    action go() { _ = Free(1) }\n}\nR! r = R.in_memory()\ntry r.go()", "was not added to its table")]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

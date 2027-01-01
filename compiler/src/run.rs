@@ -10,7 +10,7 @@ mod upgrades;
 mod windows;
 
 use crate::ast::*;
-use crate::check::{Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -71,7 +71,7 @@ enum Part<'a> {
     Field(usize),
     Table(usize),
     /// Every entity of this type whose given field is this one.
-    Many(usize, usize),
+    Many(&'a Ty, usize),
     Expose(&'a [Name]),
 }
 
@@ -299,11 +299,12 @@ impl<'a, 'o> Machine<'a, 'o> {
                     tables += 1;
                 }
                 MemberKind::Many { ty, name, by } => {
-                    if let Some(Ty::Named(target)) = self.program.notes.get(&ty.span)
-                        && let TypeKindInfo::Entity(info) = &self.program.types[*target].kind
+                    if let Some(target) = self.program.notes.get(&ty.span)
+                        && let Some(target_id) = target.id()
+                        && let TypeKindInfo::Entity(info) = &self.program.types[target_id].kind
                         && let Some(field) = info.fields.iter().position(|f| f.name == by.text)
                     {
-                        shape.parts.insert(&name.text, Part::Many(*target, field));
+                        shape.parts.insert(&name.text, Part::Many(target, field));
                     }
                 }
                 MemberKind::Expose(paths) => {
@@ -1041,11 +1042,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                 let mut found = Vec::new();
                 for store in self.stores.iter().filter_map(Weak::upgrade).filter(|s| !s.is_gone()) {
                     let TypeKindInfo::Entity(info) = &self.program.types[store.ty].kind else { continue };
-                    let Some(table) = info.tables.iter().position(|(_, held)| *held == target) else { continue };
                     let this = Value::Entity(entity.clone());
-                    for item in store.tables.borrow()[table].iter() {
-                        if matches!(item, Value::Entity(e) if e.fields.borrow()[field] == this) {
-                            found.push(item.clone());
+                    // In an entity with type parameters, this may be one of several tables. Only what links here counts.
+                    for (table, _) in info.tables.iter().enumerate().filter(|(_, (_, held))| overlap(held, target)) {
+                        for item in store.tables.borrow()[table].iter() {
+                            if matches!(item, Value::Entity(e) if e.fields.borrow()[field] == this) {
+                                found.push(item.clone());
+                            }
                         }
                     }
                 }
@@ -1057,7 +1060,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     // Exposed parts can be computed, and those are found by type.
                     let next = match &value {
                         Value::Entity(e) => match self.entity_member(&e.clone(), &step.text, span)? {
-                            None => match self.attached.get(&Ty::Named(e.ty)).and_then(|m| m.get(step.text.as_str())).copied() {
+                            None => match self.attached.iter().filter(|(ty, _)| ty.id() == Some(e.ty)).find_map(|(_, m)| m.get(step.text.as_str())).copied() {
                                 Some(Attachment::Computed(body)) => Some(self.computed(body, &value, span)?),
                                 _ => None,
                             },
@@ -1747,7 +1750,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Change::Field(entity, ..) => see(entity),
                 Change::Created(entity, at) => {
                     let info = &self.program.types[entity.ty];
-                    let needs_table = matches!(&info.kind, TypeKindInfo::Entity(e) if e.in_table);
+                    let needs_table = self.program.for_tables.contains(at);
                     if needs_table && !entity.stored.get() && !entity.removed.get() {
                         let message = format!("this new `{}` was not added to its table before the action ended", info.name);
                         return crash(*at, message);

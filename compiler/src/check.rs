@@ -56,6 +56,8 @@ pub(crate) struct Program<'a> {
     pub upgrades: HashMap<usize, Upgrades<'a>>,
     /// What the closure of each `spawn` uses from around it, by the closure's place.
     pub captures: HashMap<Span, Captures>,
+    /// Where entities are made that belong in a table.
+    pub for_tables: HashSet<Span>,
     /// Whether it calls `ui.run`.
     pub has_window: bool,
 }
@@ -122,8 +124,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -227,14 +229,15 @@ pub(crate) enum TypeKindInfo<'a> {
 pub(crate) struct EntityInfo {
     pub is_store: bool,
     pub has_rules: bool,
-    pub in_table: bool,
+    /// The types that have a table: this one, or some of it if it has type parameters.
+    pub in_tables: Vec<Ty>,
     /// From the header; needed to create one.
     pub header: Vec<ParamInfo>,
     pub fields: Vec<Field>,
     /// Tables, `many ... by` and exposed parts. Each can only be read.
     pub views: Vec<(String, Ty)>,
     /// The entity type each table holds.
-    pub tables: Vec<(String, usize)>,
+    pub tables: Vec<(String, Ty)>,
 }
 
 #[derive(Clone)]
@@ -246,8 +249,12 @@ pub(crate) struct Field {
 
 impl EntityInfo {
     /// Whether its fields change only in actions.
-    fn needs_action(&self) -> bool {
-        self.is_store || self.has_rules || self.in_table
+    fn needs_action(&self, ty: &Ty) -> bool {
+        self.is_store || self.has_rules || self.has_table(ty)
+    }
+    /// Whether a type of this kind has a table. If it has open type parameters, whether it might.
+    fn has_table(&self, ty: &Ty) -> bool {
+        self.in_tables.iter().any(|t| overlap(t, ty))
     }
 }
 
@@ -255,7 +262,7 @@ pub(crate) struct TypeInfo<'a> {
     pub name: String,
     /// For a type of an older version of a store. It exists only in upgrade steps.
     pub version: Option<u32>,
-    /// The type parameters of `data` or an enum.
+    /// Its type parameters.
     pub generics: Generics,
     module: usize,
     public: bool,
@@ -430,6 +437,7 @@ struct Checker<'a> {
     /// Why a function that should be `sendable` is not.
     stuck: HashMap<Span, String>,
     has_window: bool,
+    for_tables: HashSet<Span>,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, usize>,
     body: Body,
@@ -474,6 +482,7 @@ impl<'a> Checker<'a> {
             carried: HashMap::new(),
             stuck: HashMap::new(),
             has_window: false,
+            for_tables: HashSet::new(),
             saved_names: HashMap::new(),
             body: Body::default(),
         };
@@ -701,7 +710,7 @@ impl<'a> Checker<'a> {
             let mut private = None;
             if let Some(ty) = self.notes.get(&written.span) {
                 ty.any(&mut |t| {
-                    if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id) = t
+                    if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id, _) = t
                         && !self.types[*id].public
                     {
                         private = Some(self.types[*id].name.clone());
@@ -734,7 +743,7 @@ impl<'a> Checker<'a> {
         let id = kind.map(|kind| {
             let foreign = if let ItemKind::Data(d) = &item.kind { Some(d).filter(|d| d.foreign.is_some()) } else { None };
             let generics = match &item.kind {
-                ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } | ItemKind::Trait { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
+                ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Entity(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } | ItemKind::Trait { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
                 _ => Vec::new(),
             };
             self.types.push(TypeInfo { name: name.text.clone(), version: None, generics, module: self.module, public: item.public, kind, foreign });
@@ -798,8 +807,12 @@ impl<'a> Checker<'a> {
                     self.types[id].generics = self.generics(generics, &errors);
                 }
             }
-            ItemKind::Entity(decl) => self.declare_entity(&decl.name, &decl.header, &decl.traits, &decl.members),
-            ItemKind::Store { name, members, .. } => self.declare_entity(name, &[], &[], members),
+            ItemKind::Entity(decl) => {
+                let ty = self.declare_generics(&decl.name, &decl.generics, decl.header.iter());
+                self.declare_entity(ty, &decl.name, &decl.header, &decl.traits, &decl.members);
+                self.body.generics.clear();
+            }
+            ItemKind::Store { name, members, .. } => self.declare_entity(self.type_id(name).map_or(Ty::Unknown, Ty::Named), name, &[], &[], members),
             ItemKind::Distinct { name, base } => {
                 let base = self.resolve(base);
                 if let Some(id) = self.type_id(name) {
@@ -890,10 +903,10 @@ impl<'a> Checker<'a> {
         if let TypeKindInfo::Entity(info) = &mut self.types[id].kind { Some(info) } else { None }
     }
     fn entity_of(&self, ty: &Ty) -> Option<&EntityInfo> {
-        if let Ty::Named(id) = ty { self.entity(*id) } else { None }
+        self.entity(ty.id()?)
     }
 
-    fn declare_entity(&mut self, name: &'a Name, header: &'a [Param], traits: &'a [Type], members: &'a [Member]) {
+    fn declare_entity(&mut self, whole: Ty, name: &'a Name, header: &'a [Param], traits: &'a [Type], members: &'a [Member]) {
         let params = self.params(header, "field");
         let mut fields: Vec<Field> = header
             .iter()
@@ -955,7 +968,7 @@ impl<'a> Checker<'a> {
             info.header = params;
             info.fields = fields;
         }
-        self.attach(Ty::Named(id), traits, members);
+        self.attach(whole, traits, members);
     }
 
     /// Connects entities to each other, once all of them are known.
@@ -981,9 +994,9 @@ impl<'a> Checker<'a> {
                 let module = self.types[id].module;
                 self.enter(module);
                 let ty = self.resolve(written);
-                let held = match &ty {
-                    Ty::Named(held) if self.entity(*held).is_some_and(|e| !e.is_store) => *held,
-                    Ty::Unknown => continue,
+                let held = match ty.id() {
+                    Some(held) if self.entity(held).is_some_and(|e| !e.is_store) => held,
+                    _ if ty.is_unknown() => continue,
                     _ => {
                         let message = format!("a table holds entities, and `{}` is not one", self.show(&ty));
                         self.error(written.span, message);
@@ -991,12 +1004,14 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let entity = self.entity_mut(held).expect("checked above");
-                if std::mem::replace(&mut entity.in_table, true) {
+                let is_taken = entity.in_tables.contains(&ty);
+                entity.in_tables.push(ty.clone());
+                if is_taken {
                     let message = format!("`{}` already has a table", self.show(&ty));
                     self.error(name.span, message);
                 }
                 let store = self.entity_mut(id).expect("checked above");
-                store.tables.push((name.text.clone(), held));
+                store.tables.push((name.text.clone(), ty.clone()));
                 store.views.push((name.text.clone(), Ty::List(Box::new(ty))));
             }
         }
@@ -1005,7 +1020,9 @@ impl<'a> Checker<'a> {
                 let MemberKind::Many { ty: written, name, by } = &member.kind else { continue };
                 let module = self.types[id].module;
                 self.enter(module);
+                self.body.generics = self.types[id].generics.clone();
                 let ty = self.resolve(written);
+                self.body.generics.clear();
                 self.entity_mut(id).expect("an entity").views.push((name.text.clone(), Ty::List(Box::new(ty.clone()))));
                 if ty == Ty::Unknown {
                     continue;
@@ -1015,12 +1032,15 @@ impl<'a> Checker<'a> {
                     self.error(written.span, message);
                     continue;
                 };
-                let (in_table, field) = (target.in_table, target.fields.iter().find(|f| f.name == by.text).cloned());
-                let (this, other) = (self.types[id].name.clone(), self.show(&ty));
+                let known = self.types[ty.id().unwrap()].known(ty.args());
+                let field = target.fields.iter().find(|f| f.name == by.text).map(|f| f.ty.fill(&known));
+                let in_table = target.has_table(&ty);
+                let whole = self.whole_type(id);
+                let (this, other) = (self.show(&whole), self.show(&ty));
                 match field {
-                    Some(field) if *field.ty.present() == Ty::Named(id) => {}
+                    Some(field) if *field.present() == whole => {}
                     Some(field) => {
-                        let message = format!("`{other}.{}` is `{}`, so it does not link to `{this}`", by.text, self.show(&field.ty));
+                        let message = format!("`{other}.{}` is `{}`, so it does not link to `{this}`", by.text, self.show(&field));
                         self.error(by.span, message);
                     }
                     None => self.error_help(by.span, format!("`{other}` has no field `{}`", by.text), format!("`by` names the field of `{other}` that holds the `{this}`")),
@@ -1041,18 +1061,22 @@ impl<'a> Checker<'a> {
         }
         loop {
             let before = waiting.len();
-            waiting.retain(|(id, path)| match self.exposed(*id, path) {
-                Ok(ty) => {
-                    let name = path[path.len() - 1].text.clone();
-                    self.entity_mut(*id).expect("an entity").views.push((name, ty));
-                    false
+            waiting.retain(|(id, path)| {
+                self.body.generics = self.types[*id].generics.clone();
+                match self.exposed(*id, path) {
+                    Ok(ty) => {
+                        let name = path[path.len() - 1].text.clone();
+                        self.entity_mut(*id).expect("an entity").views.push((name, ty));
+                        false
+                    }
+                    Err(_) => true,
                 }
-                Err(_) => true,
             });
             if waiting.len() == before {
                 break;
             }
         }
+        self.body.generics.clear();
         for (id, path) in waiting {
             if let Err(problem) = self.exposed(id, path) {
                 self.errors.push(problem);
@@ -1064,7 +1088,7 @@ impl<'a> Checker<'a> {
 
     /// The type of `person.name` in an `expose`.
     fn exposed(&self, id: usize, path: &[Name]) -> Result<Ty, Diag> {
-        let mut ty = Ty::Named(id);
+        let mut ty = self.whole_type(id);
         for (i, name) in path.iter().enumerate() {
             let span = name.span;
             let next = match self.member(&ty, &name.text) {
@@ -1238,11 +1262,13 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. } => {
                 let owner = self.type_id(name);
+                self.body.generics = owner.map_or(Vec::new(), |id| self.types[id].generics.clone());
                 for member in members {
                     if let (MemberKind::View(view), Some(_)) = (&member.kind, owner) {
                         self.declare_view(view, owner, member.span);
                     }
                 }
+                self.body.generics.clear();
             }
             _ => {}
         }
@@ -1356,7 +1382,7 @@ impl<'a> Checker<'a> {
         }
         if name == "Id" {
             return match args.iter().map(|a| self.resolve(a)).collect::<Vec<_>>().as_slice() {
-                [Ty::Named(id)] if self.entity(*id).is_some() => Ty::Id(*id),
+                [ty] if self.entity_of(ty).is_some() => Ty::Id(ty.id().unwrap(), ty.args().to_vec()),
                 [Ty::Unknown] => Ty::Unknown,
                 _ => {
                     self.error_help(span, "`Id` needs an entity", "write something like `Id<Invoice>`");
@@ -1529,7 +1555,8 @@ impl<'a> Checker<'a> {
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
-                    Ty::Named(id) if self.entity(*id).is_some() => true,
+                    Ty::Id(..) => true,
+                    ty if self.entity_of(ty).is_some() => true,
                     Ty::Named(id) | Ty::Generic(id, _) => {
                         if open.contains(ty) || open.len() > MAX_INSIDE {
                             return true;
@@ -2068,7 +2095,8 @@ impl<'a> Checker<'a> {
                 }
             }
             ItemKind::Entity(TypeDecl { name, header, members, .. }) => {
-                self.check_defaults(node, &Vec::new(), header);
+                let generics = self.type_id(name).map_or(Vec::new(), |id| self.types[id].generics.clone());
+                self.check_defaults(node, &generics, header);
                 self.check_entity(name, members);
             }
             ItemKind::Store { name, members, .. } => self.check_entity(name, members),
@@ -2101,18 +2129,27 @@ impl<'a> Checker<'a> {
     }
 
     fn check_entity(&mut self, name: &Name, members: &'a [Member]) {
-        let this = self.type_id(name).map(Ty::Named);
+        let Some(id) = self.type_id(name) else { return };
+        let (this, generics) = (Some(self.whole_type(id)), self.types[id].generics.clone());
         for member in members {
             let node = self.node();
             match &member.kind {
                 MemberKind::Field { ty, name, value: Some(value), .. } => {
+                    self.body.generics = generics.clone();
                     let ty = self.resolve(ty);
+                    self.body.generics.clear();
                     self.must_be_pure.push((node, name.span, format!("the starting value of `{}`", name.text)));
-                    self.fresh_body(node, None, Some(Vec::new()), |c| c.check(value, &ty));
+                    self.fresh_body(node, None, Some(Vec::new()), |c| {
+                        c.body.generics = generics.clone();
+                        c.check(value, &ty);
+                    });
                 }
                 MemberKind::Rule { condition, .. } => {
                     self.must_be_pure.push((node, condition.span, "a rule".into()));
-                    self.fresh_body(node, this.clone(), Some(Vec::new()), |c| c.check(condition, &Ty::Bool));
+                    self.fresh_body(node, this.clone(), Some(Vec::new()), |c| {
+                        c.body.generics = generics.clone();
+                        c.check(condition, &Ty::Bool);
+                    });
                 }
                 _ => {}
             }
@@ -2554,22 +2591,23 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks that an entity's own code may assign a field here, and returns the field's type.
-    fn own_field(&mut self, id: usize, name: &str, span: Span) -> Option<Ty> {
+    fn own_field(&mut self, ty: &Ty, name: &str, span: Span) -> Option<Ty> {
+        let id = ty.id()?;
         let type_name = self.types[id].name.clone();
         let entity = self.entity(id)?;
         let Some(field) = entity.fields.iter().find(|f| f.name == name).cloned() else {
             if entity.tables.iter().any(|(n, _)| n == name) {
                 self.error_help(span, format!("`{name}` is a table"), "change it with `add` and `remove`");
-            } else if name == "id" || matches!(self.member(&Ty::Named(id), name), Found::Value { .. }) {
+            } else if name == "id" || matches!(self.member(ty, name), Found::Value { .. }) {
                 self.error(span, format!("`{name}` can only be read"));
             } else {
                 let name = Name { text: name.into(), span };
-                self.no_member(&Ty::Named(id), &name);
+                self.no_member(ty, &name);
             }
             return None;
         };
-        let needs_action = entity.needs_action();
-        if self.body.this != Some(Ty::Named(id)) {
+        let needs_action = entity.needs_action(ty);
+        if self.body.this.as_ref() != Some(ty) {
             let help = format!("add an action or a function to `{type_name}` that does it");
             self.error_help(span, format!("only `{type_name}` can change its `{name}`"), help);
         } else if field.constant {
@@ -2582,7 +2620,7 @@ impl<'a> Checker<'a> {
             self.error_help(span, message, format!("`{type_name}` {}", self.why_action(id)));
         } else {
             self.changes(span, format!("changes `{name}`"));
-            return Some(field.ty);
+            return Some(field.ty.fill(&self.types[id].known(ty.args())));
         }
         None
     }
@@ -2599,19 +2637,19 @@ impl<'a> Checker<'a> {
     fn place(&mut self, place: &Expr) -> Option<Ty> {
         if let ExprKind::Name(name) = &place.kind
             && self.local(name).is_none()
-            && let Some(Ty::Named(id)) = self.body.this
-            && self.entity(id).is_some()
-            && !matches!(self.member(&Ty::Named(id), name), Found::Nothing)
+            && let Some(this) = self.body.this.clone()
+            && self.entity_of(&this).is_some()
+            && !matches!(self.member(&this, name), Found::Nothing)
         {
             self.uses_self(place.span);
-            return self.own_field(id, name, place.span);
+            return self.own_field(&this, name, place.span);
         }
         if let ExprKind::Member { object, name, .. } = &place.kind
-            && let Ty::Named(id) = self.silent(object)
-            && self.entity(id).is_some()
+            && let ty = self.silent(object)
+            && self.entity_of(&ty).is_some()
         {
             self.expr(object, None);
-            return self.own_field(id, &name.text, name.span);
+            return self.own_field(&ty, &name.text, name.span);
         }
         match &place.kind {
             ExprKind::Name(name) => {
@@ -3702,6 +3740,7 @@ impl<'a> Checker<'a> {
     fn make_generic(&mut self, name: &str, id: usize, variant: Option<usize>, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         let params = match (&self.types[id].kind, variant) {
             (TypeKindInfo::Data(fields), _) => fields.clone(),
+            (TypeKindInfo::Entity(entity), _) => entity.header.clone(),
             (TypeKindInfo::Enum(all), Some(i)) => all[i].1.clone(),
             _ => Vec::new(),
         };
@@ -4057,18 +4096,19 @@ impl<'a> Checker<'a> {
                 TypeKindInfo::Distinct(base) if name == "value" => {
                     return Found::Value { ty: base.clone(), computed: true };
                 }
-                TypeKindInfo::Entity(entity) => {
-                    if name == "id" {
-                        return Found::Value { ty: Ty::Id(*id), computed: true };
-                    }
-                    if let Some(field) = entity.fields.iter().find(|f| f.name == name) {
-                        return Found::Value { ty: field.ty.clone(), computed: false };
-                    }
-                    if let Some((_, ty)) = entity.views.iter().find(|(n, _)| n == name) {
-                        return Found::Value { ty: ty.clone(), computed: true };
-                    }
-                }
                 _ => {}
+            }
+        }
+        if let (Some(id), Some(entity)) = (ty.id(), self.entity_of(ty)) {
+            let fill = |t: &Ty| t.fill(&self.types[id].known(ty.args()));
+            if name == "id" {
+                return Found::Value { ty: Ty::Id(id, ty.args().to_vec()), computed: true };
+            }
+            if let Some(field) = entity.fields.iter().find(|f| f.name == name) {
+                return Found::Value { ty: fill(&field.ty), computed: false };
+            }
+            if let Some((_, ty)) = entity.views.iter().find(|(n, _)| n == name) {
+                return Found::Value { ty: fill(ty), computed: true };
             }
         }
         if let Some((i, known)) = self.own_member(ty, name) {
@@ -4581,7 +4621,7 @@ impl<'a> Checker<'a> {
         let value = &shown.1.value;
         match self.silent(value) {
             Ty::Unknown => {}
-            Ty::Named(id) if self.has_main_view(id) => {}
+            ty if self.entity_of(&ty).is_some() && self.has_main_view(ty.id().unwrap()) => {}
             ty if self.entity_of(&ty).is_some() => {
                 let message = format!("`{}` has no view to show", self.show(&ty));
                 self.error_help(value.span, message, "add `view { ... }` to it");
@@ -4604,7 +4644,7 @@ impl<'a> Checker<'a> {
             _ => return None,
         };
         let Ty::Named(store_id) = store else { return None };
-        let held = self.entity(store_id)?.tables.iter().find(|(n, _)| n == table)?.1;
+        let held = self.entity(store_id)?.tables.iter().find(|(n, _)| n == table)?.1.clone();
         if self.body.this != Some(Ty::Named(store_id)) || !self.body.in_action {
             self.quiet_args(args);
             let store_name = self.types[store_id].name.clone();
@@ -4620,8 +4660,8 @@ impl<'a> Checker<'a> {
         let signature = Signature {
             name: name.text.clone(),
             generics: Vec::new(),
-            params: vec![ParamInfo { name: "item".into(), ty: Ty::Named(held), has_default: false }],
-            result: if removes { Ty::Void } else { Ty::Named(held) },
+            params: vec![ParamInfo { name: "item".into(), ty: held.clone(), has_default: false }],
+            result: if removes { Ty::Void } else { held },
             fails: if removes { vec![still_used] } else { Vec::new() },
             passes_errors: false,
         };
@@ -4709,8 +4749,19 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         };
         self.note_type(at, &Ty::Named(id));
-        if !self.types[id].generics.is_empty() && matches!(self.types[id].kind, TypeKindInfo::Data(_)) {
-            return self.make_generic(name, id, None, types, args, span, expected);
+        if !self.types[id].generics.is_empty() && matches!(self.types[id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Entity(_)) {
+            let made = self.make_generic(name, id, None, types, args, span, expected);
+            if let Some(entity) = self.entity_of(&made) {
+                let (blocked, has_table) = (entity.needs_action(&made) && !self.body.in_action, entity.in_tables.contains(&made));
+                if blocked {
+                    let help = format!("`{name}` {}", self.why_action(id));
+                    self.error_help(at, format!("`{name}` can only be created in an action"), help);
+                }
+                if has_table {
+                    self.for_tables.insert(span);
+                }
+            }
+            return made;
         }
         if !types.is_empty() {
             self.error(at, format!("`{name}` does not take types in `< >`"));
@@ -4724,7 +4775,10 @@ impl<'a> Checker<'a> {
                 return Ty::Named(id);
             }
             TypeKindInfo::Entity(entity) => {
-                let (header, blocked) = (entity.header.clone(), entity.needs_action() && !self.body.in_action);
+                let (header, blocked) = (entity.header.clone(), entity.needs_action(&Ty::Named(id)) && !self.body.in_action);
+                if !entity.in_tables.is_empty() {
+                    self.for_tables.insert(span);
+                }
                 if blocked {
                     let help = format!("`{name}` {}", self.why_action(id));
                     self.error_help(at, format!("`{name}` can only be created in an action"), help);
@@ -5103,7 +5157,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
             format!("Task{result}{fails}")
         }
-        Ty::Id(id) => format!("Id<{}>", name(*id)),
+        Ty::Id(id, args) if args.is_empty() => format!("Id<{}>", name(*id)),
+        Ty::Id(id, args) => format!("Id<{}<{}>>", name(*id), list(args, ", ")),
         Ty::Void => "void".into(),
         Ty::List(t) if matches!(**t, Ty::Func { .. }) || matches!(&**t, Ty::Task(_, fails) if !fails.is_empty()) => format!("({})[]", write_type(t, name)),
         Ty::List(t) => format!("{}[]", write_type(t, name)),
@@ -5158,7 +5213,7 @@ fn is_short_variant(expr: &Expr) -> bool {
 }
 
 /// Whether some type could be both, whatever their type parameters stand for.
-fn overlap(a: &Ty, b: &Ty) -> bool {
+pub(crate) fn overlap(a: &Ty, b: &Ty) -> bool {
     let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| overlap(a, b));
     match (a, b) {
         (Ty::Param(_), _) | (_, Ty::Param(_)) => true,
@@ -5166,7 +5221,7 @@ fn overlap(a: &Ty, b: &Ty) -> bool {
         (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => overlap(a, b),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => overlap(a, c) && overlap(b, d),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
-        (Ty::Generic(i, a), Ty::Generic(j, b)) => i == j && all(a, b),
+        (Ty::Generic(i, a), Ty::Generic(j, b)) | (Ty::Id(i, a), Ty::Id(j, b)) => i == j && all(a, b),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => all(a, b) && overlap(ra, rb),
         _ => a == b,
     }
@@ -5257,7 +5312,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
             unify(a, c, known, name);
             unify(b, d, known, name);
         }
-        (Ty::Generic(a, x), Ty::Generic(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
+        (Ty::Generic(a, x), Ty::Generic(b, y)) | (Ty::Id(a, x), Ty::Id(b, y)) if a == b => x.iter().zip(y).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name)),
         (Ty::Func { params: a, result: ra, .. }, Ty::Func { params: b, result: rb, .. }) => {
             a.iter().zip(b).for_each(|(a, b)| unify(a, b, known, name));
