@@ -24,7 +24,8 @@ while its code waits and can be used without a mouse. Text can be written with i
 screen readers are still to come. The
 interpreter saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
 and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains the interpreter and
-the source. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
+the source. On Linux, `invar build --native` makes real machine code with LLVM, so far only from programs that use numbers,
+text, functions, conditions and loops. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
 circles of references is freed in small steps.
 
 - [SPEC.md](SPEC.md): the language
@@ -43,7 +44,10 @@ cargo run -- run ../samples/08_todo_app.invar
 cargo run -- test ../samples/12_invoicing_app.invar
 cargo run -- check ../samples/12_invoicing_app.invar
 cargo run --release -- build ../samples/12_invoicing_app.invar -o invoicing
+cargo run --release -- build --native ../samples/01_hello.invar -o hello
 ```
+
+`--native`, and its tests, need `clang` 15 or newer; it was tried with 18.
 
 On Windows, Smart App Control blocks programs you compile yourself. WSL is one way to run them, and it can show windows too.
 

@@ -13,7 +13,8 @@ const USAGE: &str = "Usage:
   invar run <file.invar> [arguments]...   run a program
   invar test <file.invar>...              run the tests in files
   invar release <file.invar>...           record the current versions of saved stores
-  invar build <file.invar> [-o <output>]  make a program that runs without Invar";
+  invar build [--native] <file.invar> [-o <output>]
+                                          make a program that runs without Invar; with `--native`, of machine code";
 
 fn main() -> ExitCode {
     if let Some(packed) = bundle::own() {
@@ -26,11 +27,14 @@ fn main() -> ExitCode {
             "test" => for_each(files, test),
             "release" => for_each(files, release),
             "run" => for_each(&files[..1], |file, sources| run(file, sources, files)),
-            "build" => match files {
-                [file] => for_each(&files[..1], |_, sources| build(file, sources, None)),
-                [file, option, output] if option == "-o" => for_each(&files[..1], |_, sources| build(file, sources, Some(output))),
-                _ => usage(),
-            },
+            "build" => {
+                let native = files[0] == "--native";
+                match &files[usize::from(native)..] {
+                    [file] => for_each(std::slice::from_ref(file), |_, sources| build(file, sources, native, None)),
+                    [file, option, output] if option == "-o" => for_each(std::slice::from_ref(file), |_, sources| build(file, sources, native, Some(output))),
+                    _ => usage(),
+                }
+            }
             _ => usage(),
         },
         _ => usage(),
@@ -179,17 +183,22 @@ fn run_packed(packed: &bundle::Packed) -> u8 {
     1
 }
 
-fn build(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
+fn build(file: &str, sources: &Sources, native: bool, output: Option<&String>) -> u8 {
     if cfg!(target_os = "macos") {
         eprintln!("error: `invar build` does not work on macOS yet");
         return 1;
     }
-    let has_window = match invar::has_window(sources) {
-        Ok(has_window) => has_window,
+    let output = output.map_or_else(|| Path::new(file).with_extension(std::env::consts::EXE_EXTENSION), PathBuf::from);
+    let built = if native {
+        invar::native(sources).map(|code| bundle::build_native(&code, &output))
+    } else {
+        invar::has_window(sources).map(|has_window| bundle::build(sources, has_window, &output))
+    };
+    let result = match built {
+        Ok(result) => result,
         Err(report) => return refuse(file, sources, "be built", &report),
     };
-    let output = output.map_or_else(|| Path::new(file).with_extension(std::env::consts::EXE_EXTENSION), PathBuf::from);
-    match bundle::build(sources, has_window, &output) {
+    match result {
         Ok(()) => {
             println!("{}", output.display());
             0

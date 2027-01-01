@@ -2013,14 +2013,15 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
         let result = match op {
             Add | AddWrap => a.checked_add(b),
             Sub | SubWrap => a.checked_sub(b),
-            Mul | MulWrap => a.checked_mul(b),
+            Mul => a.checked_mul(b),
+            // Two large `UInt64` do not even fit here, but the low bits are right, and only those count.
+            MulWrap => Some(a.wrapping_mul(b)),
             _ if b == 0 => return crash(span, "this divides by zero"),
             Div => a.checked_div(b),
             _ => a.checked_rem(b),
         };
         match result {
             Some(n) if (low..=high).contains(&n) => Ok(n),
-            // The widest type is 64 bits, so the exact result of a wrapping operation always exists.
             Some(n) if matches!(op, AddWrap | SubWrap | MulWrap) => Ok((n - low).rem_euclid(high - low + 1) + low),
             _ => crash(span, "the result is too large for its type"),
         }

@@ -31,13 +31,14 @@ pub struct Report {
     pub skipped: Vec<String>,
 }
 
-/// What the interpreter needs to know about a checked file.
+/// What the interpreter and the compiler need to know about a checked file.
 pub(crate) struct Program<'a> {
     pub types: Vec<TypeInfo<'a>>,
     /// The built-in types, by name.
     pub type_names: HashMap<String, Option<usize>>,
     /// The value of each constant.
     pub constants: Vec<&'a Expr>,
+    pub constant_types: Vec<Ty>,
     pub functions: Vec<FunctionInfo<'a>>,
     pub attached: Vec<Attached<'a>>,
     pub views: Vec<ViewInfo<'a>>,
@@ -116,8 +117,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
+    let Checker { types, names, constants, constant_types, functions, attached, views, notes, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, constant_types, functions, attached, views, notes, targets, globals, upgrades, captures, has_window })
 }
 
 fn prelude() -> &'static File {

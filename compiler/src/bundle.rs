@@ -9,6 +9,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MARK: &[u8; 16] = b"\x00invar program\x01\n";
+/// The very end of a program of machine code.
+const NATIVE_MARK: &[u8] = b"\x00invar native\x01\n";
 /// Length, checksum and mark.
 const TRAILER: usize = 8 + 8 + MARK.len();
 /// How much a signature can add. Real ones are far smaller.
@@ -33,8 +35,7 @@ fn pack(sources: &Sources, has_window: bool) -> Vec<u8> {
     add(&sources.versions);
     for (i, module) in sources.modules.iter().enumerate() {
         // Whoever gets the program should not see the folders of whoever built it.
-        let name = if i == 0 { module.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string() } else { format!("{}.invar", module.name.replace('.', "/")) };
-        add(&name);
+        add(&sources.short_path(i));
         add(&module.text);
     }
     let trailer = [(out.len() as u64).to_le_bytes(), checksum(&out).to_le_bytes()].concat();
@@ -128,39 +129,92 @@ fn prepare(program: &mut Vec<u8>, has_window: bool) {
     edit(program);
 }
 
-/// Writes an executable. It replaces only files that `build` made.
+/// Writes an executable that holds the interpreter and the program.
 pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), String> {
-    let shown = output.display();
-    let explain = |e: std::io::Error| format!("cannot write {shown}: {e}");
-    if output.is_dir() {
-        return Err(format!("{shown} is a folder; choose another name with `-o`"));
-    }
-    if output.exists() {
-        let made = File::open(output).and_then(|mut f| find(&mut f)).map_err(|e| format!("cannot read {shown}: {e}"))?;
-        if made.is_none() {
-            return Err(format!("{shown} exists and was not made by `invar build`; remove it, or choose another name with `-o`"));
-        }
-    }
+    check_output(output)?;
     let this = std::env::current_exe().map_err(|e| format!("cannot find invar itself: {e}"))?;
     let mut program = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
     prepare(&mut program, has_window);
     program.extend(pack(sources, has_window));
+    write(&this, &program, output)
+}
 
+/// Writes an executable of machine code. `code` is in LLVM's text format.
+#[cfg(target_os = "linux")]
+pub fn build_native(code: &str, output: &Path) -> Result<(), String> {
+    const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.o"));
+    check_output(output)?;
+    let folder = std::env::temp_dir().join(format!("invar_native_{}", std::process::id()));
+    std::fs::create_dir(&folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
+    let result = (|| {
+        let [source, runtime, made] = ["program.ll", "runtime.o", "program"].map(|name| folder.join(name));
+        for (path, bytes) in [(&source, code.as_bytes()), (&runtime, RUNTIME)] {
+            std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        let mut clang = std::process::Command::new("clang");
+        clang.args(["-O2", "-s", "-Wl,--gc-sections", "-Wno-override-module"]).args([&source, &runtime]).args(["-lm", "-lpthread", "-ldl", "-o"]).arg(&made);
+        let done = clang.output().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "`--native` needs `clang`, version 15 or newer; install it, for example with `apt install clang`".to_string(),
+            _ => format!("cannot start clang: {e}"),
+        })?;
+        if !done.status.success() {
+            return Err(format!("clang could not make the program:\n{}", String::from_utf8_lossy(&done.stderr)));
+        }
+        let mut program = std::fs::read(&made).map_err(|e| format!("cannot read {}: {e}", made.display()))?;
+        program.extend(NATIVE_MARK);
+        write(&made, &program, output)
+    })();
+    let _ = std::fs::remove_dir_all(&folder);
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn build_native(_code: &str, _output: &Path) -> Result<(), String> {
+    Err("`--native` works only on Linux so far".into())
+}
+
+/// Refuses to replace anything that `build` did not make.
+fn check_output(output: &Path) -> Result<(), String> {
+    let shown = output.display();
+    if output.is_dir() {
+        return Err(format!("{shown} is a folder; choose another name with `-o`"));
+    }
+    if output.exists() {
+        let made = File::open(output).and_then(|mut f| Ok(is_native(&mut f)? || find(&mut f)?.is_some())).map_err(|e| format!("cannot read {shown}: {e}"))?;
+        if !made {
+            return Err(format!("{shown} exists and was not made by `invar build`; remove it, or choose another name with `-o`"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `build_native` made a file.
+fn is_native(file: &mut File) -> std::io::Result<bool> {
+    let size = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(size.saturating_sub(NATIVE_MARK.len() as u64)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    Ok(end == NATIVE_MARK)
+}
+
+/// Writes an executable in one step. It can be used by whoever can use `like`.
+fn write(like: &Path, program: &[u8], output: &Path) -> Result<(), String> {
+    let shown = output.display();
     let mut name = output.file_name().ok_or_else(|| format!("{shown} is not a file name"))?.to_os_string();
     name.push(format!(".{}.new", std::process::id()));
     let next = output.with_file_name(name);
     let write = || {
         let mut file = File::create_new(&next)?;
-        file.write_all(&program)?;
+        file.write_all(program)?;
         file.sync_all()?;
         drop(file);
         // So that it can be started.
-        std::fs::set_permissions(&next, std::fs::metadata(&this)?.permissions())?;
+        std::fs::set_permissions(&next, std::fs::metadata(like)?.permissions())?;
         std::fs::rename(&next, output)
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&next);
-        explain(e)
+        format!("cannot write {shown}: {e}")
     })
 }
 

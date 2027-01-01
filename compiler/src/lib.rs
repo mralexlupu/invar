@@ -1,4 +1,4 @@
-//! The Invar compiler. So far it checks source code and runs it with an interpreter.
+//! The Invar compiler. It checks source code and runs it with an interpreter. Simple programs it can also turn into machine code.
 
 pub mod ast;
 pub mod check;
@@ -9,6 +9,7 @@ mod foreign;
 mod json;
 pub mod lexer;
 mod library;
+mod native;
 pub mod parser;
 mod patterns;
 mod run;
@@ -70,6 +71,11 @@ pub fn release(sources: &Sources) -> Result<(String, Vec<(String, u32)>), Report
 /// Whether a program opens a window. Fails with a report if it cannot run.
 pub fn has_window(sources: &Sources) -> Result<bool, Report> {
     checked(sources, |program| program.has_window)
+}
+
+/// Turns a program into LLVM's text format. What cannot be compiled yet is an error in the report.
+pub fn native(sources: &Sources) -> Result<String, Report> {
+    checked(sources, |program| native::write(sources, program))?.map_err(|problem| Report { errors: vec![problem], skipped: Vec::new() })
 }
 
 /// Does something with a program that has no mistakes and uses nothing that is not supported yet.

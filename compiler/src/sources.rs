@@ -118,6 +118,19 @@ impl Sources {
         diag.render(&module.path, &module.text)
     }
 
+    /// The path of a module as seen from the program, without the folders of whoever built it.
+    pub fn short_path(&self, module: usize) -> String {
+        let Module { name, path, .. } = &self.modules[module];
+        if module == 0 { path.rsplit(['/', '\\']).next().unwrap_or_default().to_string() } else { format!("{}.invar", name.replace('.', "/")) }
+    }
+
+    /// As `render`, for a program that others get.
+    pub(crate) fn render_without_folders(&self, diag: &Diag) -> String {
+        let (module, diag) = self.locate(diag);
+        let index = self.modules.iter().position(|m| std::ptr::eq(m, module)).unwrap_or(0);
+        diag.render(&self.short_path(index), &module.text)
+    }
+
     pub(crate) fn text_at(&self, span: Span) -> &str {
         let module = self.module_at(span.start);
         module.text.get(span.start - module.base..span.end - module.base).unwrap_or_default()

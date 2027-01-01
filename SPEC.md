@@ -6,7 +6,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 **Purpose:** describe your business, and get a safe app for desktop, web, cloud and mobile.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
 **Targets:** desktop apps on Windows, macOS and Linux, web apps, cloud services, and mobile apps on Android and iOS.
-**Direction:** programs are compiled. No code generator exists yet; an interpreter runs them for now.
+**Direction:** programs are compiled. So far only simple ones can be (section 12); an interpreter runs the others.
 **Built so far:** desktop only, shipped as one native executable. Section 15 has the open questions about the others.
 **Not a target:** kernels, hard real-time, embedded devices.
 
@@ -565,12 +565,18 @@ A single file outside a package needs no declaration.
 - `invar build app.invar` checks the program and makes one executable, `app` or `app.exe`, for the system it runs on.
   `-o` chooses another name. It replaces only a file that it made before.
 - The executable needs neither Invar nor the source files. It contains the interpreter and the source, so anyone who
-  has it can read the source. Compiling to machine code comes later.
+  has it can read the source.
 - It also contains `app.versions`, so it upgrades the files of its users.
 - All its arguments belong to the program. If the program fails, it names the file and line, but not the folders of
   whoever built it.
 - On Windows, a program with a window opens no console, and shows a failure in a dialog. The executable is not signed:
   sign it after building.
+- `invar build --native app.invar` makes machine code instead, with LLVM. It works on Linux and needs `clang`. The executable
+  has no interpreter, and of the source only the lines that its messages show.
+  - So far it covers whole numbers, `Float`, `Bool`, `Char` and `String`, constants, functions that cannot fail and have no
+    type parameters, `if`, `match` on plain values, `while`, `for` over a range, and `print`.
+  - Anything else that the program uses is an error while building. What is compiled does the same as in the interpreter,
+    including the messages of bugs.
 - macOS is not supported yet, because every change to an executable there needs a new signature.
 - On Linux it needs a system with the same or newer basic libraries, so build on the oldest one you support.
 
@@ -1055,7 +1061,7 @@ and a service can have millions of users, who work with their own data, shared d
 
 ### What does the compiler produce?
 - **Proposal:** machine code for desktop, servers and phones, and WebAssembly for browsers, from one intermediate form.
-- LLVM makes the final code, because it covers all these targets. The cost is a large dependency and slower builds.
+- LLVM makes the final code, as `--native` does already on Linux, because it covers all these targets. The cost is a large dependency and slower builds.
   Cranelift is smaller and faster, but does not make WebAssembly.
 - The compiler knows which functions can suspend (section 8). It turns those into steps that can stop and go on, so tasks need
   no stacks of their own, which WebAssembly does not offer in every browser.
