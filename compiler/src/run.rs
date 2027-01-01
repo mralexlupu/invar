@@ -2,6 +2,7 @@
 //!
 //! The checker has already ruled out wrong types, so this code reports only what can go wrong while running.
 
+mod actors;
 mod circles;
 mod parallel;
 mod pipelines;
@@ -10,6 +11,7 @@ mod turns;
 mod upgrades;
 mod windows;
 
+pub(crate) use actors::ActorEnd;
 pub(crate) use pipelines::Pipeline;
 
 use crate::ast::*;
@@ -865,7 +867,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         self.constants[id] = Constant::Running;
         let result = match self.expr(value, &mut Env::default()) {
-            Ok(found) if self.is_task && any_inside(&found, &mut |v| matches!(v, Value::Mutex(_) | Value::Atomic(_) | Value::Buffer(_))) => {
+            Ok(found) if self.is_task && any_inside(&found, &mut |v| matches!(v, Value::Mutex(_) | Value::Actor(_) | Value::Atomic(_) | Value::Buffer(_))) => {
                 // Each task has constants of its own, so this would not be the one that others see.
                 crash(span, format!("the constant `{name}` holds something that can change, so a parallel task cannot use it; pass what the task needs instead"))
             }
@@ -1382,6 +1384,9 @@ impl<'a, 'o> Machine<'a, 'o> {
                 if let ExprKind::Name(first) = &object.kind
                     && let Some(scope) = local(env, first).and_then(|slot| if let Value::Scope(scope) = &*slot.borrow() { Some(scope.clone()) } else { None })
                 {
+                    if name.text == "actor" {
+                        return self.start_actor(&scope, args, span, env).map(Some);
+                    }
                     let [arg] = args else { return unsupported(span, "this") };
                     if name.text == "start" {
                         let function = self.expr(&arg.value, env)?;
@@ -2121,6 +2126,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Receiver(_) => "Receiver",
         Value::Pipeline(_) => "Pipeline",
         Value::Mutex(_) => "Mutex",
+        Value::Actor(_) => "Actor",
         Value::Buffer(_) => "Buffer",
         Value::File(_) => "File",
         Value::Atomic(_) => "Atomic",

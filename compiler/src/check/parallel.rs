@@ -161,6 +161,10 @@ impl Checker<'_> {
             }
             return ty;
         }
+        if name.text == "actor" {
+            self.impure(span, "starts an actor".into());
+            return self.actor_call(&scope_name, args, span);
+        }
         if name.text != "spawn" {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
@@ -175,13 +179,7 @@ impl Checker<'_> {
             return Ty::Unknown;
         };
         let ty = match &value.kind {
-            ExprKind::Closure { params, body, .. } if params.is_empty() => {
-                self.open_border(true);
-                let ty = self.separate(|c| c.closure(params, &[], body, None, value.span));
-                let border = self.body.borders.pop().expect("added above");
-                self.close_border(border, value.span);
-                ty
-            }
+            ExprKind::Closure { params, body, .. } if params.is_empty() => self.task_closure(body, value.span),
             ExprKind::Name(function) if self.local(function).is_none() && self.names.functions.contains_key(function) => {
                 let ty = self.separate(|c| c.expr(value, None));
                 if self.functions[self.names.functions[function]].foreign.is_some() {
@@ -216,6 +214,149 @@ impl Checker<'_> {
             return Ty::Unknown;
         }
         self.spawned(ty, value.span, scope_name, form)
+    }
+
+    /// The type of a closure without parameters that runs as a parallel task.
+    fn task_closure(&mut self, body: &Body_, span: Span) -> Ty {
+        self.open_border(true);
+        let ty = self.separate(|c| c.closure(&[], &[], body, None, span));
+        let border = self.body.borders.pop().expect("added above");
+        self.close_border(border, span);
+        ty
+    }
+
+    /// `Actor<Stock>`
+    pub(super) fn actor_type(&mut self, args: &[Type], span: Span) -> Ty {
+        let ty = if let [entity] = args { self.resolve(entity) } else { Ty::Void };
+        if ty == Ty::Unknown || self.entity_of(&ty).is_some() {
+            return Ty::Actor(Box::new(ty));
+        }
+        self.error_help(span, "`Actor` needs an entity", "write something like `Actor<Stock>`");
+        Ty::Unknown
+    }
+
+    /// `s.actor(() => Stock())`
+    fn actor_call(&mut self, scope_name: &str, args: &[Arg], span: Span) -> Ty {
+        let form = format!("write a closure that makes an entity, as in `{scope_name}.actor(() => Stock())`");
+        let (value, rest) = match args {
+            [Arg { label: None, value }, rest @ ..] => (value, rest),
+            _ => {
+                self.quiet_args(args);
+                self.error_help(span, "`actor` takes a closure without parameters", form);
+                return Ty::Unknown;
+            }
+        };
+        match rest {
+            [] => {}
+            [Arg { label: Some(label), value }] if label.text == "waiting" => self.check(value, &Ty::Int),
+            _ => {
+                self.quiet_args(rest);
+                self.error_help(span, "`actor` takes a closure and `waiting`", form.clone());
+            }
+        }
+        let ty = match &value.kind {
+            ExprKind::Closure { params, body, .. } if params.is_empty() => self.task_closure(body, value.span),
+            _ => {
+                self.quiet_args(&args[..1]);
+                self.error_help(value.span, "`actor` takes a closure without parameters", form);
+                return Ty::Unknown;
+            }
+        };
+        let Ty::Func { result, fails, .. } = ty else { return Ty::Unknown };
+        for fail in &fails {
+            self.must_be_sendable(fail, "an error of this task cannot leave it", value.span);
+        }
+        self.scope_fails(scope_name, &fails, value.span);
+        if *result == Ty::Unknown || self.entity_of(&result).is_some() {
+            return Ty::Actor(result);
+        }
+        let message = format!("an actor owns an entity, and this gives `{}`", self.show(&result));
+        self.error_help(value.span, message, form);
+        Ty::Unknown
+    }
+
+    /// `actor.tell(...)`
+    pub(super) fn tell_call(&mut self, function: &'static Function, known: Known, args: &[Arg], span: Span) -> Ty {
+        let signature = self.bare_signature(function, true);
+        let (ty, sink) = self.collect(|c| c.call(signature, known, &[], args, span, None));
+        if !sink.fails.is_empty() {
+            let message = format!("this can fail with `{}`, and nobody would know", self.show_all(&sink.fails));
+            self.error_help(span, message, "handle it inside with `catch`, or use `ask`");
+        }
+        ty
+    }
+
+    /// `race([...])` and `first_success([...])`. The functions in the list can have different errors.
+    pub(super) fn race_call(&mut self, name: &str, args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        self.impure(span, format!("uses `{name}`"));
+        let form = format!("write something like `{name}([() => load(near), () => load(far)])`");
+        let [Arg { label: None, value }] = args else {
+            self.quiet_args(args);
+            self.error_help(span, format!("`{name}` takes a list of functions"), form);
+            return Ty::Unknown;
+        };
+        let works: Vec<&Expr> = if let ExprKind::List(items) = &value.kind { items.iter().collect() } else { Vec::new() };
+        if works.is_empty() {
+            let ty = self.separate(|c| c.expr(value, None));
+            return match ty {
+                Ty::Unknown => Ty::Unknown,
+                Ty::List(work) => match *work {
+                    Ty::Func { sendable: true, params, result, fails } if params.is_empty() => {
+                        self.must_be_sendable(&result, "the result of this work cannot leave its task", span);
+                        self.raise(&fails, span);
+                        *result
+                    }
+                    other => {
+                        let message = format!("`{name}` needs a list of `sendable` functions without parameters, and these are `{}`", self.show(&other));
+                        self.error_help(value.span, message, form);
+                        Ty::Unknown
+                    }
+                },
+                other => {
+                    let message = format!("`{name}` takes a list of functions, and this is `{}`", self.show(&other));
+                    self.error_help(value.span, message, form);
+                    Ty::Unknown
+                }
+            };
+        }
+        let result = expected.filter(|e| !is_open(e) && **e != Ty::Void).cloned().unwrap_or_else(|| Ty::Param("?result".into()));
+        let wanted = Ty::Func { sendable: true, params: Vec::new(), result: Box::new(result), fails: Vec::new() };
+        let (mut all, mut errors) = (Ty::Never, Vec::new());
+        for work in works {
+            let ty = self.separate(|c| c.expr(work, Some(&wanted)));
+            let Ty::Func { sendable, params, result, fails } = ty else {
+                if ty != Ty::Unknown {
+                    self.error_help(work.span, format!("this is `{}`, not a function", self.show(&ty)), "put `() =>` before it");
+                }
+                all = Ty::Unknown;
+                continue;
+            };
+            if !params.is_empty() {
+                self.error_help(work.span, "this function takes values, and it gets none", form.clone());
+                all = Ty::Unknown;
+                continue;
+            }
+            if !sendable {
+                let why = self.stuck.get(&work.span).cloned().unwrap_or_else(|| ANY_FUNCTION.into());
+                self.error(work.span, format!("this function cannot go to a parallel task, because {why}"));
+            }
+            self.must_be_sendable(&result, "the result of this work cannot leave its task", work.span);
+            for fail in fails {
+                self.must_be_sendable(&fail, "an error of this work cannot leave its task", work.span);
+                if !errors.contains(&fail) {
+                    errors.push(fail);
+                }
+            }
+            match self.join(&all, &result) {
+                Some(joined) => all = joined,
+                None => {
+                    let message = format!("this gives `{}`, but the ones before give `{}`", self.show(&result), self.show(&all));
+                    self.error(work.span, message);
+                }
+            }
+        }
+        self.raise(&errors, span);
+        all
     }
 
     /// Adds a stage to a pipeline, or starts one, or does the same work on every element of a list.

@@ -36,7 +36,7 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<Ty>, S
                 match part {
                     Ty::Func { .. } => problem = Some("it holds a function".to_string()),
                     Ty::Pointer => problem = Some("a `Pointer` means nothing once the program has ended".into()),
-                    Ty::Task(..) | Ty::Pipeline(..) | Ty::Scope | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::File => problem = Some("it belongs to the running program".into()),
+                    Ty::Task(..) | Ty::Pipeline(..) | Ty::Scope | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Actor(_) | Ty::Atomic | Ty::File => problem = Some("it belongs to the running program".into()),
                     Ty::Buffer(_) => problem = Some("a `Buffer` can change outside actions; `freeze` it and keep the list".into()),
                     Ty::Bytes => problem = Some("`Bytes` cannot be saved yet".into()),
                     Ty::Named(id) | Ty::Generic(id, _) => match &types[*id].kind {

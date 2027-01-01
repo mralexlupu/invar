@@ -10,6 +10,10 @@
 trait Global {
     @io void print(String text)
     @io (Sender<X>, Receiver<X>) channel<X>(Int capacity)
+    // The result or error of the first one to finish. The checker works out its type and the errors.
+    @io @called X race<X>((() => X)[] works)
+    // The first result. If all fail, the error of the last one in the list.
+    @io @called X first_success<X>((() => X)[] works)
 }
 
 trait Fs {
@@ -121,6 +125,14 @@ trait Mutex {
     @io void update((T) => T change)
     // The same, and gives the second value of the pair.
     @io R update_with<R>((T) => (T, R) change)
+}
+
+// T is the entity, which never leaves the domain of the actor.
+trait Actor {
+    // Waits for the result.
+    @io @called R ask<R: Sendable>(sendable (T) => R work)
+    // Goes on at once. The checker makes sure that `work` cannot fail, because nobody would know.
+    @io @called void tell(sendable (T) => void work)
 }
 
 trait Atomic {

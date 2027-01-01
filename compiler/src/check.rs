@@ -1402,6 +1402,10 @@ impl<'a> Checker<'a> {
         if ["Bytes", "Task", "Sender", "Receiver", "Mutex", "Atomic"].contains(&name.as_str()) {
             return self.parallel_type(name, args, span);
         }
+        // A program may have an `Actor` of its own, such as one in a film.
+        if name == "Actor" && !self.names.types.contains_key(name) {
+            return self.actor_type(args, span);
+        }
         if name == "Pipeline" && self.in_library {
             let item = self.resolve(&args[0]);
             return Ty::Pipeline(Box::new(item), args[1..].iter().map(|a| self.resolve(a)).collect());
@@ -1581,7 +1585,7 @@ impl<'a> Checker<'a> {
                 let mut all = |types: &[Ty]| types.iter().all(|t| self.satisfies_inner(t, bound, open));
                 match ty {
                     Ty::Float => *bound == Bound::Eq,
-                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
+                    Ty::Func { .. } | Ty::Void | Ty::Errors(_) | Ty::Scope | Ty::Task(..) | Ty::Pipeline(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Actor(_) | Ty::Atomic | Ty::Buffer(_) | Ty::File | Ty::Range => false,
                     Ty::List(a) | Ty::Set(a) | Ty::Optional(a) => all(&[(**a).clone()]),
                     Ty::Map(a, b) | Ty::Entry(a, b) => all(&[(**a).clone(), (**b).clone()]),
                     Ty::Tuple(ts) => all(ts),
@@ -3330,7 +3334,7 @@ impl<'a> Checker<'a> {
                         let message = format!("`{}` cannot be written as text", self.show(&ty));
                         if matches!(ty.present(), Ty::Void | Ty::Func { .. } | Ty::Task(..) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Buffer(_) | Ty::File | Ty::Range) {
                             self.error(value.span, message);
-                        } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Atomic) {
+                        } else if matches!(ty.present(), Ty::Mutex(_) | Ty::Actor(_) | Ty::Atomic) {
                             self.error_help(value.span, message, "read its value with `.get()`");
                         } else if *ty.present() == Ty::Bytes {
                             self.error_help(value.span, message, "write `.hex()` or `.length`");
@@ -4227,12 +4231,13 @@ impl<'a> Checker<'a> {
             Ty::Bytes => "Bytes",
             Ty::Atomic => "Atomic",
             Ty::File => "File",
-            Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) | Ty::Mutex(value) => {
+            Ty::Task(value, _) | Ty::Sender(value) | Ty::Receiver(value) | Ty::Mutex(value) | Ty::Actor(value) => {
                 known.insert("T".into(), (**value).clone());
                 match ty {
                     Ty::Task(..) => "Task",
                     Ty::Sender(_) => "Sender",
                     Ty::Mutex(_) => "Mutex",
+                    Ty::Actor(_) => "Actor",
                     _ => "Receiver",
                 }
             }
@@ -4572,6 +4577,9 @@ impl<'a> Checker<'a> {
                         }
                         self.remember(&this, &found, name, function.span);
                     }
+                    if let (Found::Library(..), "race" | "first_success") = (&found, name.as_str()) {
+                        return (self.race_call(name, args, span, expected), false);
+                    }
                     let ty = self.call_found(found, name, types, args, span, expected);
                     self.check_channel(&ty, span);
                     return (ty, false);
@@ -4756,6 +4764,9 @@ impl<'a> Checker<'a> {
             Found::Library(function, known) => {
                 if has_attribute(function, "io") {
                     self.impure(span, format!("uses `{name}`"));
+                }
+                if name == "tell" {
+                    return self.tell_call(function, known, args, span);
                 }
                 if has_attribute(function, "parallel") || has_attribute(function, "stage") {
                     return self.pipeline_call(function, known, types, args, span, expected);
@@ -4986,7 +4997,9 @@ impl<'a> Checker<'a> {
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
             };
-            if ty.is_optional() {
+            // What an actor gives is only passed on.
+            let may_be_none = signature.passes_errors && signature.name == "ask";
+            if ty.is_optional() && !may_be_none {
                 self.error_help(span, format!("`{name}` of `{}` would be `{}`, but type parameters cannot be optional", signature.name, self.show(&ty)), "remove missing values first, with `filter` or `??`");
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
@@ -5214,6 +5227,7 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Sender(t) => format!("Sender<{}>", write_type(t, name)),
         Ty::Receiver(t) => format!("Receiver<{}>", write_type(t, name)),
         Ty::Mutex(t) => format!("Mutex<{}>", write_type(t, name)),
+        Ty::Actor(t) => format!("Actor<{}>", write_type(t, name)),
         Ty::Atomic => "Atomic".into(),
         Ty::File => "File".into(),
         Ty::Range => "range".into(),
@@ -5270,6 +5284,7 @@ fn library_group(ty: &Ty) -> &'static str {
         Ty::Sender(_) => "Sender",
         Ty::Receiver(_) => "Receiver",
         Ty::Mutex(_) => "Mutex",
+        Ty::Actor(_) => "Actor",
         Ty::Atomic => "Atomic",
         Ty::File => "File",
         _ => "",
@@ -5315,7 +5330,7 @@ pub(crate) fn overlap(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Param(_), _) | (_, Ty::Param(_)) => true,
         (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) | (Ty::Optional(a), Ty::Optional(b)) | (Ty::Buffer(a), Ty::Buffer(b)) => overlap(a, b),
-        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => overlap(a, b),
+        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Actor(a), Ty::Actor(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => overlap(a, b),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => overlap(a, c) && overlap(b, d),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
         (Ty::Generic(i, a), Ty::Generic(j, b)) | (Ty::Id(i, a), Ty::Id(j, b)) => i == j && all(a, b),
@@ -5404,7 +5419,7 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         (Ty::Optional(_), Ty::None) => {}
         (Ty::Optional(a), _) => unify(a, found, known, name),
         (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) | (Ty::Buffer(a), Ty::Buffer(b)) | (Ty::Task(a, _), Ty::Task(b, _)) => unify(a, b, known, name),
-        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) => unify(a, b, known, name),
+        (Ty::Sender(a), Ty::Sender(b)) | (Ty::Receiver(a), Ty::Receiver(b)) | (Ty::Mutex(a), Ty::Mutex(b)) | (Ty::Actor(a), Ty::Actor(b)) => unify(a, b, known, name),
         (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Entry(a, b), Ty::Entry(c, d)) => {
             unify(a, c, known, name);
             unify(b, d, known, name);

@@ -118,7 +118,7 @@ impl Token {
         Arc::new(Token { cancelled: AtomicBool::new(false), outer })
     }
     /// Whether this belongs to work that `other` stands for, or to something inside it.
-    fn is_inside(&self, other: &Token) -> bool {
+    pub fn is_inside(&self, other: &Token) -> bool {
         std::ptr::eq(self, other) || self.outer.as_ref().is_some_and(|t| t.is_inside(other))
     }
     pub fn is_cancelled(&self) -> bool {

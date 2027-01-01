@@ -474,6 +474,35 @@ var! (user, orders) = parallel (try load_user(id), try load_orders(id))
 - The functions and expressions follow the rules of `s.spawn`.
 - The first error cancels the others. What finished items did is not undone.
 
+### Racing
+```
+Page page = try race([() => try load(near), () => try load(far)])
+```
+- `race(works)` runs all functions as parallel tasks. It gives the result or error of the first one to finish, and cancels the
+  others. It returns once they have stopped, so C code that is running finishes first.
+- `first_success(works)` passes over errors. If all fail, it fails with the error of the last one in the list.
+- Both panic if the list is empty. A list that is not written out in the call needs the type `(sendable () => T)[]`.
+
+### Actors
+```
+scope s {
+    var! shop = s.actor(() => Stock())
+    shop.tell(stock => { stock.add(5) catch return })
+    Int left = shop.ask(stock => stock.count)
+}
+```
+- `s.actor(make)` runs `make` in a new domain, which owns the entity or store that it gives. The result is an `Actor<Stock>`,
+  which is sendable. The entity itself never leaves its domain.
+- `ask(f)` runs `f` there and waits for its result. It fails with the errors of `f`. `tell(f)` does not wait for `f`, which must
+  handle its own errors. It waits only if 1,000 calls are waiting already; `s.actor(make, waiting: 50)` changes that.
+- `f` must be `sendable`, and so must its result. Calls run one at a time in the order they arrive, and each one ends before
+  the next begins, even if it waits for something. So no locks are needed.
+- An actor that asks itself would wait forever, so the program stops with an error. The same happens if actors ask each other
+  in a circle and nothing else is going on.
+- The actor ends when nothing refers to it any more and its calls are done. The scope waits for that, so do not keep an actor in
+  a variable outside its scope.
+- A type of your own that is named `Actor` takes the place of this one.
+
 ### Pipelines
 ```
 Saved[] saved = try photos.pipeline()
@@ -765,11 +794,6 @@ T twice<T: Number>(T x) => x + x
   follows the user's language.
 
 ### Different work at the same time
-```
-Page page = try race([() => try load(near), () => try load(far)])
-```
-- `race(works)` gives the result or error of the first one to finish and cancels the others. `first_success(works)` passes over
-  errors, and fails with the last one if all fail. Both panic if the list is empty.
 - `retry(times: 3, wait: Duration.seconds(1), work)` tries again after an error. The last error leaves the call.
 - `every(Duration.minutes(5), work)` repeats until its task is cancelled or `work` fails. Runs never overlap.
 - `var! limit = Limit(4)` lets at most four tasks at a time into `limit.run(work)`; others wait. A `Limit` is sendable.
@@ -780,23 +804,6 @@ Page page = try race([() => try load(near), () => try load(far)])
   `news.receiver()` joins and `news.send(x)` sends. The sender waits for the slowest receiver.
 - `receiver.debounce(Duration.millis(300))` gives a receiver of only those values that are followed by a pause of that length.
   `receiver.throttle(d)` lets at most one value through in that time and drops the others.
-
-### Actors
-```
-scope s {
-    var! shop = s.actor(() => Stock())
-    shop.tell(stock => stock.add(5))
-    Int left = shop.ask(stock => stock.count)
-}
-```
-- `s.actor(make)` runs `make` in a new domain, which owns the entity that it gives. The result is an `Actor<Stock>`, which is
-  sendable. The entity itself never leaves its domain.
-- `ask(f)` runs `f` there and waits for its result. It fails with the errors of `f`. `tell(f)` does not wait for `f`, which must
-  handle its own errors. It waits only if 1,000 calls are waiting already; `s.actor(make, waiting: 50)` changes that.
-- `f` must be `sendable`, and so must its result. Calls run one at a time in the order they arrive, and each one ends before
-  the next begins, even if it waits for something. So no locks are needed.
-- An actor that asks itself, also through others, would wait forever, so the program stops with an error.
-- The actor ends when nothing refers to it any more and its calls are done.
 
 ### Shared maps
 - `SharedMap<K, V>()` is a map that tasks change together. `get`, `set`, `remove` and `update(key, change)` each happen as a whole,
@@ -1063,7 +1070,7 @@ sign = "signtool sign /fd SHA256 /a {file}"
 ### Order of work on the new generics and tasks
 1. List functions, `Result`, joining functions and lazy sequences.
 2. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-3. Actors, `race`, `Limit`, `broadcast` and what is left.
+3. `Limit`, `broadcast`, `SharedMap` and what is left.
 
 ## 15. Open questions
 None at the moment.

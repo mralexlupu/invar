@@ -167,7 +167,7 @@ impl<'a> Node<'a> {
             // It holds only what could go to a parallel task, and none of that leads back to an object of this one.
             Value::Pipeline(_) => return None,
             // Threads share only copies, so these never lead back to an object of this one.
-            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) | Value::File(_) => return None,
+            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Atomic(_) | Value::File(_) => return None,
         })
     }
 

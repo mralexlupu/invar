@@ -52,6 +52,7 @@ pub(crate) enum Value<'a> {
     Sender(Arc<SenderEnd<'a>>),
     Receiver(Arc<ReceiverEnd<'a>>),
     Mutex(Arc<Lock<'a>>),
+    Actor(Arc<crate::run::ActorEnd<'a>>),
     Atomic(Arc<AtomicI64>),
     File(Rc<crate::files::OpenFile>),
 }
@@ -252,7 +253,7 @@ fn is_simple(value: &Value) -> bool {
         Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => true,
         Value::Date(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Range(_) | Value::Id(..) => true,
         // Made to be shared.
-        Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Atomic(_) => true,
+        Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
         Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
         Value::Buffer(_) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
@@ -380,6 +381,7 @@ impl PartialEq for Value<'_> {
             (Sender(a), Sender(b)) => Arc::ptr_eq(a, b),
             (Receiver(a), Receiver(b)) => Arc::ptr_eq(a, b),
             (Mutex(a), Mutex(b)) => Arc::ptr_eq(a, b),
+            (Actor(a), Actor(b)) => Arc::ptr_eq(a, b),
             (Atomic(a), Atomic(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -392,7 +394,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Atomic(_) => {}
+            Void | None | Float(_) | Range(_) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Atomic(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -513,6 +515,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Receiver(_) => "a receiver".into(),
         Value::Pipeline(_) => "a pipeline".into(),
         Value::Mutex(_) => "a mutex".into(),
+        Value::Actor(_) => "an actor".into(),
         Value::Buffer(_) => "a buffer".into(),
         Value::File(_) => "a file".into(),
         Value::Atomic(_) => "an atomic".into(),

@@ -40,6 +40,7 @@ impl<'a> Machine<'a, '_> {
                 ("open" | "create" | "append", Value::Str(path), _) => self.open_file(name, &path),
                 ("walk", Value::Str(folder), _) => self.walk(&folder),
                 ("sha256", Value::Bytes(bytes), _) => Ok(Value::Bytes(Arc::from(&sha2::Sha256::digest(&*bytes)[..]))),
+                ("race" | "first_success", Value::List(works), _) => self.race(&works, name == "race", span),
                 ("channel", Value::Int(capacity), _) => self.make_channel(capacity, span),
                 ("write_text", Value::Str(path), Value::Str(text)) => match self.blocking({
                     let (path, text) = (path.to_string(), text.to_string());
@@ -68,6 +69,7 @@ impl<'a> Machine<'a, '_> {
             (_, end @ (Value::Sender(_) | Value::Receiver(_))) => self.call_channel(&end, name, &first, span),
             (_, Value::File(file)) => self.call_file(&file, name, &first, span),
             (_, Value::Buffer(buffer)) => call_buffer(&buffer, name, first, second, span),
+            (_, Value::Actor(actor)) => self.call_actor(&actor, name, first, span),
             (_, Value::Mutex(lock)) => self.call_mutex(&lock, name, &first, span),
             (_, Value::Atomic(number)) => call_atomic(&number, name, &first, &second, span),
             (_, Value::Int(n)) if name == "to_float" => Ok(Value::Float(n as f64)),

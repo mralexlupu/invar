@@ -877,3 +877,67 @@ fn parallel_loops_and_folds_work() {
         rejects(&format!("{WORK}{source}"), expected);
     }
 }
+
+/// An entity for actors.
+const STOCK: &str = "entity Stock() {\n Int count\n String[] log\n String? last => log.last\n action add(Int n) when n > 0 { count += n\n log += [\"{n}\"] }\n}\n";
+
+#[test]
+fn actors_and_races_work() {
+    for (source, expected) in [
+        ("func endless() { var n = 0\n while true { n = 1 - n } }\nvar! r = race([() => { endless()\n return 1 }, () => 2])\nprint(\"{r}\")", "2"),
+        ("var! r = race([() => try load(3)]) catch e { e.n * 2 }\nprint(\"{r}\")", "6"),
+        ("var! r = race([() => try load(3), () => try load(3), () => try load(3)]) catch e { -e.n }\nprint(\"{r}\")", "-3"),
+        ("void endless2() { while true { } }\nvar! r = race([() => try load(3), () => { endless2()\n return try parse(1) }]) catch e { match e { Bad b => b.n\n Worse w => w.why.length } }\nprint(\"{r}\")", "3"),
+        ("var! r = first_success([() => try load(3), () => try parse(5)]) catch _e { 0 }\nprint(\"{r}\")", "5"),
+        ("var! r = first_success([() => try load(3), () => try parse(20)]) catch e { match e { Bad b => b.n\n Worse w => w.why.length } }\nprint(\"{r}\")", "6"),
+        ("(sendable () => Int)[] works = []\nfor n in [5, 5] { works += [() => n] }\nprint(\"{race(works)}\")", "5"),
+        ("Decimal d = race([() => 1.5])\nprint(\"{d}\")", "1.5"),
+        ("race([() => print(\"x\")])", "x"),
+        ("Int? r = race([() => [1].first])\nprint(\"{r ?? 0}\")", "1"),
+        ("Int race(Int a) => a\nprint(\"{race(4)}\")", "4"),
+        ("scope s { var! shop = s.actor(() => Stock())\n shop.tell(x => { x.add(5) catch return })\n shop.tell(x => { x.add(7) catch return })\n print(\"{shop.ask(x => x.count)} {shop.ask(x => x.log)}\") }\nprint(\"end\")", "12 [\"5\", \"7\"]\nend"),
+        ("scope s { var! shop = s.actor(() => Stock())\n print(shop.ask(x => { try x.add(0)\n return \"ok\" }) catch \"refused\") }", "refused"),
+        ("scope s { var! shop = s.actor(() => Stock())\n print(shop.ask(x => x.last) ?? \"nothing\") }", "nothing"),
+        ("scope s { var! shop = s.actor(() => Stock())\n parallel for i in 1..=100 { try shop.ask(x => try x.add(i)) }\n print(\"{shop.ask(x => x.count)} {shop.ask(x => x.log.length)}\") }", "5050 100"),
+        ("scope s { var! shop = s.actor(() => Stock())\n var! (go, wait_for) = channel<Int>(capacity: 1)\n shop.tell(x => { Int! before = x.count\n Int! more = wait_for.receive() ?? 0\n x.add(before + more) catch return })\n shop.tell(x => { x.add(x.count) catch return })\n go.send(4)\n print(\"{shop.ask(x => x.count)}\") }", "8"),
+        ("scope s { var! a = s.actor(() => Stock())\n var! b = s.actor(() => Stock())\n a.tell(x => { b.tell(y => { y.add(3) catch return })\n x.add(1) catch return })\n print(\"{a.ask(x => x.count)}\")\n print(\"{b.ask(x => x.count)}\") }", "1\n3"),
+        ("Int count_of(Actor<Stock> shop) => shop.ask(x => x.count)\nscope s { print(\"{count_of(s.actor(() => Stock()))}\") }", "0"),
+        ("scope s { var! shop = s.actor(() => Stock(), waiting: 1)\n for i in 1..=50 { shop.tell(x => { x.add(i) catch return }) }\n print(\"{shop.ask(x => x.count)}\") }", "1275"),
+        ("entity Box<T>(T item) { }\nscope s { var! b = s.actor(() => Box(\"hi\"))\n print(b.ask(x => x.item)) }", "hi"),
+        ("entity Actor(String name) { }\nActor! a = Actor(\"Ann\")\nprint(a.name)", "Ann"),
+        ("entity It(Int n)\nstore Shop { table It items\n action add(Int n) { _ = items.add(It(n)) } }\nscope s { var! shop = s.actor(() => Shop.in_memory())\n try shop.ask(x => try x.add(4))\n print(\"{shop.ask(x => x.items.map(i => i.n))}\") }", "[4]"),
+    ] {
+        prints(&format!("{WORK}{STOCK}{source}"), expected);
+    }
+    for (source, expected) in [
+        ("scope s { var! a = s.actor(() => Stock())\n print(\"{a.ask(_x => a.ask(y => y.count))}\") }", "this actor asks itself"),
+        ("scope s { var! a = s.actor(() => Stock())\n var! b = s.actor(() => Stock())\n print(\"{a.ask(_x => b.ask(_y => a.ask(z => z.count)))}\") }", "every task is waiting for another one"),
+        ("scope s { var! a = s.actor(() => Stock())\n print(\"{a.ask(x => 1 / x.count)}\") }", "divides by zero"),
+        ("(sendable () => Int)[] w\nprint(\"{race(w)}\")", "nothing to run in this list"),
+        ("func endless() { var n = 0\n while true { n = 1 - n } }\nvar! r = race([() => 1 / [0][0], () => { endless()\n return 1 }])\nprint(\"{r}\")", "divides by zero"),
+        // A scope waits for its actors, and this one never ends, because something outside still has it.
+        ("Actor<Stock>[] kept = []\nscope s { kept += [s.actor(() => Stock())] }\nprint(\"{kept.length}\")", "every task is waiting for another one"),
+    ] {
+        stops(&format!("{WORK}{STOCK}{source}"), expected);
+    }
+}
+
+#[test]
+fn mistakes_with_actors_and_races_are_found() {
+    for (source, expected) in [
+        ("scope s { var! a = s.actor(() => Stock())\n a.tell(x => try x.add(1)) }", "nobody would know"),
+        ("scope s { var! a = s.actor(() => Stock())\n print(\"{a.ask(x => x).count}\") }", "`Stock` cannot go to a parallel task"),
+        ("scope s { _ = s.actor(() => 5) }", "an actor owns an entity"),
+        ("Stock! o = Stock()\nscope s { var! a = s.actor(() => Stock())\n print(\"{a.ask(x => x.count + o.count)}\") }", "`Stock` is an entity"),
+        ("var n = 0\nscope s { var! a = s.actor(() => Stock())\n a.tell(x => { n = x.count }) }\nprint(\"{n}\")", "because it changes `n`"),
+        ("scope s { var! a = s.actor(() => Stock())\n a.ask(x => try x.add(1)) }", "write `try`"),
+        ("print(\"{race([() => 1, () => \"a\"])}\")", "the ones before give `Int`"),
+        ("print(\"{race([1, 2])}\")", "not a function"),
+        ("print(\"{race([() => try load(1)])}\")", "write `try`"),
+        ("Stock! o = Stock()\nprint(\"{race([() => o.count])}\")", "`Stock` is an entity"),
+        ("(() => Int)[] w = [() => 1]\nprint(\"{race(w)}\")", "needs a list of `sendable` functions"),
+        ("void f(Actor<Int> _a) { }", "`Actor` needs an entity"),
+    ] {
+        rejects(&format!("{WORK}{STOCK}{source}"), expected);
+    }
+}

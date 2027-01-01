@@ -25,6 +25,8 @@ pub enum Ty {
     Receiver(Box<Ty>),
     /// A value that tasks share and change in turn.
     Mutex(Box<Ty>),
+    /// What tasks have of an entity that lives in a domain of its own.
+    Actor(Box<Ty>),
     /// A shared `Int`.
     Atomic,
     /// An open file.
@@ -118,7 +120,7 @@ impl Ty {
             return true;
         }
         match self {
-            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => a.any(test),
+            Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) | Ty::Actor(a) => a.any(test),
             Ty::Task(a, fails) | Ty::Pipeline(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => all.iter().any(|t| t.any(test)),
@@ -136,7 +138,8 @@ impl Ty {
     /// Like `any`, but does not look at what a function takes and gives.
     pub fn any_held(&self, test: &mut impl FnMut(&Ty) -> bool) -> bool {
         match self {
-            Ty::Func { .. } => test(self),
+            // The entity of an actor stays where it is.
+            Ty::Func { .. } | Ty::Actor(_) => test(self),
             Ty::List(a) | Ty::Set(a) | Ty::Optional(a) | Ty::Sender(a) | Ty::Receiver(a) | Ty::Mutex(a) | Ty::Buffer(a) => test(self) || a.any_held(test),
             Ty::Map(a, b) | Ty::Entry(a, b) => test(self) || a.any_held(test) || b.any_held(test),
             Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => test(self) || all.iter().any(|t| t.any_held(test)),
@@ -159,6 +162,7 @@ impl Ty {
             Ty::Sender(a) => Ty::Sender(go(a)),
             Ty::Receiver(a) => Ty::Receiver(go(a)),
             Ty::Mutex(a) => Ty::Mutex(go(a)),
+            Ty::Actor(a) => Ty::Actor(go(a)),
             Ty::Task(a, errors) => Ty::Task(go(a), fails(errors)),
             Ty::Pipeline(a, errors) => Ty::Pipeline(go(a), fails(errors)),
             Ty::Optional(a) => a.fill(known).optional(),
