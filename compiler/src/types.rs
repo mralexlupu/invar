@@ -29,8 +29,8 @@ pub enum Ty {
     Atomic,
     /// An open file.
     File,
-    /// The identity of an entity.
-    Id(usize),
+    /// The identity of an entity, and what the type parameters of the entity stand for.
+    Id(usize, Vec<Ty>),
     Void,
     /// Whole numbers from one to another. Programs cannot write this type.
     Range,
@@ -122,6 +122,11 @@ impl Ty {
             Ty::Task(a, fails) | Ty::Pipeline(a, fails) => a.any(test) || fails.iter().any(|t| t.any(test)),
             Ty::Map(a, b) | Ty::Entry(a, b) => a.any(test) || b.any(test),
             Ty::Tuple(all) | Ty::Errors(all) | Ty::Generic(_, all) => all.iter().any(|t| t.any(test)),
+            // It holds only a number, so the types in it do not matter unless they are still open.
+            Ty::Id(_, all) => {
+                let mut open: &mut dyn FnMut(&Ty) -> bool = &mut |t| matches!(t, Ty::Param(_) | Ty::Unknown) && test(t);
+                all.iter().any(|t| t.any(&mut open))
+            }
             Ty::Func { params, result, fails, .. } => {
                 params.iter().any(|t| t.any(test)) || result.any(test) || fails.iter().any(|t| t.any(test))
             }
@@ -161,6 +166,7 @@ impl Ty {
             Ty::Entry(a, b) => Ty::Entry(go(a), go(b)),
             Ty::Tuple(ts) => Ty::Tuple(all(ts)),
             Ty::Generic(id, ts) => Ty::Generic(*id, all(ts)),
+            Ty::Id(id, ts) => Ty::Id(*id, all(ts)),
             Ty::Errors(ts) => Ty::Errors(all(ts)),
             Ty::Func { sendable, params, result, fails: errors } => {
                 Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: fails(errors) }

@@ -463,8 +463,8 @@ impl<'a> Value<'a> {
             // The checker lets nothing depend on what type parameters stand for while the program runs.
             (_, Ty::Param(_)) => true,
             (Value::Data(id, _) | Value::Enum(id, ..) | Value::Distinct(id, _), Ty::Named(ty) | Ty::Generic(ty, _)) => id == ty,
-            (Value::Entity(entity), Ty::Named(ty)) => entity.ty == *ty,
-            (Value::Id(id, _), Ty::Id(ty)) => id == ty,
+            (Value::Entity(entity), Ty::Named(ty) | Ty::Generic(ty, _)) => entity.ty == *ty,
+            (Value::Id(id, _), Ty::Id(ty, _)) => id == ty,
             _ => false,
         }
     }

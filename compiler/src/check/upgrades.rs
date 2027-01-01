@@ -262,7 +262,7 @@ impl TypeReader<'_> {
                     self.eat("<").then_some(())?;
                     let Ty::Named(id) = self.read()? else { return None };
                     self.eat(">").then_some(())?;
-                    Ty::Id(id)
+                    Ty::Id(id, Vec::new())
                 }
                 _ => match SIZED.iter().find(|(n, ..)| *n == word) {
                     Some((name, ..)) => Ty::Sized(name),
@@ -825,7 +825,8 @@ impl<'a> Checker<'a> {
 
         let mut old_names: HashMap<String, usize> = HashMap::new();
         for decl in old.decls.iter().filter(|d| d.kind == DeclKind::Entity) {
-            let info = EntityInfo { in_table: true, ..EntityInfo::default() };
+            // An open type parameter in `in_tables` stands for every type.
+            let info = EntityInfo { in_tables: vec![Ty::Param(String::new())], ..EntityInfo::default() };
             old_names.insert(decl.name.clone(), self.add_type(&decl.name, version, TypeKindInfo::Entity(info)));
         }
         self.make_types(old, version, &mut old_names, &|decl| own(old, decl));
@@ -833,7 +834,7 @@ impl<'a> Checker<'a> {
             let header = params_of(&decl.fields, &old_names);
             let fields = header.iter().map(|p| Field { name: p.name.clone(), ty: p.ty.clone(), constant: false }).collect();
             self.types[old_names[&decl.name]].kind =
-                TypeKindInfo::Entity(EntityInfo { in_table: true, header, fields, ..EntityInfo::default() });
+                TypeKindInfo::Entity(EntityInfo { in_tables: vec![Ty::Param(String::new())], header, fields, ..EntityInfo::default() });
         }
 
         // While a step runs, links lead to the old entities, under their new names.
@@ -841,7 +842,7 @@ impl<'a> Checker<'a> {
         for (decl, plan) in new.decls.iter().zip(plans).filter(|(d, _)| d.kind == DeclKind::Entity) {
             let id = match plan.old {
                 Some(before) if old.decls[before].kind == DeclKind::Entity => old_names[&old.decls[before].name],
-                _ => self.add_type(&decl.name, version + 1, TypeKindInfo::Entity(EntityInfo { in_table: true, ..EntityInfo::default() })),
+                _ => self.add_type(&decl.name, version + 1, TypeKindInfo::Entity(EntityInfo { in_tables: vec![Ty::Param(String::new())], ..EntityInfo::default() })),
             };
             new_names.insert(decl.name.clone(), id);
         }

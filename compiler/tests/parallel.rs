@@ -822,3 +822,20 @@ fn errors_and_breaks_end_all_stages() {
         }";
     prints(source, "20\n[5]");
 }
+
+#[test]
+fn pipelines_work_with_generic_types() {
+    let source = "data Page<T>(T[] items)
+        entity Sum<T>(T first) {
+            T[] all
+            action add(T item) { all += [item] }
+        }
+        extend<T: Sendable> Page<T> {
+            Page<U> each_item<U: Sendable, E: Sendable>(sendable (T) => U fails E work) fails E => Page(try items.parallel_map(work))
+        }
+        var! page = Page([1, 2, 3]).each_item(n => \"<{n}>\")
+        var! sum = Sum(\"a\")
+        page.items.pipeline().stage(t => Page([t])).each(p => { sum.add(p.items[0]) catch return })
+        print(\"{sum.all}\")";
+    prints(source, "[\"<1>\", \"<2>\", \"<3>\"]");
+}
