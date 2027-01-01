@@ -728,7 +728,7 @@ impl Parser {
             self.advance();
             let path = self.saved_path()?;
             self.expect_word("to")?;
-            (path, ChangeKind::Rename(self.saved_name()?))
+            (path, ChangeKind::Rename(self.saved_type_name()?))
         } else if is_word(self, "drop") {
             self.advance();
             (self.saved_path()?, ChangeKind::Drop)
@@ -752,8 +752,18 @@ impl Parser {
             _ => Err(self.expected("the name of a type, field or variant")),
         }
     }
+    /// As `saved_name`, or the whole name of a type with type parameters, such as `Page<Int>`.
+    fn saved_type_name(&mut self) -> Parsed<Name> {
+        let start = self.span();
+        let name = self.saved_name()?;
+        if !self.eat("<") {
+            return Ok(name);
+        }
+        let args = self.list(">", Self::ty)?;
+        Ok(Name { text: named_text(&name.text, &args), span: self.since(start) })
+    }
     fn saved_path(&mut self) -> Parsed<Vec<Name>> {
-        let mut path = vec![self.saved_name()?];
+        let mut path = vec![self.saved_type_name()?];
         while self.eat(".") {
             path.push(self.saved_name()?);
         }

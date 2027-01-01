@@ -132,7 +132,7 @@ impl Model {
             }
         }
         // A type that cannot be read would fit everywhere later.
-        let names = decls.iter().map(|d| (d.name.clone(), 0)).collect();
+        let names = decls.iter().map(|d| (d.name.clone(), Ty::Named(0))).collect();
         let good = |parts: &[Part]| parts.iter().all(|p| read_type(&p.ty, &names) != Ty::Unknown);
         decls.iter().all(|d| good(&d.fields) && d.variants.iter().all(|(_, f)| good(f))).then_some(Model { decls })
     }
@@ -155,7 +155,7 @@ impl Model {
 
     /// Whether a type means exactly the same in both. Entities only need the same name.
     fn same_type(&self, other: &Model, ty: &str, seen: &mut Vec<String>) -> bool {
-        words(ty).all(|word| {
+        names_in(ty).into_iter().all(|word| {
             if seen.iter().any(|s| s == word) {
                 return true;
             }
@@ -172,9 +172,24 @@ impl Model {
         })
     }
 
+    /// Whether a type is or holds one of these, not counting what links lead to.
+    fn reaches(&self, ty: &str, wanted: &[&str], seen: &mut Vec<String>) -> bool {
+        names_in(ty).into_iter().any(|name| {
+            if wanted.contains(&name) {
+                return true;
+            }
+            if seen.iter().any(|s| s == name) {
+                return false;
+            }
+            seen.push(name.into());
+            let Some(decl) = self.find(name).filter(|d| d.kind != DeclKind::Entity) else { return false };
+            decl.fields.iter().chain(decl.variants.iter().flat_map(|(_, f)| f)).any(|f| self.reaches(&f.ty, wanted, seen))
+        })
+    }
+
     /// The entities that a type mentions, also deep inside.
     fn entities_in(&self, ty: &str, seen: &mut Vec<String>, out: &mut Vec<String>) {
-        for word in words(ty) {
+        for word in names_in(ty) {
             if seen.iter().any(|s| s == word) {
                 continue;
             }
@@ -191,29 +206,65 @@ impl Model {
     }
 }
 
-/// The names in a written type.
-fn words(ty: &str) -> impl Iterator<Item = &str> {
-    ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-fn rename_words(ty: &str, names: &HashMap<String, String>) -> String {
-    let mut out = String::new();
+/// What a written type starts with: a name, with its `< >` if it has type parameters that the program declares.
+fn first_name(ty: &str) -> &str {
+    let end = ty.find(|c: char| !is_word(c)).unwrap_or(ty.len());
+    if !ty[end..].starts_with('<') || ["Map", "Entry", "Set", "Id"].contains(&&ty[..end]) {
+        return &ty[..end];
+    }
+    let mut depth = 0;
+    for (i, c) in ty.char_indices().skip_while(|(i, _)| *i < end) {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return &ty[..=i];
+        }
+    }
+    ty
+}
+
+/// The names of the types in a written type, such as `Page<Int>`, `Int` and `Book`.
+fn names_in(ty: &str) -> Vec<&str> {
+    let mut out = Vec::new();
     let mut rest = ty;
-    while !rest.is_empty() {
-        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        let (word, after) = rest.split_at(end);
-        out.push_str(names.get(word).map_or(word, String::as_str));
-        let gap = after.find(|c: char| c.is_alphanumeric() || c == '_').unwrap_or(after.len());
-        out.push_str(&after[..gap]);
-        rest = &after[gap..];
+    while let Some(start) = rest.find(is_word) {
+        rest = &rest[start..];
+        out.push(first_name(rest));
+        // What is inside the `< >` comes next.
+        rest = &rest[rest.find(|c: char| !is_word(c)).unwrap_or(rest.len())..];
     }
     out
+}
+
+fn rename_types(ty: &str, names: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = ty;
+    while let Some(start) = rest.find(is_word) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let whole = first_name(rest);
+        let word = &rest[..rest.find(|c: char| !is_word(c)).unwrap_or(rest.len())];
+        let (found, length) = match names.get(whole) {
+            Some(name) => (name.as_str(), whole.len()),
+            None => (names.get(word).map_or(word, String::as_str), word.len()),
+        };
+        out.push_str(found);
+        rest = &rest[length..];
+    }
+    out + rest
 }
 
 /// Reads a type as `show_type` writes it.
 struct TypeReader<'t> {
     rest: &'t str,
-    names: &'t HashMap<String, usize>,
+    names: &'t HashMap<String, Ty>,
 }
 
 impl TypeReader<'_> {
@@ -234,7 +285,10 @@ impl TypeReader<'_> {
             Ty::Tuple(parts)
         } else {
             self.rest = self.rest.trim_start();
-            let word = words(self.rest).next().filter(|w| self.rest.starts_with(w))?.to_string();
+            let word = first_name(self.rest).to_string();
+            if word.is_empty() {
+                return None;
+            }
             self.rest = &self.rest[word.len()..];
             match word.as_str() {
                 "Int" => Ty::Int,
@@ -260,13 +314,13 @@ impl TypeReader<'_> {
                 }
                 "Id" => {
                     self.eat("<").then_some(())?;
-                    let Ty::Named(id) = self.read()? else { return None };
+                    let entity = self.read()?;
                     self.eat(">").then_some(())?;
-                    Ty::Id(id, Vec::new())
+                    Ty::Id(entity.id()?, entity.args().to_vec())
                 }
                 _ => match SIZED.iter().find(|(n, ..)| *n == word) {
                     Some((name, ..)) => Ty::Sized(name),
-                    None => Ty::Named(*self.names.get(&word)?),
+                    None => self.names.get(&word)?.clone(),
                 },
             }
         };
@@ -321,7 +375,7 @@ pub(crate) fn rename_money(lines: &mut [String]) {
     let names = HashMap::from([("Money".to_string(), "Decimal".to_string())]);
     for line in lines.iter_mut().filter(|l| !l.starts_with("rule ")) {
         if let Some((path, ty)) = line.split_once(": ") {
-            *line = format!("{path}: {}", rename_words(ty, &names));
+            *line = format!("{path}: {}", rename_types(ty, &names));
         }
     }
 }
@@ -370,6 +424,15 @@ struct DeclPlan {
     variants: Vec<(Option<usize>, Vec<Origin>)>,
     /// For each old variant that is replaced: the change that does it.
     replaced: HashMap<usize, usize>,
+}
+
+impl DeclPlan {
+    /// Whether this leaves values of the old type as they are, apart from what is inside their fields.
+    fn is_same(&self, old: &Decl) -> bool {
+        let same = |fields: &[Origin], count: usize| fields.len() == count && fields.iter().enumerate().all(|(i, f)| *f == Origin::Old(i));
+        let variants = self.variants.iter().enumerate().all(|(i, (from, fields))| *from == Some(i) && same(fields, old.variants[i].1.len()));
+        self.whole.is_none() && self.replaced.is_empty() && same(&self.fields, old.fields.len()) && self.variants.len() == old.variants.len() && variants
+    }
 }
 
 struct Problem {
@@ -428,7 +491,8 @@ impl Planner<'_> {
         let mut plans: Vec<DeclPlan> = new.decls.iter().map(|_| DeclPlan::default()).collect();
         for (i, decl) in old.decls.iter().enumerate() {
             let dropped = self.dropped(&decl.name);
-            let name = self.names.get(&decl.name).unwrap_or(&decl.name).clone();
+            // `Selection<Book>` has another name too if `Book` has.
+            let name = rename_types(&decl.name, &self.names);
             let Some(place) = new.decls.iter().position(|d| d.name == name) else {
                 // A field that used another kind of type has changed too, and that is reported there.
                 if decl.kind == DeclKind::Entity && !dropped && !self.names.contains_key(&decl.name) {
@@ -479,7 +543,7 @@ impl Planner<'_> {
         if plan.whole.is_some() {
             return plan;
         }
-        if old.kind != new.kind || (new.kind == DeclKind::Distinct && rename_words(&old.fields[0].ty, &self.names) != new.fields[0].ty) {
+        if old.kind != new.kind || (new.kind == DeclKind::Distinct && rename_types(&old.fields[0].ty, &self.names) != new.fields[0].ty) {
             let help = format!("add `{} = old => ...` to `upgrade {}`", new.name, self.version);
             self.problem(None, format!("`{}` is another kind of type than in version {}", new.name, self.version - 1), Some(help));
             return plan;
@@ -530,7 +594,7 @@ impl Planner<'_> {
         for (i, field) in old.iter().enumerate() {
             let path = format!("{old_owner}.{}", field.name);
             if self.dropped(&path) {
-                if new.iter().any(|f| f.name == field.name && f.ty == rename_words(&field.ty, &self.names)) {
+                if new.iter().any(|f| f.name == field.name && f.ty == rename_types(&field.ty, &self.names)) {
                     self.still_there(&path);
                 }
                 continue;
@@ -542,7 +606,7 @@ impl Planner<'_> {
                 Some(place) => match out[place] {
                     Origin::Old(_) => self.problem(renamed.map(|(_, span)| span), format!("two fields become `{new_path}`"), None),
                     Origin::Set(_) => {}
-                    Origin::New if rename_words(&field.ty, &self.names) == new[place].ty => out[place] = Origin::Old(i),
+                    Origin::New if rename_types(&field.ty, &self.names) == new[place].ty => out[place] = Origin::Old(i),
                     Origin::New => {
                         let help = format!("add `{new_path} = old => ...` to `upgrade {}`", self.version);
                         let message = format!("`{new_path}` is `{}`, but was `{}` in version {}", new[place].ty, field.ty, self.version - 1);
@@ -740,7 +804,7 @@ impl<'a> Checker<'a> {
         if self.errors.len() > errors {
             return;
         }
-        self.saved_names = saved.iter().map(|id| (self.types[*id].name.clone(), *id)).collect();
+        self.saved_names = saved.iter().map(|ty| (show_type(&self.types, ty), ty.clone())).collect();
         let mut done = Vec::new();
         for i in 0..drafts.len() {
             let at = steps.iter().find(|(v, _)| v.number as usize == i + 2).map_or(span, |(v, _)| v.span);
@@ -755,17 +819,17 @@ impl<'a> Checker<'a> {
     }
 
     /// One line for each rule of the saved entities.
-    fn rule_lines(&self, sources: &Sources, saved: &[usize]) -> Vec<String> {
+    fn rule_lines(&self, sources: &Sources, saved: &[Ty]) -> Vec<String> {
         let mut out = Vec::new();
         for item in sources.modules.iter().flat_map(|m| &m.file.items) {
             let (ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. }) = &item.kind else { continue };
-            if !self.type_id(name).is_some_and(|id| saved.contains(&id)) {
-                continue;
-            }
-            for member in members {
-                if let MemberKind::Rule { condition, .. } = &member.kind {
-                    let text = sources.text_at(condition.span);
-                    out.push(format!("rule {}: {}", name.text, text.split_whitespace().collect::<Vec<_>>().join(" ")));
+            let id = self.type_id(name);
+            for ty in saved.iter().filter(|t| t.id() == id) {
+                for member in members {
+                    if let MemberKind::Rule { condition, .. } = &member.kind {
+                        let text = sources.text_at(condition.span);
+                        out.push(format!("rule {}: {}", show_type(&self.types, ty), text.split_whitespace().collect::<Vec<_>>().join(" ")));
+                    }
                 }
             }
         }
@@ -788,15 +852,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Makes the types of a version. `names` already holds its entities. A type that `reuse` knows is not made again.
-    fn make_types(&mut self, model: &Model, version: u32, names: &mut HashMap<String, usize>, reuse: &dyn Fn(&Decl) -> Option<usize>) {
+    fn make_types(&mut self, model: &Model, version: u32, names: &mut HashMap<String, Ty>, reuse: &dyn Fn(&Decl) -> Option<Ty>) {
         let mut made = Vec::new();
         for decl in model.decls.iter().filter(|d| d.kind != DeclKind::Entity) {
-            let id = reuse(decl).unwrap_or_else(|| {
+            let ty = reuse(decl).unwrap_or_else(|| {
                 let id = self.add_type(&decl.name, version, TypeKindInfo::Data(Vec::new()));
                 made.push((id, decl));
-                id
+                Ty::Named(id)
             });
-            names.insert(decl.name.clone(), id);
+            names.insert(decl.name.clone(), ty);
         }
         for (id, decl) in made {
             let fields = |parts: &[Part]| -> Vec<ParamInfo> { params_of(parts, names) };
@@ -820,52 +884,61 @@ impl<'a> Checker<'a> {
             let mut entities = Vec::new();
             model.entities_in(&decl.name, &mut Vec::new(), &mut entities);
             let same = entities.is_empty() && model.same_type(current, &decl.name, &mut Vec::new());
-            same.then(|| saved_names.get(&decl.name).copied()).flatten()
+            same.then(|| saved_names.get(&decl.name).cloned()).flatten()
         };
+        // A value does not know what its type parameters stand for, so `Page<Int>` and `Page<String>` can only be the
+        // program's own type together if the step leaves both as they are. Otherwise each gets a type for this step.
+        let stays = |place: usize, decl: &Decl| {
+            plans.iter().zip(&new.decls).any(|(plan, to)| plan.old == Some(place) && plan.is_same(decl) && own(new, to).is_some())
+        };
+        let apart: Vec<&str> = old.decls.iter().enumerate().filter(|(i, d)| d.name.contains('<') && d.kind != DeclKind::Entity && !stays(*i, d)).map(|(_, d)| d.name.as_str()).collect();
 
-        let mut old_names: HashMap<String, usize> = HashMap::new();
+        let mut old_names: HashMap<String, Ty> = HashMap::new();
         for decl in old.decls.iter().filter(|d| d.kind == DeclKind::Entity) {
             // An open type parameter in `in_tables` stands for every type.
             let info = EntityInfo { in_tables: vec![Ty::Param(String::new())], ..EntityInfo::default() };
-            old_names.insert(decl.name.clone(), self.add_type(&decl.name, version, TypeKindInfo::Entity(info)));
+            let id = self.add_type(&decl.name, version, TypeKindInfo::Entity(info));
+            old_names.insert(decl.name.clone(), Ty::Named(id));
         }
-        self.make_types(old, version, &mut old_names, &|decl| own(old, decl));
+        self.make_types(old, version, &mut old_names, &|decl| own(old, decl).filter(|_| !old.reaches(&decl.name, &apart, &mut Vec::new())));
         for decl in old.decls.iter().filter(|d| d.kind == DeclKind::Entity) {
             let header = params_of(&decl.fields, &old_names);
             let fields = header.iter().map(|p| Field { name: p.name.clone(), ty: p.ty.clone(), constant: false }).collect();
-            self.types[old_names[&decl.name]].kind =
+            let Some(id) = old_names[&decl.name].id() else { continue };
+            self.types[id].kind =
                 TypeKindInfo::Entity(EntityInfo { in_tables: vec![Ty::Param(String::new())], header, fields, ..EntityInfo::default() });
         }
 
         // While a step runs, links lead to the old entities, under their new names.
-        let mut new_names: HashMap<String, usize> = HashMap::new();
+        let mut new_names: HashMap<String, Ty> = HashMap::new();
         for (decl, plan) in new.decls.iter().zip(plans).filter(|(d, _)| d.kind == DeclKind::Entity) {
-            let id = match plan.old {
-                Some(before) if old.decls[before].kind == DeclKind::Entity => old_names[&old.decls[before].name],
-                _ => self.add_type(&decl.name, version + 1, TypeKindInfo::Entity(EntityInfo { in_tables: vec![Ty::Param(String::new())], ..EntityInfo::default() })),
+            let ty = match plan.old {
+                Some(before) if old.decls[before].kind == DeclKind::Entity => old_names[&old.decls[before].name].clone(),
+                _ => Ty::Named(self.add_type(&decl.name, version + 1, TypeKindInfo::Entity(EntityInfo { in_tables: vec![Ty::Param(String::new())], ..EntityInfo::default() }))),
             };
-            new_names.insert(decl.name.clone(), id);
+            new_names.insert(decl.name.clone(), ty);
         }
         let entities = new_names.clone();
         self.make_types(new, version + 1, &mut new_names, &|decl| {
             let mut inside = Vec::new();
             new.entities_in(&decl.name, &mut Vec::new(), &mut inside);
             let same = new.same_type(old, &decl.name, &mut Vec::new()) && inside.iter().all(|n| entities.get(n) == old_names.get(n));
-            own(new, decl).or_else(|| same.then(|| old_names[&decl.name]))
+            own(new, decl).or_else(|| same.then(|| old_names[&decl.name].clone()))
         });
 
-        self.names.types.extend(new_names.iter().map(|(name, id)| (name.clone(), Some(*id))));
+        // The program's own `Page<Int>` is found as usual.
+        self.names.types.extend(new_names.iter().filter(|(_, ty)| matches!(ty, Ty::Named(_))).map(|(name, ty)| (name.clone(), ty.id())));
         let mut step = Step { entities: Vec::new(), values: HashMap::new() };
         for (place, (decl, plan)) in new.decls.iter().zip(plans).enumerate() {
             let Some(before) = plan.old.map(|i| &old.decls[i]) else { continue };
-            let from = old_names[&before.name];
+            let from = old_names[&before.name].clone();
             let mut exprs = HashMap::new();
             {
                 let mut set = |c: &mut Self, change: usize, ty: Ty| {
-                    let expr = c.check_change(&changes[change], from, ty);
+                    let expr = c.check_change(&changes[change], &from, ty);
                     exprs.insert(change, expr);
                 };
-                let whole = Ty::Named(new_names[&decl.name]);
+                let whole = new_names[&decl.name].clone();
                 for change in plan.whole.iter().chain(plan.replaced.values()) {
                     set(self, *change, whole.clone());
                 }
@@ -890,7 +963,7 @@ impl<'a> Checker<'a> {
             let fields = sources(self, None, &decl.fields, &plan.fields);
             if decl.kind == DeclKind::Entity {
                 let named = decl.fields.iter().map(|f| f.name.clone()).zip(fields).collect();
-                step.entities.push(EntityStep { ty: from, to: Some((decl.name.clone(), named)) });
+                step.entities.push(EntityStep { ty: from.id().expect("an entity"), to: Some((decl.name.clone(), named)) });
                 continue;
             }
             let mut variants = Vec::new();
@@ -903,11 +976,12 @@ impl<'a> Checker<'a> {
                 variants.push(VariantStep::Keep(to, sources(self, Some(to), &decl.variants[to].1, &plan.variants[to].1)));
             }
             let whole = plan.whole.map(|change| exprs[&change]);
-            step.values.insert(from, ValueStep { to: new_names[&decl.name], whole, fields, variants });
+            let (Some(from), Some(to)) = (from.id(), new_names[&decl.name].id()) else { continue };
+            step.values.insert(from, ValueStep { to, whole, fields, variants });
         }
         for (i, decl) in old.decls.iter().enumerate() {
             if decl.kind == DeclKind::Entity && !plans.iter().any(|p| p.old == Some(i)) {
-                step.entities.push(EntityStep { ty: old_names[&decl.name], to: None });
+                step.entities.push(EntityStep { ty: old_names[&decl.name].id().expect("an entity"), to: None });
             }
         }
         self.names.types = type_names;
@@ -915,11 +989,11 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks the value of `Invoice.due = ...`, which has the type `wanted`.
-    fn check_change(&mut self, change: &'a Change, old: usize, wanted: Ty) -> StepExpr<'a> {
+    fn check_change(&mut self, change: &'a Change, old: &Ty, wanted: Ty) -> StepExpr<'a> {
         let ChangeKind::Set(value) = &change.kind else { unreachable!("only these have values") };
         let takes_old = matches!(value.kind, ExprKind::Closure { .. });
         let expected = if takes_old {
-            Ty::Func { sendable: false, params: vec![Ty::Named(old)], result: Box::new(wanted), fails: Vec::new() }
+            Ty::Func { sendable: false, params: vec![old.clone()], result: Box::new(wanted), fails: Vec::new() }
         } else {
             wanted
         };
@@ -947,7 +1021,7 @@ impl<'a> Checker<'a> {
             && let now = variant.map_or(&decl.fields, |v| &decl.variants[v].1)
             && now[field].ty == part.ty
             && new.same_type(current, &part.ty, &mut Vec::new())
-            && let Some(&id) = self.saved_names.get(&decl.name)
+            && let Some(id) = self.saved_names.get(&decl.name).and_then(Ty::id)
         {
             let has_default = match (&self.types[id].kind, variant) {
                 (TypeKindInfo::Entity(info), _) => info.header.get(field).is_none_or(|p| p.has_default),
@@ -974,11 +1048,11 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn read_type(ty: &str, names: &HashMap<String, usize>) -> Ty {
+fn read_type(ty: &str, names: &HashMap<String, Ty>) -> Ty {
     let mut reader = TypeReader { rest: ty, names };
     reader.read().filter(|_| reader.rest.is_empty()).unwrap_or(Ty::Unknown)
 }
 
-fn params_of(parts: &[Part], names: &HashMap<String, usize>) -> Vec<ParamInfo> {
+fn params_of(parts: &[Part], names: &HashMap<String, Ty>) -> Vec<ParamInfo> {
     parts.iter().map(|p| ParamInfo { name: p.name.clone(), ty: read_type(&p.ty, names), has_default: false }).collect()
 }

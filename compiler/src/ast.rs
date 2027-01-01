@@ -117,7 +117,7 @@ pub struct Version {
 /// One line of an upgrade step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
-    /// `Customer`, `Customer.mail` or `Shape.Circle.size`
+    /// `Customer`, `Customer.mail`, `Shape.Circle.size` or `Page<Int>.total`. The types in `< >` are part of the name.
     pub path: Vec<Name>,
     pub kind: ChangeKind,
     pub span: Span,
@@ -194,6 +194,25 @@ pub struct View {
 pub struct Type {
     pub kind: TypeKind,
     pub span: Span,
+}
+
+impl Type {
+    /// The type as the checker writes it.
+    pub fn text(&self) -> String {
+        let all = |types: &[Type]| types.iter().map(Type::text).collect::<Vec<_>>().join(", ");
+        match &self.kind {
+            TypeKind::Named { path, args } => named_text(&path.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("."), args),
+            TypeKind::List(inner) => format!("{}[]", inner.text()),
+            TypeKind::Optional(inner) => format!("{}?", inner.text()),
+            TypeKind::Tuple(parts) => format!("({})", all(parts)),
+            TypeKind::Function { params, .. } => format!("({}) => ...", all(params)),
+        }
+    }
+}
+
+/// `Page<Int>`, or just the name if there is nothing in `< >`.
+pub fn named_text(name: &str, args: &[Type]) -> String {
+    if args.is_empty() { name.into() } else { format!("{name}<{}>", args.iter().map(Type::text).collect::<Vec<_>>().join(", ")) }
 }
 
 #[derive(Clone, Debug, PartialEq)]

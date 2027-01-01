@@ -409,7 +409,9 @@ fn types_with_type_parameters() {
         ("Int f(Page<Bool> p) => match p {\n Page([], _) => 0\n Page([true, ..], _) => 1\n}", "does not cover `Page([false, ..], _)`"),
         ("Bool f(Page<() => Int> a) => a == a", "cannot be compared"),
         ("void f(Page<Buffer<Int>> p) {\n scope s { s.spawn(() => p.items.length) }\n}", "`Buffer`"),
-        ("store S {\n Page<Int>? p\n}\n_ = S.open(\"x\") catch return", "type parameters, such as `Page`, cannot be saved yet"),
+        ("store S {\n Page<() => Int>? p\n}\n_ = S.open(\"x\") catch return", "cannot be saved, because it holds a function"),
+        ("store S {\n Page<Describe>? p\n}\n_ = S.open(\"x\") catch return", "`Describe` can be any type"),
+        ("data Nest<T>(T item, Nest<T[]>? inner = none)\nstore S {\n Nest<Int>? p\n}\n_ = S.open(\"x\") catch return", "larger and larger types"),
         ("data Two<T, T>(T a)", "two type parameters named `T`"),
         ("data Twice<T>(T a) {\n T f<T>(T x) => x\n}", "already has a type parameter `T`"),
         ("data Bad<T>(T why)\nvoid f(Int n) fails Bad<Int> | Bad<String> {\n if n > 1 { fail Bad(n) }\n fail Bad(\"a\")\n}\n\
@@ -494,7 +496,7 @@ fn entities_with_type_parameters() {
         "Bool f(Selection<Int> a, Selection<Int> b) => a == b",
         "Int f(S s) => s.shelves.map(x => x.loans.length).sum()",
         "Book[] f(Shelf<Book> s) => s.loans.map(l => l.what)",
-        // Only `Loan<Book>` and `Loan<Int>` have a table.
+        "entity Turn<T>(T what) {\n T? last\n action turn(T item) { last = item }\n}\nTurn<Int> t = Turn(1)\ntry t.turn(2)\nprint(\"{t.last}\")",
         "trait Show {\n String show()\n}\nentity Box<T>(T item): Show {\n String show() => \"{items()}\"\n Int items() => 1\n}\nShow f() => Box(1)",
         "extend<T> Selection<T> {\n Int size => items.length\n}\nextend Selection<Int> {\n Int sum() => items.sum()\n}\nprint(\"{Selection([1]).size} {Selection([1]).sum()}\")",
         "entity Screen<T>(T[] all) {\n String text\n view {\n TextField(bind: text)\n row(all.length)\n }\n view row(Int n) { Text(\"{n}\") }\n}\ntry ui.run(\"T\", Screen([1]))",
@@ -512,7 +514,7 @@ fn entities_with_type_parameters() {
         ("store R {\n table Loan<Book> more\n}", "`Loan<Book>` already has a table"),
         ("entity Bad(Int n) {\n many Loan<Book> loans by shelf\n}", "does not link to `Bad`"),
         ("store R {\n table Selection more\n}", "needs 1 type"),
-        ("_ = S.open(\"a\") catch return", "`Shelf<Book>`, cannot be saved yet"),
+        ("entity Free<T>(T item)\nstore R {\n table Free<Shelf<Int>> more\n}\n_ = R.open(\"a\") catch return", "`Shelf<Int>` is in no table of `R`"),
         ("entity Bad<T>() {\n T item\n}", "`T` has no default"),
         ("void f(Selection<Int> s) {\n scope c { c.spawn(() => s.index) }\n}", "belongs to the task that made it"),
     ] {

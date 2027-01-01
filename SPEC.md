@@ -339,6 +339,9 @@ store Books version 3 {
   is the one in the source, with its functions. If it changes later, a step that uses those functions stops compiling.
 - If a field with a default was added in one version and removed in a later one, the step that added it must give older
   files a value, because its default is no longer known.
+- A type with type parameters is named in full, and a change to it needs a line for each choice of types that is saved:
+  `rename Pick<Book>.what to item`, `Page<Int>.total = old => ...`. If `Book` becomes `Tome`, `Pick<Book>` becomes
+  `Pick<Tome>` by itself.
 - A step cannot create entities, and a store cannot be renamed.
 - `open` runs the steps in memory, checks every rule and then replaces everything in the file at once. If anything
   fails, the file is unchanged and the error names the entity and the rule.
@@ -388,7 +391,7 @@ extend<T: Ord> T[] {
     entity types, each with its own table and its own `Id`. If only one of them has a table, the other can still be made
     anywhere. But the entity's own code then changes its fields only in actions, because it is the same code for both.
   - Links follow the usual rules once the types are filled in. A field of type `T` is a required link if `T` is an entity.
-  - A store with a table of a generic entity, or with generic values, can only be in memory for now.
+  - In a store's file, each choice of types is a type of its own with its full name, such as the table `Pick<Book>`.
 - `extend<T>` adds members to a generic type, here to every list whose elements have an order. The rules of `extend` apply, so
   `extend<T> T[]` and `extend Int[]` cannot both add the same name. `extend Page<Int>` adds members to one of the types.
 - A trait is for all types of a kind: `extend<T: Describe> Page<T>: Describe`, but not `extend Page<Int>: Describe`. A running
@@ -703,12 +706,6 @@ A single file outside a package needs no declaration.
 
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
-
-### Saving generic types
-- Generic `data`, enums and entities can be saved in a store's file. `Selection<Book>` and `Selection<Member>` each have
-  their own table in it.
-- A change to a generic entity changes every table of it, and an upgrade step covers each one by its full name:
-  `Selection<Book>.index = ...`.
 
 ### Traits
 - A trait's function can have a body, which types get unless they write their own. If two traits of a type give the same
@@ -1070,11 +1067,10 @@ sign = "signtool sign /fd SHA256 /a {file}"
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks
-1. Saving generic types. Most of the rest needs them.
-2. `parallel for` and `parallel_fold`.
-3. List functions, `Result`, joining functions and lazy sequences.
-4. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
-5. Actors, `race`, `Limit`, `broadcast` and what is left.
+1. `parallel for` and `parallel_fold`.
+2. List functions, `Result`, joining functions and lazy sequences.
+3. Collections, first `HashMap`, `SortedMap`, `Deque` and `PriorityQueue`.
+4. Actors, `race`, `Limit`, `broadcast` and what is left.
 
 ## 15. Open questions
 None at the moment.

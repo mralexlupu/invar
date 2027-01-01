@@ -276,6 +276,12 @@ impl TypeInfo<'_> {
     fn known(&self, args: &[Ty]) -> Known {
         self.generics.iter().map(|(name, _)| name.clone()).zip(args.iter().cloned()).collect()
     }
+    /// The fields of an entity, with these arguments.
+    pub fn entity_fields(&self, args: &[Ty]) -> Vec<Field> {
+        let TypeKindInfo::Entity(entity) = &self.kind else { return Vec::new() };
+        let known = self.known(args);
+        entity.fields.iter().map(|f| Field { ty: f.ty.fill(&known), ..f.clone() }).collect()
+    }
     /// Fields of this type, for the type with these arguments.
     pub fn filled<'f>(&self, fields: &'f [ParamInfo], args: &[Ty]) -> Cow<'f, [ParamInfo]> {
         if args.is_empty() {
@@ -443,7 +449,7 @@ struct Checker<'a> {
     has_window: bool,
     for_tables: HashSet<Span>,
     /// The types of the store whose upgrade steps are being checked, by name.
-    saved_names: HashMap<String, usize>,
+    saved_names: HashMap<String, Ty>,
     body: Body,
 }
 
@@ -1171,6 +1177,7 @@ impl<'a> Checker<'a> {
                     let id = self.add_function(function, false, Some(attached.ty.clone()), None);
                     self.functions[id].outer = generics.clone();
                     let when_node = self.node();
+                    self.functions[id].outer = generics.clone();
                     self.functions[id].action = Some((when.as_ref(), when_node));
                     let what = format!("the action `{}`", function.name.text);
                     self.must_be_undoable.push((self.functions[id].node, function.name.span, what));
@@ -1403,6 +1410,10 @@ impl<'a> Checker<'a> {
                     Ty::Unknown
                 }
             };
+        }
+        // In an upgrade step, `Page<Int>` can be a type of an older version.
+        if let (Some(Some(id)), false) = (self.names.types.get(&named_text(name, args)), args.is_empty()) {
+            return Ty::Named(*id);
         }
         if let Some(Some(id)) = self.names.types.get(name).copied()
             && !self.types[id].generics.is_empty()
@@ -3067,6 +3078,9 @@ impl<'a> Checker<'a> {
             if let (Some(Some(id)), true) = (self.names.types.get(&name), args.is_empty()) {
                 wanted = all.iter().find(|t| matches!(t, Ty::Generic(i, _) if i == id)).cloned();
             }
+            if args.is_empty() {
+                wanted = wanted.or_else(|| all.iter().find(|t| self.older_type(&name, &[], Some(t)).is_some()).cloned());
+            }
         }
         let wanted = match wanted {
             Some(wanted) => {
@@ -4512,7 +4526,8 @@ impl<'a> Checker<'a> {
     fn call_expr(&mut self, function: &Expr, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> (Ty, bool) {
         match &function.kind {
             ExprKind::Name(name) if self.local(name).is_none() => {
-                if self.names.types.contains_key(name) || self.is_builtin_type(name) {
+                let older = self.older_type(name, types, expected);
+                if older.is_some() || self.names.types.contains_key(name) || self.is_builtin_type(name) {
                     if name == "Buffer" {
                         return (self.make_buffer(types, args, span, expected), false);
                     }
@@ -4750,7 +4765,9 @@ impl<'a> Checker<'a> {
             }
             return Ty::Date;
         }
-        let Some(Some(id)) = self.names.types.get(name).copied() else {
+        let older = self.older_type(name, types, expected);
+        let types = if older.is_some() { &[] } else { types };
+        let Some(Some(id)) = older.map(Some).or(self.names.types.get(name).copied()) else {
             self.quiet_args(args);
             self.raise(&[Ty::Unknown], span);
             if self.is_builtin_type(name) {
@@ -4822,6 +4839,16 @@ impl<'a> Checker<'a> {
         };
         self.separate(|c| c.build(name, fields, args, span));
         Ty::Named(id)
+    }
+
+    /// In an upgrade step: the type of an older version that `Page<Int>`, or just `Page`, stands for.
+    fn older_type(&self, name: &str, types: &[Type], expected: Option<&Ty>) -> Option<usize> {
+        if !types.is_empty() {
+            return self.names.types.get(&named_text(name, types)).copied().flatten();
+        }
+        let id = expected?.present().id()?;
+        let info = &self.types[id];
+        (info.version.is_some() && info.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('<'))).then_some(id)
     }
 
     /// Checks a call and returns its result. `known` holds type parameters already worked out.
@@ -5148,7 +5175,7 @@ fn source_name(sources: &Sources, module: usize) -> &str {
     &sources.modules[module].name
 }
 
-fn show_type(types: &[TypeInfo], ty: &Ty) -> String {
+pub(crate) fn show_type(types: &[TypeInfo], ty: &Ty) -> String {
     write_type(ty, &|id| types[id].name.clone())
 }
 

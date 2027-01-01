@@ -2,7 +2,7 @@
 
 use super::upgrades::Rows;
 use super::*;
-use crate::check::{describe_types, saved_types};
+use crate::check::{describe_types, saved_types, show_type};
 use crate::json::{self, Json, Links};
 use crate::storage::{Batch, Cell, File, Header, Op, Row, Saver, Table};
 
@@ -12,8 +12,6 @@ pub(super) struct SavedStore<'a> {
     path: String,
     /// Where the program opened it.
     span: Span,
-    /// The type behind each table of the file. The first is the store itself.
-    types: Vec<usize>,
     saver: Saver,
     /// The last problem that the user has seen.
     reported: Option<String>,
@@ -28,8 +26,9 @@ impl<'a> Machine<'a, '_> {
         let saved = saved_types(&program.types, id).map_err(|p| io(self, p))?;
         let shape = describe_types(&program.types, &saved);
         let lines: Vec<String> = shape.iter().map(|(line, _)| line.clone()).collect();
-        let types: Vec<usize> = std::iter::once(id).chain(info.tables.iter().filter_map(|(_, held)| held.id())).collect();
-        let tables: Vec<Table> = types.iter().map(|&ty| table_of(program, ty)).collect();
+        // The type behind each table of the file. The first is the store itself.
+        let types: Vec<Ty> = std::iter::once(Ty::Named(id)).chain(info.tables.iter().map(|(_, held)| held.clone())).collect();
+        let tables: Vec<Table> = types.iter().map(|ty| table_of(program, ty)).collect();
 
         let upgrades = program.upgrades.get(&id);
         let version = upgrades.map_or(1, |u| u.version);
@@ -41,7 +40,7 @@ impl<'a> Machine<'a, '_> {
             let batch = Batch { ops: vec![Op::Put(0, store.id, row)], next_id: self.next_id.load(Ordering::Relaxed) };
             let header = Header { store: program.types[id].name.clone(), version, shape: lines, next_id: self.next_id.load(Ordering::Relaxed) };
             file.rewrite(&header, &[], &tables, &batch).map_err(|p| io(self, p))?;
-            self.keep(store.clone(), path, span, types, file.start(tables));
+            self.keep(store.clone(), path, span, file.start(tables));
             return Ok(created);
         };
         if header.store != program.types[id].name {
@@ -72,7 +71,8 @@ impl<'a> Machine<'a, '_> {
         // Links can lead anywhere, so every entity exists before any gets its fields.
         let mut links = Links::new();
         let mut all: Vec<Vec<Rc<Entity<'a>>>> = Vec::new();
-        for (&ty, rows) in types.iter().zip(&rows) {
+        for (place, (ty, rows)) in types.iter().zip(&rows).enumerate() {
+            let Some(ty) = ty.id() else { continue };
             let mut entities = Vec::with_capacity(rows.len());
             for (entity_id, _) in rows {
                 let entity = Rc::new(Entity {
@@ -83,6 +83,7 @@ impl<'a> Machine<'a, '_> {
                     stored: true.into(),
                     removed: false.into(),
                     owner: 0.into(),
+                    place: place.into(),
                 });
                 links.insert((ty, *entity_id), entity.clone());
                 entities.push(entity);
@@ -90,9 +91,9 @@ impl<'a> Machine<'a, '_> {
             all.push(entities);
         }
         let store = all[0][0].clone();
-        for (entities, rows) in all.iter().zip(rows) {
+        for ((entities, rows), ty) in all.iter().zip(rows).zip(&types) {
             for (entity, (_, cells)) in entities.iter().zip(rows) {
-                let fields = self.read_row(entity, cells, &links, span)?.map_err(|p| io(self, format!("it is damaged: {p}")))?;
+                let fields = self.read_row(entity, ty, cells, &links, span)?.map_err(|p| io(self, format!("it is damaged: {p}")))?;
                 *entity.fields.borrow_mut() = Parts::from(fields);
                 entity.owner.set(key(&store));
             }
@@ -129,7 +130,7 @@ impl<'a> Machine<'a, '_> {
             file.rewrite(&header, &old, &tables, &batch).map_err(|p| io(self, p))?;
         }
         self.wide.append(&mut wide);
-        self.keep(store.clone(), path, span, types, file.start(tables));
+        self.keep(store.clone(), path, span, file.start(tables));
         Ok(Value::Entity(store))
     }
 
@@ -140,16 +141,16 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    fn keep(&mut self, entity: Rc<Entity<'a>>, path: &str, span: Span, types: Vec<usize>, saver: Saver) {
-        self.saved.push(SavedStore { entity, path: path.into(), span, types, saver, reported: None });
+    fn keep(&mut self, entity: Rc<Entity<'a>>, path: &str, span: Span, saver: Saver) {
+        self.saved.push(SavedStore { entity, path: path.into(), span, saver, reported: None });
     }
 
-    pub(super) fn read_row(&mut self, entity: &Entity<'a>, cells: Vec<Option<Cell>>, links: &Links<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
+    pub(super) fn read_row(&mut self, entity: &Entity<'a>, ty: &Ty, cells: Vec<Option<Cell>>, links: &Links<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
         let program: &'a Program<'a> = self.program;
         let info = &program.types[entity.ty];
         let TypeKindInfo::Entity(details) = &info.kind else { return Ok(Ok(Vec::new())) };
         let mut fields = Vec::with_capacity(cells.len());
-        for (i, (field, cell)) in details.fields.iter().zip(cells).enumerate() {
+        for (i, (field, cell)) in info.entity_fields(ty.args()).iter().zip(cells).enumerate() {
             fields.push(match cell {
                 Some(cell) => {
                     let json = from_cell(program, cell, &field.ty);
@@ -217,7 +218,7 @@ impl<'a> Machine<'a, '_> {
                 if entity.owner.get() != key(&store.entity) || !seen.insert(key(entity)) {
                     continue;
                 }
-                let Some(table) = store.types.iter().position(|ty| *ty == entity.ty) else { continue };
+                let table = entity.place.get();
                 ops.push(if entity.removed.get() { Op::Delete(table, entity.id) } else { Op::Put(table, entity.id, self.row(entity)?) });
             }
             if !ops.is_empty() {
@@ -272,10 +273,9 @@ impl<'a> Machine<'a, '_> {
     }
 }
 
-pub(super) fn table_of(program: &Program, ty: usize) -> Table {
-    let info = &program.types[ty];
-    let columns = if let TypeKindInfo::Entity(e) = &info.kind { e.fields.iter().map(|f| f.name.clone()).collect() } else { Vec::new() };
-    Table { name: info.name.clone(), columns }
+pub(super) fn table_of(program: &Program, ty: &Ty) -> Table {
+    let columns = ty.id().map_or(Vec::new(), |id| program.types[id].entity_fields(ty.args()).into_iter().map(|f| f.name).collect());
+    Table { name: show_type(&program.types, ty), columns }
 }
 
 /// Checks that nothing in a file saved with the types `old` is lost or missing with the types `new`.
@@ -286,7 +286,8 @@ fn compare(old: &[String], new: &[(String, bool)], empty: &[&str]) -> Result<(),
         let part = part.strip_prefix("entity ").unwrap_or(part);
         empty.contains(&part.split('.').next().unwrap_or(part))
     };
-    let plain = |part: &str| part.rsplit(' ').next().unwrap_or(part).to_string();
+    // Without the kind of type in front. A name can have spaces itself, as in `Pair<Int, String>`.
+    let plain = |part: &str| ["entity ", "data ", "enum ", "distinct "].iter().find_map(|kind| part.strip_prefix(kind)).unwrap_or(part).to_string();
     for line in old {
         let (part, was) = split(line);
         if is_empty(&part) || new.iter().any(|(l, _)| l == line) {
@@ -335,7 +336,7 @@ fn from_cell(program: &Program, cell: Cell, ty: &Ty) -> Result<Json, String> {
     {
         base = inner.present();
     }
-    let is_enum = matches!(base, Ty::Named(id) if matches!(program.types[*id].kind, TypeKindInfo::Enum(_)));
+    let is_enum = base.id().is_some_and(|id| matches!(program.types[id].kind, TypeKindInfo::Enum(_)));
     Ok(match cell {
         Cell::Null => Json::Null,
         Cell::Integer(n) if *base == Ty::Bool => Json::Bool(n != 0),
