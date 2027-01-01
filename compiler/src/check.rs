@@ -30,9 +30,10 @@ const ERRORS: &[&str] = &["IoError", "JsonError", "NotAllowed", "RuleBroken", "S
 pub(crate) const ORDER: usize = ERRORS.len();
 const COMBINE: usize = ORDER + 1;
 pub(crate) const RESULT: usize = ORDER + 2;
+pub(crate) const ITERATE: usize = ORDER + 3;
 
 /// Built-in types whose names a program can use for its own.
-const COMMON_NAMES: [(&str, usize); 2] = [("Order", ORDER), ("Result", RESULT)];
+const COMMON_NAMES: [(&str, usize); 3] = [("Order", ORDER), ("Result", RESULT), ("Iterate", ITERATE)];
 
 const ONE_TYPE: &str = "several errors with `|` go in a `Result`, or where a type parameter follows `fails`";
 
@@ -523,16 +524,18 @@ impl<'a> Checker<'a> {
             checker.names.types.insert((*name).into(), Some(checker.types.len() - 1));
         }
         let variants = ["Less", "Equal", "Greater"].map(|n| (n.to_string(), Vec::new())).to_vec();
-        let combine = prelude().items.iter().find_map(|item| match &item.kind {
-            ItemKind::Trait { name, functions, .. } if name.text == "Combine" => Some(&functions[..]),
+        let functions = |wanted: &str| prelude().items.iter().find_map(|item| match &item.kind {
+            ItemKind::Trait { name, functions, .. } if name.text == wanted => Some(&functions[..]),
             _ => None,
         });
+        let (combine, next) = (functions("Combine"), functions("Next"));
         let field = |name: &str, ty: &str| vec![ParamInfo { name: name.into(), ty: Ty::Param(ty.into()), has_default: false }];
         let results = vec![("Ok".to_string(), field("value", "T")), ("Failed".to_string(), field("error", "E"))];
         for (name, generics, kind) in [
             ("Order", Vec::new(), TypeKindInfo::Enum(variants)),
             ("Combine", vec![("T".to_string(), Vec::new())], TypeKindInfo::Trait(combine.expect("in the prelude"))),
             ("Result", ["T", "E"].map(|n| (n.to_string(), Vec::new())).to_vec(), TypeKindInfo::Enum(results)),
+            ("Iterate", vec![("T".to_string(), Vec::new())], TypeKindInfo::Trait(next.expect("in the prelude"))),
         ] {
             checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, public: true, kind, foreign: None });
         }
@@ -1703,6 +1706,9 @@ impl<'a> Checker<'a> {
         }
         self.attached.iter().find_map(|a| {
             let (found, _) = a.traits.iter().find(|(t, _)| t.id() == Some(id))?;
+            if id == ITERATE && self.next_of(a).is_none_or(|f| !self.functions[f].decl.fails.is_empty()) {
+                return None;
+            }
             let known = self.belongs(a, ty)?;
             Some(found.args().iter().map(|t| t.fill(&known)).collect())
         })
@@ -2108,7 +2114,7 @@ impl<'a> Checker<'a> {
         };
         let fails = self.resolve_fails(&function.fails);
         self.body.generics = outer;
-        Signature { name: function.name.text.clone(), generics, params, result, fails, passes_errors: library && !has_attribute(function, "keeps_errors") }
+        Signature { name: function.name.text.clone(), generics, params, result, fails, passes_errors: library && !has_attribute(function, "keeps_errors") && !has_attribute(function, "lazy") }
     }
 
     fn check_traits(&mut self) {
@@ -2144,7 +2150,8 @@ impl<'a> Checker<'a> {
                     let types = |s: &Signature| s.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
                     let same = types(&want) == types(&have)
                         && self.fits(&have.result, &want.result)
-                        && have.fails.iter().all(|f| want.fails.contains(f));
+                        // A `next` that can fail works in `for x in try ...`, and nowhere else.
+                        && (id == ITERATE || have.fails.iter().all(|f| want.fails.contains(f)));
                     let unclear = want.result.is_unknown() || have.result.is_unknown();
                     if !same && !unclear {
                         let at = self.functions[found].decl.name.span;
@@ -2191,7 +2198,7 @@ impl<'a> Checker<'a> {
         let Some(id) = of.id() else { return self.bare_signature(function, false) };
         // It mentions the trait's own type parameters, and not those of the code that uses it.
         let outer = std::mem::replace(&mut self.body.generics, self.types[id].generics.clone());
-        let signature = if id == COMBINE {
+        let signature = if id == COMBINE || id == ITERATE {
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
             let signature = self.bare_signature(function, false);
@@ -2700,6 +2707,13 @@ impl<'a> Checker<'a> {
                 Ty::Int
             }
             Ty::Unknown | Ty::Never => Ty::Unknown,
+            ty if let Some(iterated) = self.iterated(ty) => {
+                self.goes_over(items, ty, items.span);
+                if variable {
+                    self.error_help(pattern.span, "what comes out of an `Iterate` cannot be changed there", "remove the `var`");
+                }
+                iterated.element
+            }
             _ => {
                 let diag = Diag::new(items.span, format!("`{}` cannot be looped over", self.show(&ty)));
                 self.errors.push(match ty {
@@ -2711,7 +2725,7 @@ impl<'a> Checker<'a> {
             }
         };
         let in_view = self.body.in_view;
-        if variable && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Coll(..) | Ty::Buffer(_) | Ty::Range) {
+        if variable && self.iterated(&ty).is_none() && !matches!(ty, Ty::Unknown | Ty::Receiver(_) | Ty::Pipeline(..) | Ty::Set(_) | Ty::Coll(..) | Ty::Buffer(_) | Ty::Range) {
             if in_view { self.bound_place(items) } else { self.place(items) };
         }
         self.forget_assigned(body);
@@ -3565,6 +3579,9 @@ impl<'a> Checker<'a> {
                 if let (true, Ty::Pipeline(_, fails)) = (is_loop_head, &ty) {
                     sink.fails.extend(fails.iter().cloned());
                 }
+                if let (true, Some(iterated)) = (is_loop_head, self.iterated(&ty)) {
+                    sink.fails.extend(iterated.fails);
+                }
                 if sink.fails.is_empty() && !sink.unknown {
                     let start = Span::new(span.start, span.start + "try".len());
                     self.error_help(start, "nothing here can fail", "remove the `try`");
@@ -4342,6 +4359,7 @@ impl<'a> Checker<'a> {
             return Found::Value { ty: field.ty, computed: false };
         }
         if let Some(id) = ty.id()
+            && id != ITERATE
             && let TypeKindInfo::Trait(functions) = self.types[id].kind
             && let Some(function) = functions.iter().find(|f| f.name.text == name)
         {
@@ -4380,6 +4398,7 @@ impl<'a> Checker<'a> {
             let bounds = self.body.generics.iter().find(|(n, _)| n == param).map_or(&[][..], |(_, b)| b);
             for bound in bounds {
                 if let Bound::Trait(id, args) = bound
+                    && *id != ITERATE
                     && let TypeKindInfo::Trait(functions) = self.types[*id].kind
                     && let Some(function) = functions.iter().find(|f| f.name.text == name)
                 {
@@ -4454,7 +4473,13 @@ impl<'a> Checker<'a> {
             }
             Ty::Entry(key, _) if name == "key" => return Found::Value { ty: (**key).clone(), computed: true },
             Ty::Entry(_, value) if name == "value" => return Found::Value { ty: (**value).clone(), computed: true },
-            _ => return Found::Nothing,
+            _ => match self.trait_of(ty, ITERATE) {
+                Some(args) => {
+                    known.insert("T".into(), args[0].clone());
+                    "Iterate"
+                }
+                None => return Found::Nothing,
+            },
         };
         let Some(function) = library(group, name) else { return Found::Nothing };
         if let (true, Ty::List(item)) = (has_attribute(function, "pairs"), ty)
@@ -4896,6 +4921,12 @@ impl<'a> Checker<'a> {
                 }
                 let found = self.member(&ty, &name.text);
                 self.remember(&ty, &found, &name.text, name.span);
+                if let Found::Library(function, _) = &found
+                    && library("Iterate", &name.text).is_some_and(|f| std::ptr::eq(f, *function))
+                    && !has_attribute(function, "lazy")
+                {
+                    self.goes_over(object, &ty, name.span);
+                }
                 if matches!(ty, Ty::Buffer(_)) {
                     self.uses_buffer(object, name.span);
                     if !matches!(found, Found::Library(..)) {

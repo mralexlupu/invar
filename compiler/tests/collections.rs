@@ -40,9 +40,18 @@ fn collections_do_what_they_say() {
         ("extend<T> Deque<T> { T? second => get(1) }\nprint(\"{Deque([1, 2]).second ?? 0}\")", "2"),
         ("data Deque(Int n)\nentity HashMap(Int n) { }\nprint(\"{Deque(4).n} {HashMap(5).n}\")", "4 5"),
         ("HashMap<String, Int[]> m\nm[\"a\"] = (m[\"a\"] ?? []) + [1]\nm[\"a\"] = (m[\"a\"] ?? []) + [2]\nprint(\"{m}\")", "[\"a\": [1, 2]]"),
+        ("SortedSet<Int> s = [3, 1, 2]\nHashMap<Int, Int> m = [1: 5]\nprint(\"{s.iterate().map(x => x * 2).take(2).to_list()} {m.iterate().map(e => e.value).to_list()}\")", "[2, 4] [5]"),
+        ("data P(Int x, HashMap<Int, Int> m)\nvar p = P(1, [1: 1])\np.x = 5\np.m[2] = 7\nP[] all = [p]\nall[0].m[1] = 9\nall[0].x = 6\nprint(\"{p.x} {p.m[2] ?? 0} {all[0].x} {all[0].m[1] ?? 0} {p.m[1] ?? 0}\")", "5 7 6 9 1"),
+        ("data P(Int x)\nHashMap<String, P> m = [\"a\": P(1)]\nvar! old = m\nm[\"a\"].x = 5\nm[\"a\"].x += 1\nSortedMap<Int, SortedMap<Int, Int[]>> n = [1: [2: [0, 0]]]\nn[1][2][1] = 5\nn[1][3] = [4]\nprint(\"{m} {old} {n}\")", "[\"a\": P(x: 6)] [\"a\": P(x: 1)] [1: [2: [0, 5], 3: [4]]]"),
     ] {
         assert_eq!(run(source), (format!("{expected}\n"), None), "{source}");
     }
+}
+
+#[test]
+fn a_missing_key_cannot_be_changed_inside() {
+    let (_, problem) = run("HashMap<Int, Int[]> m\nm[1][0] = 2\nprint(\"{m}\")");
+    assert_eq!(problem.as_deref(), Some("the map has no such key"));
 }
 
 #[test]

@@ -11,6 +11,7 @@ mod pipelines;
 mod shared;
 mod stores;
 mod turns;
+mod sequences;
 mod upgrades;
 mod windows;
 
@@ -538,7 +539,8 @@ impl<'a, 'o> Machine<'a, 'o> {
             Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
             Value::Coll(kind, held) => Items::List(parts(crate::pieces::rows(kind, &held).map(|row| row[kind.key()].clone()).collect())),
             Value::Pipeline(pipeline) => return self.for_pipeline(&pipeline, pattern, body, items.span, env),
-            other => return self.for_received(&other, pattern, body, items.span, env),
+            other @ Value::Receiver(_) => return self.for_received(&other, pattern, body, items.span, env),
+            other => return self.for_sequence(&other, pattern, body, items.span, env),
         };
         let mut next = 0;
         while let Some(item) = list.get(next) {
@@ -578,20 +580,11 @@ impl<'a, 'o> Machine<'a, 'o> {
             self.expr(value, env)?;
             return Ok(());
         }
-        let mut place = self.place(place, env)?;
+        let place = self.place(place, env)?;
         // The value comes first, so that `total += f()` sees what `f` did to `total`.
         let new = self.expr(value, env)?;
         let op = match op {
             AssignOp::Set => {
-                // Finding a key can need the program's own order, so it happens before the change.
-                if let Some(Step::Index(key, at)) = place.steps.pop() {
-                    // Not in the condition itself, because a second reference would make the change copy.
-                    let is_collection = matches!(self.read(&place)?, Value::Coll(..));
-                    if is_collection {
-                        return self.set_key(&place, key, new, at);
-                    }
-                    place.steps.push(Step::Index(key, at));
-                }
                 return self.update(&place, &mut |current| {
                     *current = new.clone();
                     Ok(())
@@ -691,6 +684,24 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn update(&mut self, place: &Place<'a>, change: &mut dyn FnMut(&mut Value<'a>) -> Eval<'a, ()>) -> Eval<'a, ()> {
+        // In a `HashMap` and the like, the element is taken out, changed and put back, because finding a key can need the
+        // program's own order.
+        for (i, step) in place.steps.iter().enumerate() {
+            let Step::Index(key, span) = step else { continue };
+            let map = Place { root: place.root.clone(), steps: place.steps[..i].to_vec() };
+            let rest = &place.steps[i + 1..];
+            let element = match self.read(&map)? {
+                Value::Coll(kind, held) => self.value_of_key(kind, &held, key, *span)?,
+                _ => continue,
+            };
+            if element.is_none() && !rest.is_empty() {
+                return crash(*span, "the map has no such key");
+            }
+            let slot = Slot::new(element.into());
+            self.update(&Place { root: Root::Slot(slot.clone()), steps: rest.to_vec() }, change)?;
+            let element = slot.replace(Value::Void);
+            return self.set_key(&map, key.clone(), element, *span);
+        }
         // The value is moved out while it changes, so that a list nobody else holds changes in place.
         match &place.root {
             Root::Slot(slot) => {
@@ -1075,7 +1086,8 @@ impl<'a, 'o> Machine<'a, 'o> {
         if !with_library {
             return Ok(None);
         }
-        let group = group_of(value);
+        // The program's own types get these from `Iterate`.
+        let group = Some(group_of(value)).filter(|g| !g.is_empty()).unwrap_or("Iterate");
         let Some(function) = library(group, name) else { return Ok(None) };
         let ty = self.program.notes.get(&span);
         if crate::check::has_attribute(function, "property") {
@@ -2249,6 +2261,7 @@ pub(crate) fn group_of(value: &Value) -> &'static str {
         Value::Actor(_) => "Actor",
         Value::Shared(shared) => shared.group(),
         Value::Buffer(_) => "Buffer",
+        Value::Sequence(..) => "Iterate",
         Value::File(_) => "File",
         Value::Atomic(_) => "Atomic",
         _ => "",

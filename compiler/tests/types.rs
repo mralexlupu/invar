@@ -626,6 +626,33 @@ fn results_and_joined_functions() {
     }
 }
 
+#[test]
+fn iterates_are_used_up() {
+    let used = "goes over an `Iterate` that other code can use too";
+    accepts(&[
+        "pure Int[] f(Int[] a) => a.iterate().map(x => x + 1).filter(x => x > 2).to_list()",
+        "pure Int f(Int[] a) {\n Int n\n for x in a.iterate().take(2) { n += x }\n return n\n}",
+        "pure Int? f(Int[] a) {\n var! s = a.iterate()\n var! t = s.map(x => x)\n _ = t.next()\n return s.next()\n}",
+        "pure Iterate<Int> f(Int[] a) => a.iterate().map(x => x + 1)",
+        "Int f(Iterate<Int> a) fails IoError => try a.fold(0, (n, x) => n + (try fs.read_text(\"{x}\")).length)",
+        "data Iterate(Int n)\nIterate f() => Iterate(1)",
+    ]);
+    rejects(&[
+        ("pure Int[] f(Iterate<Int> a) => a.to_list()", used),
+        ("pure Int[] f(Iterate<Int> a) => a.map(x => x).to_list()", used),
+        ("pure Int f(Iterate<Int> a) {\n var! b = a.map(x => x)\n Int n\n for x in b { n += x }\n return n\n}", used),
+        ("pure Int[] f(Iterate<Int> a) => [1].iterate().zip(a).map(x => match x { (b, _) => b }).to_list()", used),
+        ("pure Iterate<Int> f(Int[] a) {\n var! s = a.iterate()\n _ = s.next()\n return s\n}", used),
+        ("Int[] f(String[] a) => a.iterate().map(p => (try fs.read_text(p)).length).to_list()", "found `(String) => Int fails IoError`"),
+        ("entity E(): Iterate<Int> {\n String? next() => none\n}", "write `Int? next()`"),
+        ("entity E(): Iterate<Int> {\n Int? next() fails IoError => none\n}\nfunc f(E e) { for x in e { print(\"{x}\") } }", "write `try` before it"),
+        ("entity E(): Iterate<Int> {\n Int? next() fails IoError => none\n}\nIterate<Int> f(E e) => e", "expected `Iterate<Int>`, found `E`"),
+        ("entity E(): Iterate<Int> {\n Int? next() => none\n}\nfunc f(E e) { for x in try e { print(\"{x}\") } }", "nothing here can fail"),
+        ("for var x in [1].iterate() { x = 2 }", "cannot be changed there"),
+        ("scope s {\n var! i = [1].iterate()\n var! t = s.spawn(() => i.next())\n print(\"{t.join()}\")\n}", "parallel task"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {
