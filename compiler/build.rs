@@ -6,7 +6,10 @@ use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
 /// Its modules, some of which the interpreter uses too. Only those in `runtime` export functions.
-const MORE: [&str; 12] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "runtime/sqlite.rs", "runtime/stores.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs", "src/shapes.rs", "src/storage.rs"];
+const MORE: [&str; 13] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "runtime/sqlite.rs", "runtime/stores.rs", "runtime/windows.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs", "src/shapes.rs", "src/storage.rs"];
+
+/// What only the version with windows has.
+const WINDOW: [&str; 6] = ["window/Cargo.toml", "window/Cargo.lock", "src/fields.rs", "src/ui.rs", "src/desktop.rs", "src/desktop/keyboard.rs"];
 
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|e| panic!("cannot start {command:?}: {e}"));
@@ -32,15 +35,34 @@ fn main() {
 
     // Keeps only what the exported functions use: under 1 MB of more than 8.
     let source: String = [SOURCE].iter().chain(&MORE).map(|file| std::fs::read_to_string(file).unwrap()).collect();
-    let exported = source.split("extern \"C\" fn ").skip(1).filter_map(|rest| rest.split(['(', '<']).next()).filter(|name| name.starts_with("invar_"));
-    let mut ld = Command::new("ld");
-    ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end", "-u", "invar_reading"]);
-    for name in exported {
-        ld.args(["-u", name]);
+    let exported: Vec<&str> = source.split("extern \"C\" fn ").skip(1).filter_map(|rest| rest.split(['(', '<']).next()).filter(|name| name.starts_with("invar_")).collect();
+    let shrink = |library: &Path, to: &str| {
+        let mut ld = Command::new("ld");
+        ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end", "-u", "invar_reading"]);
+        for name in &exported {
+            ld.args(["-u", name]);
+        }
+        run(ld.arg(library).arg("-o").arg(out.join(to)));
+    };
+    shrink(&library, "runtime.o");
+
+    // For programs with windows, there is a version with the toolkit, which needs other libraries.
+    for file in WINDOW {
+        println!("cargo::rerun-if-changed={file}");
     }
-    run(ld.arg(&library).arg("-o").arg(out.join("runtime.o")));
+    let (target, folder) = (var("TARGET").unwrap(), out.join("window"));
+    let profile = if var("PROFILE").unwrap() == "release" { "release" } else { "quick" };
+    let mut cargo = Command::new(var("CARGO").unwrap());
+    cargo.args(["build", "--profile", profile, "--locked", "--quiet", "--manifest-path", "window/Cargo.toml", "--target", &target, "--target-dir"]).arg(&folder);
+    run(&mut cargo);
+    shrink(&folder.join(&target).join(profile).join("libinvar_window.a"), "window.o");
 
     // For programs that keep stores in files. `libsqlite3-sys` has built it already.
     let sqlite = Path::new(&var("DEP_SQLITE3_LIB_DIR").expect("the folder of SQLite")).join("libsqlite3.a");
     run(Command::new("ld").args(["-r", "-S", "--whole-archive"]).arg(sqlite).arg("-o").arg(out.join("sqlite.o")));
+
+    // `invar build` copies the compiler into each program, so these should be small in it.
+    for name in ["runtime.o", "window.o", "sqlite.o"] {
+        run(Command::new("gzip").args(["-9", "-n", "-f"]).arg(out.join(name)));
+    }
 }

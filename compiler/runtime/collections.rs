@@ -32,6 +32,14 @@ impl Type {
     pub(super) fn holds_objects(&self) -> bool {
         self.holds != 0
     }
+    #[allow(dead_code)]
+    pub(super) unsafe fn same(&self, a: *const u8, b: *const u8) -> bool {
+        unsafe { (self.equal)(a, b) }
+    }
+    #[allow(dead_code)]
+    pub(super) unsafe fn text_of(&self, element: *const u8) -> *mut Text {
+        unsafe { (self.show)(element) }
+    }
     pub(super) unsafe fn keep(&self, element: *const u8) {
         if let Some(keep) = self.keep {
             unsafe { keep(element) };

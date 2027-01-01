@@ -25,6 +25,38 @@ mod sqlite;
 mod storage;
 mod stores;
 
+// What only the version of the runtime for programs with windows has. In tests, the windows are somewhere else.
+#[cfg(any(feature = "window", feature = "remote"))]
+#[path = "../src/fields.rs"]
+mod fields;
+#[cfg(any(feature = "window", feature = "remote"))]
+#[allow(dead_code)]
+#[path = "../src/ui.rs"]
+mod ui;
+#[cfg(any(feature = "window", feature = "remote"))]
+mod windows;
+#[cfg(feature = "window")]
+#[path = "../src/desktop.rs"]
+mod desktop;
+#[cfg(feature = "remote")]
+#[allow(dead_code)]
+#[path = "../src/remote.rs"]
+mod remote;
+/// As the toolkit knows this crate when it is part of the compiler.
+#[cfg(feature = "window")]
+extern crate self as invar;
+/// What `ui` wakes when something has happened. The program only waits for the window, so nobody has to be told.
+#[cfg(any(feature = "window", feature = "remote"))]
+mod tasks {
+    pub struct Hub;
+    impl Hub {
+        pub fn new() -> std::sync::Arc<Hub> {
+            std::sync::Arc::new(Hub)
+        }
+        pub fn poke(&self) {}
+    }
+}
+
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::io::Write;
 use std::ptr::null_mut;
@@ -93,22 +125,22 @@ pub extern "C" fn invar_start(program: extern "C" fn()) -> i32 {
         invar_stack_end.store((&raw const here as usize).saturating_sub(MAX_STACK), Ordering::Relaxed);
         program();
     };
-    match std::thread::Builder::new().stack_size(STACK_SIZE).spawn(run) {
-        Ok(thread) => {
-            let _ = thread.join();
-            let _ = std::io::stdout().flush();
-            match stores::finish(None) {
-                Some(problem) => {
-                    eprintln!("{problem}");
-                    1
-                }
-                None => 0,
-            }
-        }
-        Err(error) => {
-            eprintln!("error: cannot start the program: {error}");
+    let thread = std::thread::Builder::new().stack_size(STACK_SIZE);
+    #[cfg(any(feature = "window", feature = "remote"))]
+    let done = windows::start_with(|run| thread.spawn(run), run);
+    #[cfg(not(any(feature = "window", feature = "remote")))]
+    let done = thread.spawn(run).map(|thread| drop(thread.join()));
+    if let Err(error) = done {
+        eprintln!("error: cannot start the program: {error}");
+        return 1;
+    }
+    let _ = std::io::stdout().flush();
+    match stores::finish(None) {
+        Some(problem) => {
+            eprintln!("{problem}");
             1
         }
+        None => 0,
     }
 }
 
@@ -182,6 +214,9 @@ pub struct Kind {
     /// For an entity or box: what drops only what it holds, and where that starts.
     drop_contents: Option<unsafe extern "C" fn(*mut Object)>,
     start: usize,
+    /// For an error: where its `message` is, which is all that the user of a program sees. 0 if it has none.
+    #[allow(dead_code)]
+    message: usize,
 }
 
 // The `id` of kinds that are not declared types.

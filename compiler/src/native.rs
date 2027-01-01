@@ -1,6 +1,6 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores, optionals, errors, lists, maps, sets, closures, constants, functions,
+//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores, windows, optionals, errors, lists, maps, sets, closures, constants, functions,
 //! conditions, loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
@@ -24,6 +24,7 @@ mod json;
 mod numbers;
 mod stores;
 mod traits;
+mod views;
 
 use crate::ast::*;
 use crate::decimal::Decimal;
@@ -125,6 +126,19 @@ declare i64 @invar_date_part(i64, i32)
 declare zeroext i1 @invar_plus_days(i64, i64, ptr)
 declare zeroext i1 @invar_date_parse(ptr, ptr)
 declare ptr @invar_show_date(i64)
+declare ptr @invar_ask_path(ptr, ptr)
+declare ptr @invar_run_window(ptr, ptr, ptr)
+declare void @invar_enter_view(i64)
+declare void @invar_leave_view()
+declare void @invar_widget(i32, i64, ptr)
+declare void @invar_widget_text(i32, ptr)
+declare void @invar_widget_number(i32, i64)
+declare void @invar_widget_selected(i1 zeroext)
+declare void @invar_widget_key(i64)
+declare void @invar_widget_call(ptr, i1 zeroext)
+declare void @invar_widget_bind(ptr, i32, i64, i64, ptr)
+declare void @invar_open_widget()
+declare void @invar_close_widget()
 declare ptr @invar_open_store(ptr, ptr, ptr, ptr, ptr)
 declare ptr @invar_wait_until_saved(ptr)
 declare void @invar_cell_int(ptr, i64)
@@ -288,6 +302,9 @@ struct Body_<'a> {
     handlers: Vec<Handler>,
     chains: Vec<Chain>,
     returns: Vec<collections::Return<'a>>,
+    /// Statements describe widgets.
+    in_view: bool,
+    bound: Vec<views::Bound>,
     /// For a closure, what it uses from around it.
     captured: Option<Vec<functions::Capture>>,
     result: Option<Ty>,
@@ -316,6 +333,9 @@ enum Job {
     Wrapper(usize),
     /// The kind of a value of a trait that holds a value of this type.
     Wrapped(Ty, String),
+    View(usize),
+    /// Whether an action is allowed now.
+    Allowed(usize),
     /// What a store that is opened looks like in its file.
     Plan(usize),
     /// What writes and reads values of a type as JSON. In a store's file, that can have links to entities.
@@ -372,6 +392,8 @@ struct Writer<'a> {
     json_reads: &'static str,
     /// What the type parameters of a function that is called stand for. Its defaults can mention them.
     defaults: Known,
+    /// Where the `message` of the kind that is declared next is, or 0.
+    message_at: String,
     /// Names that are being declared can change.
     variable: bool,
     body: Body_<'a>,
@@ -415,6 +437,7 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         json_writes: "write",
         json_reads: "read",
         defaults: Known::new(),
+        message_at: "0".into(),
         variable: false,
         body: Body_::default(),
         outer: Vec::new(),
@@ -449,7 +472,9 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
     while let Some(job) = writer.next_job()? {
         match job {
             Job::Function(id, name, types) => writer.function(id, &name, types)?,
-            Job::Wrapped(ty, name) => writer.write_kind(&name, std::slice::from_ref(&ty), &[String::new()], "", -1)?,
+            Job::Wrapped(ty, name) => writer.write_kind(&name, std::slice::from_ref(&ty), &[String::new()], "", -1, None)?,
+            Job::View(i) => writer.view(i)?,
+            Job::Allowed(id) => writer.allowed(id)?,
             Job::Plan(id) => writer.plan(id)?,
             Job::Write(ty, name) => writer.json_writer(&ty, &name)?,
             Job::Read(ty, name) => writer.json_reader(&ty, &name)?,
@@ -639,19 +664,22 @@ impl<'a> Writer<'a> {
         };
         if fields.is_empty() {
             let _ = writeln!(self.globals, "{name}.only = internal constant {{ i64, ptr }} {{ i64 -1, ptr {name} }}");
-            return self.write_kind(&name, &[], &[], title, id as i64);
+            return self.write_kind(&name, &[], &[], title, id as i64, None);
         }
         let before: Vec<String> = fields.iter().enumerate().map(|(i, field)| {
             let start = if i == 0 { format!("{title}(") } else { ", ".into() };
             if named { format!("{start}{}: ", field.name) } else { start }
         }).collect();
         let types = self.field_types(id, variant);
-        self.write_kind(&name, &types, &before, ")", id as i64)
+        // Only the user of a program sees this, when it is an error.
+        let message = fields.iter().position(|f| named && f.name == "message" && *f.ty.present() == Ty::Str);
+        let message = message.map(|i| self.offset_of(&types, i)).transpose()?;
+        self.write_kind(&name, &types, &before, ")", id as i64, message)
     }
 
     /// Writes the functions of a kind of object with these fields. `before` is what the text of each field follows, and `end`
     /// what follows them all.
-    fn write_kind(&mut self, name: &str, types: &[Ty], before: &[String], end: &str, id: i64) -> Made<()> {
+    fn write_kind(&mut self, name: &str, types: &[Ty], before: &[String], end: &str, id: i64, message: Option<String>) -> Made<()> {
         let span = Span::default();
         self.write_counting(name, types)?;
 
@@ -692,6 +720,7 @@ impl<'a> Writer<'a> {
 
         let size = self.size_of(&self.object_type(types, span)?);
         let links = self.links_of(name, types)?;
+        self.message_at = message.unwrap_or_else(|| "0".into());
         self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &format!("{name}.show"), &format!("{name}.equal"), &format!("{name}.hash")], &size, id, ["null", "null", "null", &links.0, &links.1]);
         Ok(())
     }
@@ -739,6 +768,7 @@ impl<'a> Writer<'a> {
     /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash. The last list has the types of
     /// the elements of a collection, what an entity is like, and the fields that are objects.
     fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, [first, second, entity, links, count]: [&str; 5]) {
+        let message = std::mem::replace(&mut self.message_at, "0".into());
         // The circles that an entity or box is part of are broken by emptying it.
         let (contents, start) = match name {
             _ if entity != "null" => (format!("{name}.drop"), 64),
@@ -748,7 +778,7 @@ impl<'a> Writer<'a> {
         let functions = functions.map(|f| format!("ptr {f}")).join(", ");
         let _ = writeln!(
             self.globals,
-            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64, ptr, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count}, ptr {contents}, i64 {start} }}"
+            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64, ptr, i64, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count}, ptr {contents}, i64 {start}, i64 {message} }}"
         );
     }
 
@@ -1296,7 +1326,10 @@ impl<'a> Writer<'a> {
             StmtKind::Defer(_) => refuse(stmt.span, "`defer`"),
             StmtKind::Assert { .. } => refuse(stmt.span, "`assert`"),
             StmtKind::Scope { .. } => refuse(stmt.span, "a scope"),
-            StmtKind::Widget { .. } => refuse(stmt.span, "a widget"),
+            StmtKind::Widget { widget, children } => match &widget.kind {
+                ExprKind::Call { function, args, .. } => self.widget(function, args, Some(children)),
+                _ => self.widget(widget, &[], Some(children)),
+            },
         }
     }
 
@@ -1385,6 +1418,9 @@ impl<'a> Writer<'a> {
             ExprKind::Block(block) => self.block(block, false).map(|_| ()),
             ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Fallback { .. } | ExprKind::Catch { .. } | ExprKind::CatchBlock { .. } => self.branches(expr, false).map(|_| ()),
             _ => {
+                if self.body.in_view && self.view_expr(expr)? {
+                    return Ok(());
+                }
                 let value = self.expr(expr)?;
                 self.drop_value(&value);
                 Ok(())
@@ -2419,6 +2455,11 @@ impl<'a> Writer<'a> {
                 return Ok(Val::new(result, self.value(call)));
             }
         }
+        if let Some(Target::Attached(ty)) = self.program.targets.get(&span)
+            && let Some(id) = self.attached_function(ty, name)
+        {
+            return self.bound_function(value, id, span);
+        }
         refuse(span, &format!("`{name}` as a value"))
     }
 
@@ -2454,6 +2495,7 @@ impl<'a> Writer<'a> {
                     let kind = self.shape_name(&ty);
                     return Ok(Some(Val::new(ty, self.value(format!("call ptr @invar_args(ptr {kind})")))));
                 }
+                None if first == "ui" => return self.ui(name, args, span).map(Some),
                 None if first == "json" => return self.json(name, args, span).map(Some),
                 None if first == "fs" => return self.files(name, args, span).map(Some),
                 None => return refuse(span, &format!("`{first}.{}`", name.text)),

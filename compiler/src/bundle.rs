@@ -142,14 +142,17 @@ pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), S
 /// Writes an executable of machine code. `code` is in LLVM's text format.
 #[cfg(target_os = "linux")]
 pub fn build_native(code: &str, output: &Path) -> Result<(), String> {
-    const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.o"));
-    const SQLITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sqlite.o"));
+    const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.o.gz"));
+    const WINDOW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/window.o.gz"));
+    const SQLITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sqlite.o.gz"));
     check_output(output)?;
     let folder = std::env::temp_dir().join(format!("invar_native_{}", std::process::id()));
     std::fs::create_dir(&folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
     let result = (|| {
-        let [source, runtime, sqlite, made] = ["program.ll", "runtime.o", "sqlite.o", "program"].map(|name| folder.join(name));
-        let mut parts = vec![(&source, code.as_bytes()), (&runtime, RUNTIME)];
+        let [source, runtime, sqlite, made] = ["program.ll", "runtime.o.gz", "sqlite.o.gz", "program"].map(|name| folder.join(name));
+        // Only programs with windows or dialogs need the toolkit.
+        let has_window = code.contains("call ptr @invar_run_window(") || code.contains("call ptr @invar_ask_path(");
+        let mut parts = vec![(&source, code.as_bytes()), (&runtime, if has_window { WINDOW } else { RUNTIME })];
         // Only programs that keep stores in files need it.
         if code.contains("call ptr @invar_open_store(") {
             parts.push((&sqlite, SQLITE));
@@ -157,8 +160,13 @@ pub fn build_native(code: &str, output: &Path) -> Result<(), String> {
         for (path, bytes) in &parts {
             std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
+        let packed = || parts.iter().skip(1).map(|(path, _)| path);
+        let unpacked = std::process::Command::new("gzip").arg("-d").args(packed()).output().map_err(|e| format!("cannot start gzip: {e}"))?;
+        if !unpacked.status.success() {
+            return Err(format!("cannot unpack the runtime: {}", String::from_utf8_lossy(&unpacked.stderr)));
+        }
         let mut clang = std::process::Command::new("clang");
-        clang.args(["-O2", "-s", "-Wl,--gc-sections", "-Wno-override-module"]).args(parts.iter().map(|(path, _)| path)).args(["-lm", "-lpthread", "-ldl", "-o"]).arg(&made);
+        clang.args(["-O2", "-s", "-Wl,--gc-sections", "-Wno-override-module"]).arg(&source).args(packed().map(|path| path.with_extension(""))).args(["-lm", "-lpthread", "-ldl", "-o"]).arg(&made);
         let done = clang.output().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "`--native` needs `clang`, version 15 or newer; install it, for example with `apt install clang`".to_string(),
             _ => format!("cannot start clang: {e}"),

@@ -1,4 +1,5 @@
-//! What windows show, and what happens when someone uses them.
+//! What windows show, and what happens when someone uses them. On Linux, each script also runs with a compiled program, which
+//! sends its windows through a socket.
 
 use invar::diag::Diag;
 use invar::ui::{Ask, Event, Frontend, News, NoWindows, Node, Session};
@@ -86,6 +87,70 @@ impl<F: FnMut(&mut User)> Frontend for Script<F> {
 
 /// Runs a program with a user. Returns what it printed and why it stopped early.
 fn run(source: &str, frontend: &mut dyn Frontend) -> (String, Option<String>) {
+    let result = interpret(source, frontend);
+    #[cfg(target_os = "linux")]
+    if let Some((out, error)) = compiled::run(source, frontend) {
+        assert_eq!(out, result.0, "compiled, in\n{source}");
+        let message = result.1.as_ref().and_then(|p| p.split_once(": ")).map_or("", |(_, message)| message);
+        assert!(error.is_empty() == result.1.is_none() && error.contains(message), "compiled, in\n{source}\n{error}\nand not {message}");
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+mod compiled {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn done(command: &mut Command) {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The runtime, with windows that are shown by somebody else.
+    fn runtime() -> &'static PathBuf {
+        static RUNTIME: OnceLock<PathBuf> = OnceLock::new();
+        RUNTIME.get_or_init(|| {
+            let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("remote_{}.a", std::process::id()));
+            let source = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/runtime.rs");
+            done(Command::new("rustc").args(["--edition", "2024", "--crate-type", "staticlib", "-C", "panic=abort", "-O", "--cfg", "feature=\"remote\"", source, "-o"]).arg(&path));
+            path
+        })
+    }
+
+    /// Gives `None` for a program that cannot be compiled yet.
+    pub fn run(source: &str, frontend: &mut dyn Frontend) -> Option<(String, String)> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let code = match invar::native(&source.into()) {
+            Ok(code) => code,
+            Err(report) => {
+                let why = &report.errors[0].message;
+                assert!(why.contains("cannot be compiled to machine code yet"), "{why}");
+                println!("not compiled: {why}");
+                return None;
+            }
+        };
+        let folder = std::env::temp_dir().join(format!("invar_windows_{}_{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&folder).unwrap();
+        let [text, program, socket] = ["program.ll", "program", "socket"].map(|name| folder.join(name));
+        std::fs::write(&text, code).unwrap();
+        done(Command::new("clang").args(["-O1", "-Wno-override-module", "-Wl,--gc-sections"]).args([&text, runtime()]).args(["-lm", "-o"]).arg(&program));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let child = Command::new(&program).env("INVAR_WINDOWS", &socket).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        invar::remote::view(std::io::BufReader::new(stream.try_clone().unwrap()), stream, frontend);
+        let out = child.wait_with_output().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(out.status.code().is_some_and(|c| c < 2), "{out:?}\nin\n{source}");
+        Some((String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap()))
+    }
+}
+
+fn interpret(source: &str, frontend: &mut dyn Frontend) -> (String, Option<String>) {
     let mut out = Vec::new();
     let describe = |d: Diag| format!("{}: {}", d.position(source).0, d.message);
     match invar::run(source, vec!["test".into()], &mut out, frontend) {
@@ -98,7 +163,8 @@ fn run(source: &str, frontend: &mut dyn Frontend) -> (String, Option<String>) {
 fn with(source: &str, script: impl FnMut(&mut User)) -> String {
     let mut script = Script(script, Vec::new());
     let (out, problem) = run(source, &mut script);
-    assert_eq!((problem, script.1.len()), (None, 1));
+    assert_eq!(problem, None);
+    assert!(script.1.iter().all(|title| *title == script.1[0]) && matches!(script.1.len(), 1 | 2), "{:?}", script.1);
     out
 }
 
@@ -526,7 +592,8 @@ print("{(try ui.ask_open_path()) ?? "cancelled"}")
     );
     let (out, problem) = run(source, &mut script);
     assert_eq!((out.as_str(), problem), ("between a window is already open\noutside.txt\n", None));
-    assert_eq!(script.1, ["First", "Second"]);
+    // A compiled program opens them too.
+    assert!(script.1.chunks(2).all(|titles| titles == ["First", "Second"]), "{:?}", script.1);
     let (_, problem) = run(source, &mut NoWindows);
     assert_eq!(problem.as_deref(), Some("13: the program failed with UiError(message: \"windows cannot open here\")"));
 }

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::check::{Wants, WidgetInfo, find_widget};
+use crate::fields::{Form, Typed, read_field};
 use super::turns::Wait;
 use crate::tasks::{Outcome, Task};
 use crate::ui::{Ask, Event, Kind, Link, Message, Node, Reply, Screen};
@@ -671,32 +672,22 @@ fn bind_places<'a>(pattern: &'a Pattern, place: Place<'a>, out: &mut Vec<(&'a st
 
 /// Reads text as a value of the same type as another one. An empty number is zero.
 fn parse_like<'a>(like: &Value<'a>, text: &str) -> Option<Value<'a>> {
-    // Input methods also write wide digits and signs.
-    let plain = |c: char| match c {
-        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        '−' => '-',
-        _ => c,
-    };
-    let text: String = text.trim().chars().map(plain).collect();
-    let text = text.as_str();
-    let whole = if text.is_empty() { "0" } else { text };
-    // Someone who is typing `12.50` first types `12.`.
-    let number = match whole.strip_suffix('.') {
-        Some(start) if start.ends_with(|c: char| c.is_ascii_digit()) && !start.contains('.') => start,
-        _ => whole,
-    };
-    match like {
-        Value::Int(_) => whole.parse().ok().map(Value::Int),
+    let form = match like {
+        Value::Int(_) => Form::Whole(i64::MIN.into(), i64::MAX.into()),
         Value::Sized(name, _) => {
             let (low, high) = sized_range(name);
-            whole.parse().ok().filter(|n| (low..=high).contains(n)).map(|n| Value::Sized(name, n))
+            Form::Whole(low, high)
         }
-        Value::Float(_) => {
-            let plain = number.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
-            number.parse::<f64>().ok().filter(|n| plain && n.is_finite()).map(Value::Float)
-        }
-        Value::Decimal(_) => Decimal::parse(number).map(Value::Decimal),
-        Value::Date(_) => parse_date(text).map(Value::Date),
-        _ => None,
-    }
+        Value::Float(_) => Form::Float,
+        Value::Decimal(_) => Form::Decimal,
+        Value::Date(_) => Form::Date,
+        _ => return None,
+    };
+    Some(match (read_field(form, text)?, like) {
+        (Typed::Whole(n), Value::Sized(name, _)) => Value::Sized(name, n),
+        (Typed::Whole(n), _) => Value::Int(n as i64),
+        (Typed::Float(n), _) => Value::Float(n),
+        (Typed::Decimal(n), _) => Value::Decimal(n),
+        (Typed::Date(days), _) => Value::Date(days),
+    })
 }

@@ -8,17 +8,19 @@ const RANGE: &str = "{ i128, i128, i128 }";
 
 /// A variable, or a part of one, that is assigned.
 #[derive(Clone)]
-struct Place {
+pub(super) struct Place {
     /// The address of the variable, or of the field of an entity.
     root: String,
     /// For a field, what notes its value before a change, in case the action has to be undone.
     save: Option<String>,
+    /// For a field, its entity and name.
+    pub(super) origin: Option<(Val, String)>,
     ty: Ty,
-    steps: Vec<Step>,
+    pub(super) steps: Vec<Step>,
 }
 
 #[derive(Clone)]
-enum Step {
+pub(super) enum Step {
     Field(usize),
     Index(Val, Span),
 }
@@ -135,10 +137,10 @@ impl<'a> Writer<'a> {
             }
             Ty::Tuple(types) => {
                 let before: Vec<String> = (0..types.len()).map(|i| if i == 0 { "(" } else { ", " }.into()).collect();
-                self.write_kind(name, types, &before, ")", -1)?;
+                self.write_kind(name, types, &before, ")", -1, None)?;
             }
             Ty::Entry(key, value) => {
-                self.write_kind(name, &[(**key).clone(), (**value).clone()], &[String::new(), ": ".into()], "", -1)?;
+                self.write_kind(name, &[(**key).clone(), (**value).clone()], &[String::new(), ": ".into()], "", -1, None)?;
             }
             _ => return refuse(Span::default(), "a value of this type"),
         }
@@ -473,17 +475,25 @@ impl<'a> Writer<'a> {
         };
         self.scoped(|w| {
             let (held, names) = (w.body.held.len(), w.body.locals.len());
-            let outer = std::mem::replace(&mut w.variable, variable);
+            let bound = w.body.bound.len();
+            // In a view, only a widget that is bound to a name changes its element.
+            let outer = std::mem::replace(&mut w.variable, variable && !w.body.in_view);
             let fits = w.pattern(pattern, &item, &never, held);
             w.variable = outer;
             fits?;
-            if let Some(place) = place {
+            if let (Some(mut place), true) = (place.clone(), w.body.in_view) {
+                let i = w.value(format!("load i64, ptr {index}"));
+                place.steps.push(Step::Index(Val::new(Ty::Int, i), span));
+                w.bind_places(pattern, place)?;
+            } else if let Some(place) = place {
                 // It is the newest, so the names still have their values when it runs.
                 let names = w.body.locals[names..].to_vec();
                 w.body.held.push(Held { code: String::new(), in_place: false, drop: "", back: Some(w.body.returns.len()) });
                 w.body.returns.push(Return { pattern, names, item, list: place, index, span });
             }
-            w.loop_body(body, &test, &end, held)
+            w.loop_body(body, &test, &end, held)?;
+            w.body.bound.truncate(bound);
+            Ok(())
         })?;
         self.jump(&test);
         // The checker has seen that the pattern always fits.
@@ -545,18 +555,23 @@ impl<'a> Writer<'a> {
     /// A field of an entity, which stays held until whoever called `find_place` drops it.
     fn entity_place(&mut self, entity: Val, name: &str, span: Span) -> Made<Place> {
         self.hold(&entity);
+        self.entity_place_at(&entity, name, span)
+    }
+
+    pub(super) fn entity_place_at(&mut self, entity: &Val, name: &str, span: Span) -> Made<Place> {
         let Some((i, ty)) = self.entity_field(&entity.ty, name) else { return refuse(span, "a change to this") };
         let types = self.entity_types(&entity.ty);
         let (root, offset, kind) = (self.field_place(&entity.code, &types, i, span)?, self.offset_of(&types, i)?, self.type_name(&ty));
         let save = format!("call void @invar_save_field(ptr {}, i64 {offset}, ptr {kind})", entity.code);
-        Ok(Place { root, save: Some(save), ty, steps: Vec::new() })
+        Ok(Place { root, save: Some(save), origin: Some((entity.clone(), name.into())), ty, steps: Vec::new() })
     }
 
     /// Works out what is assigned. Keys stay held until whoever called this drops them.
-    fn find_place(&mut self, expr: &'a Expr) -> Made<Place> {
+    pub(super) fn find_place(&mut self, expr: &'a Expr) -> Made<Place> {
         match &expr.kind {
             ExprKind::Name(name) => match self.local(name) {
-                Some((ty, root)) => Ok(Place { root, save: None, ty, steps: Vec::new() }),
+                _ if let Some(place) = self.bound_place(name) => Ok(place),
+                Some((ty, root)) => Ok(Place { root, save: None, origin: None, ty, steps: Vec::new() }),
                 None => {
                     let this = self.this(expr.span)?;
                     self.entity_place(this, name, expr.span)
@@ -590,20 +605,30 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// The types of the fields of `data` or a tuple.
+    fn part_types(&self, ty: &Ty) -> Vec<Ty> {
+        match ty {
+            Ty::Named(id) => self.field_types(*id, 0),
+            Ty::Tuple(types) => types.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     fn step_type(&self, ty: &Ty, step: &Step, span: Span) -> Made<Ty> {
         Ok(match (ty, step) {
             (Ty::Named(id), Step::Field(i)) => self.fields(*id, 0)[*i].ty.clone(),
+            (Ty::Tuple(types), Step::Field(i)) => types[*i].clone(),
             (Ty::List(held) | Ty::Map(_, held), Step::Index(..)) => (**held).clone(),
             _ => return refuse(span, "a change to this"),
         })
     }
 
-    fn place_type(&self, place: &Place, span: Span) -> Made<Ty> {
+    pub(super) fn place_type(&self, place: &Place, span: Span) -> Made<Ty> {
         place.steps.iter().try_fold(place.ty.clone(), |ty, step| self.step_type(&ty, step, span))
     }
 
     /// The value at a place, without a reference of its own.
-    fn read_place(&mut self, place: &Place) -> Made {
+    pub(super) fn read_place(&mut self, place: &Place) -> Made {
         let span = Span::default();
         let code = self.value(format!("load {}, ptr {}", self.known(&place.ty, span)?, place.root));
         let mut value = Val::new(place.ty.clone(), code);
@@ -611,8 +636,8 @@ impl<'a> Writer<'a> {
             let ty = self.step_type(&value.ty, step, span)?;
             value = match step {
                 Step::Field(i) => {
-                    let Ty::Named(id) = value.ty else { return refuse(span, "a change to this") };
-                    self.field(&value.code, &self.field_types(id, 0), *i, span)?
+                    let types = self.part_types(&value.ty);
+                    self.field(&value.code, &types, *i, span)?
                 }
                 Step::Index(at, span) => {
                     let place = match value.ty {
@@ -649,9 +674,10 @@ impl<'a> Writer<'a> {
             let span = if let Step::Index(_, span) = step { *span } else { Span::default() };
             let next = self.step_type(&ty, step, span)?;
             at = match (step, &ty) {
-                (Step::Field(i), Ty::Named(id)) => {
+                (Step::Field(i), _) => {
                     let object = self.own(&at, "object");
-                    self.field_place(&object, &self.field_types(*id, 0), *i, span)?
+                    let types = self.part_types(&ty);
+                    self.field_place(&object, &types, *i, span)?
                 }
                 (Step::Index(key, _), Ty::Map(..)) => {
                     let map = self.own(&at, "map");
@@ -663,7 +689,6 @@ impl<'a> Writer<'a> {
                     let list = self.own(&at, "list");
                     self.element_place(&list, &i.code, &next, span)?
                 }
-                _ => return refuse(span, "a change to this"),
             };
             ty = next;
         }
@@ -705,7 +730,7 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn put(&mut self, place: &Place, op: AssignOp, new: Val, span: Span) -> Made<()> {
+    pub(super) fn put(&mut self, place: &Place, op: AssignOp, new: Val, span: Span) -> Made<()> {
         let op = match op {
             AssignOp::Set => None,
             AssignOp::Add => Some(BinaryOp::Add),

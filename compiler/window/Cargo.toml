@@ -1,0 +1,37 @@
+# The runtime of compiled programs that open windows. The build script of the compiler builds this, with the versions in
+# the lock file next to it, which are those of the compiler.
+[package]
+name = "invar-window"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "../runtime/runtime.rs"
+crate-type = ["staticlib"]
+
+[features]
+default = ["window"]
+window = []
+# Used only without Cargo, by the tests of the compiler.
+remote = []
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+rfd = "0.18.0"
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"
+lto = "fat"
+codegen-units = 1
+
+# For a compiler that is not optimized either. This takes a quarter of the time.
+[profile.quick]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 16
+
+[workspace]

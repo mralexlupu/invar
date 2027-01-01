@@ -46,7 +46,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Fails with an error of the language unless the condition is true.
-    fn raise_unless(&mut self, condition: &str, name: &str, message: impl FnOnce(&mut Self) -> String, span: Span) -> Made<()> {
+    pub(super) fn raise_unless(&mut self, condition: &str, name: &str, message: impl FnOnce(&mut Self) -> String, span: Span) -> Made<()> {
         let (failed, fine) = (self.fresh("failed"), self.fresh("fine"));
         self.split(condition, &fine, &failed);
         self.label_after_jump(&failed);

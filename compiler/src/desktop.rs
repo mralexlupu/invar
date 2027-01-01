@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+// The path is written out because the runtime of compiled programs includes this file from elsewhere.
+#[path = "desktop/keyboard.rs"]
 mod keyboard;
 
 const MARGIN: f32 = 14.0;
@@ -28,7 +30,8 @@ const REFRESH: Duration = Duration::from_secs(60);
 /// The first time comes soon after an event, because by then a save may have failed.
 const SETTLE: Duration = Duration::from_secs(1);
 
-/// Shows why a program stopped.
+/// Shows why a program stopped. Only programs with the interpreter in them do this.
+#[allow(dead_code)]
 pub fn show_problem(problem: &str) {
     let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("The program stopped");
     dialog.set_description(problem).show();

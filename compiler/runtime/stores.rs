@@ -76,6 +76,8 @@ struct Saved {
     /// The message for when its last changes are lost, with `\u{1}` where the path and the reason go.
     lost: String,
     saver: Saver,
+    /// The last problem that the user has seen.
+    reported: Option<String>,
 }
 
 #[derive(Default)]
@@ -107,7 +109,7 @@ pub unsafe extern "C" fn invar_open_store(plan: &'static Plan, path: *const Text
         Ok((store, saver)) => {
             // The file stays open until the program ends.
             unsafe { invar_keep(store.cast()) };
-            state().saved.push(Saved { store, plan, path: path.into(), lost: lost.into(), saver });
+            state().saved.push(Saved { store, plan, path: path.into(), lost: lost.into(), saver, reported: None });
             store
         }
         Err(problem) => {
@@ -434,6 +436,17 @@ pub unsafe extern "C" fn invar_wait_until_saved(store: *const Entity) -> *mut Te
         Ok(()) => null_mut(),
         Err(problem) => make(&["cannot save ", &saved.path, ": ", &problem]),
     }
+}
+
+/// A problem with saving that the user has not seen yet.
+#[allow(dead_code)]
+pub(super) fn save_problem() -> Option<String> {
+    state().saved.iter_mut().find_map(|saved| {
+        let problem = saved.saver.problem();
+        let is_new = problem != saved.reported;
+        saved.reported.clone_from(&problem);
+        problem.filter(|_| is_new).map(|p| format!("cannot save {}: {p}. Invar keeps trying.", saved.path))
+    })
 }
 
 /// Saves what is left when the program ends. `problem` is the message with which it ends early, if it does. Returns the

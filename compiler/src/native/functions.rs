@@ -146,14 +146,14 @@ impl<'a> Writer<'a> {
     }
 
     /// Starts the code of a closure.
-    fn enter(&mut self, result: &Ty) {
+    pub(super) fn enter(&mut self, result: &Ty) {
         let types = self.body.types.clone();
         let body = Body_ { captured: Some(Vec::new()), result: Some(result.clone()), outcome: Outcome::Returned, types, ..Body_::default() };
         self.outer.push(std::mem::replace(&mut self.body, body));
     }
 
     /// Ends it. Returns what the closure uses from around it.
-    fn leave_closure(&mut self, name: &str, result: &Ty, head: &[String], span: Span) -> Made<Vec<Capture>> {
+    pub(super) fn leave_closure(&mut self, name: &str, result: &Ty, head: &[String], span: Span) -> Made<Vec<Capture>> {
         let captured = self.body.captured.take().unwrap_or_default();
         let result = self.result_type(result, true, span)?;
         self.finish(&format!("{result} {name}({})", head.join(", ")));
@@ -166,7 +166,7 @@ impl<'a> Writer<'a> {
         Ok(Val::new(ty, code))
     }
 
-    fn closure_object(&mut self, name: &str, ty: Ty, held: Vec<Val>, text: &str, span: Span) -> Made {
+    pub(super) fn closure_object(&mut self, name: &str, ty: Ty, held: Vec<Val>, text: &str, span: Span) -> Made {
         let kind = format!("{name}.kind");
         let code = Val::new(Ty::Pointer, name);
         if held.is_empty() {
