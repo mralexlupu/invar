@@ -1,6 +1,7 @@
 //! Stores that are kept in files.
 
 use invar::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
+use std::io::BufRead;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -302,8 +303,17 @@ fn a_killed_program_loses_only_the_end() {
     std::fs::write(&source.0, format!("{program}print(\"{{s.count}}\")\nwhile true {{ try s.more() }}").replace("FILE", &file.0)).unwrap();
     let mut before = 0;
     for round in 1..=4 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_invar")).args(["run", &source.0]).stdout(Stdio::null()).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(150 + 90 * round));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_invar")).args(["run", &source.0]).stdout(Stdio::piped()).spawn().unwrap();
+        // It prints this once the file is open. A busy computer can take long to get there, and to save something.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let size = || std::fs::metadata(&file.0).map_or(0, |m| m.len());
+        let (opened, start) = (size(), Instant::now());
+        while size() == opened && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // It is saving now. Each round stops it at another moment.
+        std::thread::sleep(Duration::from_millis(40 + 35 * round));
         child.kill().unwrap();
         child.wait().unwrap();
         let check = "print(\"{s.count}\")\nprint(\"{s.pairs.length == 2 * s.count and s.pairs.enumerate().all(p => pair_fits(p))}\")\n";
