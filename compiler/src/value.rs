@@ -512,7 +512,11 @@ pub(crate) enum Func<'a> {
 pub(crate) struct Env<'a> {
     pub vars: Vec<(&'a str, Slot<'a>)>,
     pub this: Option<Value<'a>>,
+    pub kinds: Kinds<'a>,
 }
+
+/// What number types the type parameters around some code stand for, if there are any.
+pub(crate) type Kinds<'a> = Option<Arc<[(&'a str, &'a Ty)]>>;
 
 /// A map that remembers the order in which keys were added.
 #[derive(Clone, Default)]

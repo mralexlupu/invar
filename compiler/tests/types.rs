@@ -735,6 +735,46 @@ fn traits_with_bodies_and_operators() {
     ]);
 }
 
+#[test]
+fn numbers_of_any_type() {
+    accepts(&["T f<T: Number>(T a, T b) => max(a, b) - min(a, 0)", "Bool f<T: Number>(T[] a) => a.sort() == a"]);
+    rejects(&[
+        ("T f<T: Number>(T x) => x / 2", "allows what all number types have"),
+        ("T f<T: Number>(T x) => -x", "cannot be negated"),
+        ("T f<T: Number>(T x) => x + 0.5", "does not work with `T` and `Float`"),
+        ("T f<T>(T x) => x + x", "write `T: Number`"),
+        ("T f<T: Number>(T x) => x\nString s = f(\"a\")\nprint(s)", "`String` is not a number"),
+        ("Map<T, Int> f<T: Number>(T x) => [x: 1]", "cannot be"),
+        ("trait S<T> {\n T start()\n}\ndata B<T: Number>(T x): S<T> {\n T start() => 0\n}", "stands for is not known here"),
+        ("T zero<T: Number>(T[] _a) => 0\ntrait S<T> {\n T start()\n}\ndata B<T: Number>(T x): S<T> {\n T start() => zero([x])\n}", "stands for is not known here"),
+        ("entity E<T: Number>(T x) {\n T y = 0\n}", "stands for is not known here"),
+    ]);
+    // Beside a value, the value says it.
+    accepts(&["trait S<T> {\n T next()\n}\ndata B<T: Number>(T x): S<T> {\n T next() => x * 2 + 1\n}"]);
+}
+
+#[test]
+fn pure_function_types() {
+    accepts(&[
+        "pure Int[] f(Int[] a) => g(a, x => x + 1)\npure Int[] g(Int[] a, (Int) => Int h) => a.map(h)",
+        "void f(pure sendable (Int) => Int _g) {}\nf(x => x + 1)",
+        "data R(pure (Int) => Int f)\npure Int g(R r) => r.f(1)",
+        "trait A {\n pure Int a()\n}\nInt g(pure () => Int f) => f()\nInt h(A a) => g(a.a)",
+        "pure Int g(pure (Int) => Int f) => f(1)\nInt h((Int) => Int f) => f(1)\nInt k(pure (Int) => Int f) => h(f) + g(f)",
+    ]);
+    rejects(&[
+        ("Int t(pure (Int) => Int f) => f(1)\nInt g((Int) => Int f) => t(f)", "one that is `pure` is expected"),
+        ("Int t(pure (Int) => Int f) => f(1)\nInt g((Int) => Int f) => t(x => f(x))", "uses the function in `f`"),
+        ("Int t(pure (Int) => Int f) => f(1)\nvoid g() {\n var n = 0\n _ = t(x => {\n n += 1\n return x\n })\n print(\"{n}\")\n}", "changes `n`, which is outside it"),
+        ("Int t(pure (Int) => Int f) => f(1)\nInt l(Int x) {\n print(\"\")\n return x\n}\nprint(\"{t(l)}\")", "`l` must be pure"),
+        ("Int t(pure () => Int f) => f()\nInt g(Buffer<Int> b) => t(() => b[0])", "outside it and can change"),
+        ("pure Int[] f(Int[] a) => g(a, x => {\n print(\"\")\n return x\n})\npure Int[] g(Int[] a, (Int) => Int h) => a.map(h)", "`f` must be pure"),
+        ("entity E {\n Int n\n action a((Int) => Int f) { n = f(1) }\n}", "an action cannot take a function"),
+        ("entity E {\n Int n\n action a() { n = 1 }\n}\nInt t(pure (E) => Int f, E e) => f(e)\nE! e = E()\n_ = t(x => {\n x.a() catch _e { }\n return 1\n}, e)", "must be pure"),
+        ("void f(pure (Int, Int) _a) {}", "only functions are marked `pure`"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

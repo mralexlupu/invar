@@ -422,7 +422,7 @@ impl<'a> Machine<'a, '_> {
 
     fn run_view(&mut self, view: &'a View, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span, level: &mut Level) -> Eval<'a, ()> {
         self.guard_stack(span)?;
-        let mut env = Env { vars: Vec::new(), this };
+        let mut env = Env { vars: Vec::new(), this, kinds: None };
         for (param, value) in view.params.iter().zip(args) {
             bind(&mut env, &param.name.text, value);
         }
@@ -635,13 +635,13 @@ impl<'a> Machine<'a, '_> {
         };
         let Some(this) = this else { return Ok(None) };
         let Some((id, promised)) = self.target(&this, name, span)? else { return unsupported(call.span, "this action") };
-        let values = self.call_args(id, Some(&this), promised, args, env)?;
+        let values = self.call_args(id, Some(&this), promised, args, &None, env)?;
         if matches!(&this, Value::Entity(e) if e.removed.get()) {
             return Ok(None);
         }
         let info = &self.program.functions[id];
         if let Some((Some(when), _)) = info.action {
-            let mut env = Env { vars: Vec::new(), this: Some(this.clone()) };
+            let mut env = Env { vars: Vec::new(), this: Some(this.clone()), kinds: None };
             for (param, value) in info.decl.params.iter().zip(&values) {
                 bind(&mut env, &param.name.text, value.clone());
             }

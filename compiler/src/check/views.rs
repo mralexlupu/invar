@@ -347,7 +347,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Wants::Handler => self.later(|c| {
-                let wanted = Ty::Func { sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+                let wanted = Ty::Func { pure: false, sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
                 match c.expr(value, Some(&wanted)) {
                     Ty::Func { params, .. } if params.is_empty() => {}
                     Ty::Unknown => {}

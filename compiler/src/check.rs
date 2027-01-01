@@ -153,6 +153,8 @@ pub(crate) struct Program<'a> {
     pub captures: HashMap<Span, Captures>,
     /// The functions that traits write for types without their own, by the place of their name.
     pub defaults: HashMap<Span, usize>,
+    /// What number types the type parameters of a called function stand for, by the place of the call.
+    pub kinds: HashMap<Span, Vec<(String, Ty)>>,
     /// Where entities are made that belong in a table.
     pub for_tables: HashSet<Span>,
     /// Whether it calls `ui.run`.
@@ -224,8 +226,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, kinds, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, kinds, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -253,6 +255,8 @@ pub(crate) enum Bound {
     Eq,
     Hash,
     Ord,
+    /// Any of the built-in number types.
+    Number,
     /// Can go to a parallel task.
     Sendable,
     /// Follows `fails`, so it stands for errors. Nobody writes this one.
@@ -432,6 +436,10 @@ struct Effects {
     /// Changes to entities.
     changes: Option<(Span, String)>,
     calls: Vec<(usize, Span, String)>,
+    /// Where it must know what number type a type parameter stands for, and that type parameter.
+    asks: Option<(Span, String)>,
+    /// Calls that pass on what a type parameter stands for.
+    open_calls: Vec<(usize, Span, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -514,6 +522,8 @@ struct Body {
     /// Directly in the body of a `parallel for`, not in a closure inside it.
     in_parallel_for: bool,
     node: usize,
+    /// In a closure that must be pure: how many names there are around it.
+    pure_border: Option<usize>,
 }
 
 struct Checker<'a> {
@@ -535,6 +545,18 @@ struct Checker<'a> {
     views: Vec<ViewInfo<'a>>,
     effects: Vec<Effects>,
     must_be_pure: Vec<(usize, Span, String)>,
+    /// Where a function is used as a value, and which one. `None` is a pure one of a trait.
+    named: HashMap<Span, Option<usize>>,
+    /// Functions used as values, which then do not know what number type their type parameters stand for.
+    must_not_ask: Vec<(usize, Span, String)>,
+    /// The functions and computed properties whose callers say what number types their type parameters stand for.
+    told: HashSet<usize>,
+    /// What they say, by the place of the call.
+    kinds: HashMap<Span, Vec<(String, Ty)>>,
+    /// Checking a number that is calculated or compared with another value, which then says what type it has.
+    beside: bool,
+    /// The place in `effects` of the function that is about to be called.
+    called: Option<usize>,
     /// Actions, which may change entities but do nothing outside the program.
     must_be_undoable: Vec<(usize, Span, String)>,
     /// Names declared by the entry file's statements, to explain why functions cannot see them.
@@ -592,6 +614,12 @@ impl<'a> Checker<'a> {
             views: Vec::new(),
             effects: Vec::new(),
             must_be_pure: Vec::new(),
+            named: HashMap::new(),
+            must_not_ask: Vec::new(),
+            told: HashSet::new(),
+            kinds: HashMap::new(),
+            beside: false,
+            called: None,
             must_be_undoable: Vec::new(),
             top_names: HashSet::new(),
             notes: HashMap::new(),
@@ -1323,6 +1351,9 @@ impl<'a> Checker<'a> {
                     let (ty, node) = (self.resolve(ty), self.node());
                     self.must_be_pure.push((node, name.span, format!("the computed property `{}`", name.text)));
                     attached.computed.push(Computed { name, ty, value, node });
+                    if !is_entity {
+                        self.told.insert(node);
+                    }
                     name
                 }
                 MemberKind::Function(function) => {
@@ -1333,6 +1364,9 @@ impl<'a> Checker<'a> {
                         self.must_be_pure.push((self.functions[id].node, function.name.span, format!("`{}`", function.name.text)));
                     }
                     self.functions[id].outer = generics.clone();
+                    if !is_entity {
+                        self.told.insert(self.functions[id].node);
+                    }
                     attached.functions.push(id);
                     &function.name
                 }
@@ -1381,6 +1415,9 @@ impl<'a> Checker<'a> {
         }
         if decl.pure {
             self.must_be_pure.push((node, decl.name.span, format!("`{}`", decl.name.text)));
+        }
+        if owner.is_none() {
+            self.told.insert(node);
         }
         let state = State::Waiting;
         self.functions.push(FunctionInfo { decl, module: self.module, public, owner, outer: Vec::new(), foreign, in_trait: false, action: None, signature: None, params: Vec::new(), state, node });
@@ -1502,7 +1539,8 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Optional(inner) => self.resolve(inner).optional(),
             TypeKind::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| self.resolve(t)).collect()),
-            TypeKind::Function { sendable, params, result, fails } => Ty::Func {
+            TypeKind::Function { pure, sendable, params, result, fails } => Ty::Func {
+                pure: *pure,
                 sendable: *sendable,
                 params: params.iter().map(|t| self.resolve(t)).collect(),
                 result: Box::new(match &**result {
@@ -1753,6 +1791,7 @@ impl<'a> Checker<'a> {
                 "Eq" => return Some(Bound::Eq),
                 "Hash" => return Some(Bound::Hash),
                 "Ord" => return Some(Bound::Ord),
+                "Number" if !self.names.types.contains_key("Number") => return Some(Bound::Number),
                 "Sendable" => return Some(Bound::Sendable),
                 _ => {}
             }
@@ -1781,11 +1820,12 @@ impl<'a> Checker<'a> {
         }
         if let Ty::Param(name) = ty {
             let bounds = self.body.generics.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice());
-            return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| matches!(b, Bound::Hash | Bound::Ord))));
+            return bounds.is_some_and(|b| b.contains(bound) || (*bound == Bound::Eq && b.iter().any(|b| matches!(b, Bound::Hash | Bound::Ord))) || (matches!(bound, Bound::Eq | Bound::Ord | Bound::Sendable | Bound::Any) && b.contains(&Bound::Number)));
         }
         match bound {
             Bound::Trait(id, args) => self.trait_of(ty, *id).is_some_and(|found| found == *args || found.iter().chain(args).any(Ty::is_unknown)),
             Bound::Any => true,
+            Bound::Number => ty.is_number(),
             Bound::Error => self.can_be_error(ty),
             Bound::Sendable => self.unsendable(ty, &mut Vec::new()).is_none(),
             Bound::Ord => match ty {
@@ -1840,14 +1880,45 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// Whether a value of this type may contain a function.
+    /// Whether it is a number type, or a type parameter that stands for one.
+    fn is_numeric(&self, ty: &Ty) -> bool {
+        ty.is_number() || self.is_open_number(ty)
+    }
+
+    fn is_open_number(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Param(_)) && self.satisfies(ty, &Bound::Number)
+    }
+
+    /// Notes that this code must know what number type a type parameter stands for.
+    fn asks(&mut self, ty: &Ty, span: Span) {
+        if self.is_open_number(ty) {
+            let name = self.show(ty);
+            self.effects[self.body.node].asks.get_or_insert((span, name));
+        }
+    }
+
+    /// Notes what number types the type parameters of something that is called stand for. `node` is its place in `effects`.
+    fn tells(&mut self, known: &Known, node: Option<usize>, span: Span) {
+        let all: Vec<(String, Ty)> = known.iter().filter(|(_, ty)| self.is_numeric(ty)).map(|(n, ty)| (n.clone(), ty.clone())).collect();
+        if let Some(node) = node
+            && let Some((_, open)) = all.iter().find(|(_, ty)| matches!(ty, Ty::Param(_)))
+        {
+            let open = self.show(open);
+            self.effects[self.body.node].open_calls.push((node, span, open));
+        }
+        if !all.is_empty() {
+            self.kinds.insert(span, all);
+        }
+    }
+
+    /// Whether a value of this type may contain a function that is not known to be pure.
     fn holds_function(&self, ty: &Ty, open: &mut Vec<Ty>) -> bool {
         let mut named = Vec::new();
         let direct = ty.any(&mut |t| {
             if t.id().is_some() {
                 named.push(t.clone());
             }
-            matches!(t, Ty::Func { .. })
+            matches!(t, Ty::Func { pure: false, .. })
         });
         direct
             || named.into_iter().any(|ty| {
@@ -1878,8 +1949,8 @@ impl<'a> Checker<'a> {
                 let all = |ty: &Ty| if let Ty::Errors(all) = ty { all.clone() } else { vec![ty.clone()] };
                 a[0] == b[0] && all(&a[1]).iter().all(|e| all(&b[1]).contains(e))
             }
-            (Ty::Func { sendable: sa, params: a, result: ra, fails: fa }, Ty::Func { sendable: sb, params: b, result: rb, fails: fb }) => {
-                (*sa || !sb) && a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
+            (Ty::Func { pure: pa, sendable: sa, params: a, result: ra, fails: fa }, Ty::Func { pure: pb, sendable: sb, params: b, result: rb, fails: fb }) => {
+                (*pa || !pb) && (*sa || !sb) && a == b && (**rb == Ty::Void || self.fits(ra, rb)) && fa.iter().all(|f| fb.contains(f))
             }
             (Ty::Task(a, fa), Ty::Task(b, fb)) => (**b == Ty::Void || self.fits(a, b)) && fa.iter().all(|f| fb.contains(f)),
             (_, Ty::Named(id) | Ty::Generic(id, _)) if matches!(self.types[*id].kind, TypeKindInfo::Trait(_)) => {
@@ -1901,13 +1972,13 @@ impl<'a> Checker<'a> {
             Some(a.clone())
         } else if *a == Ty::None || *b == Ty::None {
             Some(if *a == Ty::None { b.clone() } else { a.clone() }.optional())
-        } else if let (Ty::Func { sendable: sa, params: pa, result: ra, fails: fa }, Ty::Func { sendable: sb, params: pb, result: rb, fails: fb }) = (a, b)
+        } else if let (Ty::Func { pure: ea, sendable: sa, params: pa, result: ra, fails: fa }, Ty::Func { pure: eb, sendable: sb, params: pb, result: rb, fails: fb }) = (a, b)
             && pa == pb
         {
             // Functions that differ in their errors, as in a list of them.
             let more = fb.iter().filter(|f| !fa.contains(f));
             let fails = fa.iter().chain(more).cloned().collect();
-            Some(Ty::Func { sendable: *sa && *sb, params: pa.clone(), result: Box::new(self.join(ra, rb)?), fails })
+            Some(Ty::Func { pure: *ea && *eb, sendable: *sa && *sb, params: pa.clone(), result: Box::new(self.join(ra, rb)?), fails })
         } else {
             None
         }
@@ -2080,7 +2151,7 @@ impl<'a> Checker<'a> {
         if action.is_some() {
             for (param, info) in decl.params.iter().zip(&params) {
                 if self.holds_function(&info.ty, &mut Vec::new()) {
-                    let help = "a function could do something that cannot be undone";
+                    let help = "a function could do something that cannot be undone; one marked `pure`, as in `pure (Int) => Int`, cannot";
                     self.error_help(param.name.span, "an action cannot take a function", help);
                 }
             }
@@ -2556,7 +2627,44 @@ impl<'a> Checker<'a> {
         });
     }
 
+    /// Number literals take their type from the call in generic code, so they cannot be where no call says it.
+    fn check_asked(&mut self) {
+        // A trait's function is found while the program runs.
+        for attached in &self.attached {
+            let mut all: Vec<Vec<&str>> = attached.traits.iter().filter_map(|(written, _)| match &self.types[written.id()?].kind {
+                TypeKindInfo::Trait(all) => Some(all.iter().map(|f| f.name.text.as_str()).collect()),
+                _ => None,
+            }).collect();
+            all.extend(attached.ord.map(|_| vec!["compare"]));
+            for wanted in all {
+                let same = self.attached.iter().filter(|a| a.ty == attached.ty).flat_map(|a| &a.functions);
+                for id in same.filter(|id| wanted.contains(&self.functions[**id].decl.name.text.as_str())) {
+                    self.told.remove(&self.functions[*id].node);
+                }
+            }
+        }
+        loop {
+            let found = self.effects.iter().enumerate().filter(|(_, e)| e.asks.is_none()).find_map(|(i, e)| {
+                let (_, span, name) = e.open_calls.iter().find(|(node, ..)| self.effects[*node].asks.is_some())?;
+                Some((i, *span, name.clone()))
+            });
+            let Some((i, span, name)) = found else { break };
+            self.effects[i].asks = Some((span, name));
+        }
+        let unknown: Vec<(Span, String)> = self.effects.iter().enumerate().filter(|(i, _)| !self.told.contains(i)).filter_map(|(_, e)| e.asks.clone()).collect();
+        for (span, name) in unknown {
+            let help = "only functions that are called directly know it; calculate with a value instead, as in `x + 1`, or take the number as a parameter";
+            self.error_help(span, format!("which number type `{name}` stands for is not known here"), help);
+        }
+        for (node, span, name) in std::mem::take(&mut self.must_not_ask) {
+            if self.effects[node].asks.is_some() {
+                self.error_help(span, format!("`{name}` must be called, because its number type depends on the call"), format!("wrap it, as in `() => {name}()`"));
+            }
+        }
+    }
+
     fn check_purity(&mut self) {
+        self.check_asked();
         self.spread(|e| &mut e.outside, "does something outside the program");
         self.spread(|e| &mut e.changes, "changes an entity");
         for (node, span, what) in std::mem::take(&mut self.must_be_pure) {
@@ -2964,7 +3072,7 @@ impl<'a> Checker<'a> {
                 _ => ty.clone(),
             };
             let by = self.operand(op, &current);
-            let right = self.expr(value, Some(by.as_ref().unwrap_or(current.present())));
+            let right = self.number_beside(value, by.as_ref().unwrap_or(current.present()));
             self.arithmetic(op, &current, &right, place.span, value.span)
         };
         if let ExprKind::Name(name) = &place.kind {
@@ -3512,6 +3620,12 @@ impl<'a> Checker<'a> {
         } else {
             Diag::new(span, format!("expected `{}`, found `{}`", self.show(expected), self.show(found)))
         };
+        if let (Ty::Func { pure: false, sendable, params, result, fails }, Ty::Func { pure: true, .. }) = (found, expected.present())
+            && self.fits(&Ty::Func { pure: true, sendable: *sendable, params: params.clone(), result: result.clone(), fails: fails.clone() }, expected)
+        {
+            let help = "state its type where it is declared, as in `pure (Int) => Int`, or write the function here";
+            return self.error_help(span, "this function may do anything, and one that is `pure` is expected", help);
+        }
         if let (Ty::Func { sendable: false, .. }, Ty::Func { sendable: true, .. }) = (found, expected.present())
             && let Some(why) = self.stuck.get(&span)
         {
@@ -3867,6 +3981,12 @@ impl<'a> Checker<'a> {
     fn whole_number(&mut self, text: &str, negative: bool, expected: Option<&Ty>, span: Span) -> Ty {
         let ty = match expected.map(Ty::present) {
             Some(ty) if ty.is_number() => ty.clone(),
+            Some(ty) if self.is_open_number(ty) => {
+                if !self.beside {
+                    self.asks(&ty.clone(), span);
+                }
+                ty.clone()
+            }
             Some(Ty::Unknown) => return Ty::Unknown,
             _ => Ty::Int,
         };
@@ -3981,6 +4101,7 @@ impl<'a> Checker<'a> {
             }
             self.uses_local(index, span);
             self.share_buffer(index);
+            self.uses_in_pure(index, span);
             let local = &mut self.body.locals[index];
             local.used = true;
             return if present { local.ty.present().clone() } else { local.ty.clone() };
@@ -4064,6 +4185,10 @@ impl<'a> Checker<'a> {
             Found::Nothing => return Ty::Unknown,
             Found::Function(id, known) => {
                 self.calls(id, span);
+                self.named.insert(span, Some(id));
+                if self.functions[id].outer.iter().any(|(_, b)| b.contains(&Bound::Number)) {
+                    self.must_not_ask.push((self.functions[id].node, span, name.into()));
+                }
                 if self.functions[id].foreign.is_some() && self.body.in_unsafe {
                     // Otherwise it could be called outside `unsafe`.
                     self.error_help(span, format!("`{name}` is foreign code, so it cannot be passed around"), "write a function that calls it");
@@ -4072,6 +4197,9 @@ impl<'a> Checker<'a> {
             }
             Found::TraitFunction(function, known) => {
                 self.unknown_effects(function, span);
+                if function.pure {
+                    self.named.insert(span, None);
+                }
                 fill_signature(self.trait_function(function), &known)
             }
             Found::Library(function, known) => {
@@ -4087,6 +4215,9 @@ impl<'a> Checker<'a> {
                     param.ty = param.ty.fill(&known);
                 }
                 signature.result = signature.result.fill(&known);
+                if has_attribute(function, "number") {
+                    self.asks(&signature.result.clone(), span);
+                }
                 self.notes.insert(span, signature.result.clone());
                 signature
             }
@@ -4096,7 +4227,7 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let params = signature.params.into_iter().map(|p| p.ty).collect();
-        Ty::Func { sendable: false, params, result: Box::new(signature.result), fails: signature.fails }
+        Ty::Func { pure: false, sendable: false, params, result: Box::new(signature.result), fails: signature.fails }
     }
 
     fn calls(&mut self, id: usize, span: Span) {
@@ -4106,6 +4237,36 @@ impl<'a> Checker<'a> {
             self.error_help(span, format!("`{name}` is foreign code"), "call it inside `unsafe { ... }`");
         }
         self.effects[self.body.node].calls.push((node, span, name));
+    }
+
+    /// The type of a function where a pure one is expected. Closures know it already, and for others this looks at what they name.
+    fn as_pure(&mut self, expr: &Expr, ty: Ty, expected: Option<&Ty>) -> Ty {
+        let Some(Ty::Func { pure: true, .. }) = expected.map(Ty::present) else { return ty };
+        let Ty::Func { pure: false, sendable, params, result, fails } = ty else { return ty };
+        let at = if let ExprKind::Member { name, .. } = &expr.kind { name.span } else { expr.span };
+        let found = match &expr.kind {
+            ExprKind::Name(name) if self.local(name).is_some() => None,
+            ExprKind::Name(_) | ExprKind::Member { .. } => self.named.get(&at).copied(),
+            _ => None,
+        };
+        if let Some(Some(id)) = found {
+            let info = &self.functions[id];
+            self.must_be_pure.push((info.node, expr.span, format!("`{}`", info.decl.name.text)));
+        }
+        Ty::Func { pure: found.is_some(), sendable, params, result, fails }
+    }
+
+    /// What a closure that must be pure uses from around it may not have effects, and may not change.
+    fn uses_in_pure(&mut self, index: usize, span: Span) {
+        if self.body.pure_border.is_none_or(|border| index >= border) {
+            return;
+        }
+        let (name, ty) = (self.body.locals[index].name.clone(), self.body.locals[index].ty.clone());
+        if self.holds_function(&ty, &mut Vec::new()) {
+            self.impure(span, format!("uses the function in `{name}`, which may do anything"));
+        } else if matches!(ty.present(), Ty::Buffer(_) | Ty::Generic(ITERATE, _)) {
+            self.impure(span, format!("uses `{name}`, which is outside it and can change"));
+        }
     }
 
     /// A trait function may do anything unless it is marked `pure`.
@@ -4354,6 +4515,13 @@ impl<'a> Checker<'a> {
                 (Vec::new(), None)
             }
         };
+        let is_pure = matches!(expected.map(Ty::present), Some(Ty::Func { pure: true, .. }));
+        let (outer_node, outer_border) = (self.body.node, self.body.pure_border);
+        if is_pure {
+            self.body.node = self.node();
+            self.body.pure_border = Some(self.body.locals.len());
+            self.must_be_pure.push((self.body.node, span, "this function".into()));
+        }
         let exits = Exits { expected: result, ..Exits::default() };
         let outer_exits = std::mem::replace(&mut self.body.exits, exits);
         let outer_loops = std::mem::take(&mut self.body.loops);
@@ -4379,6 +4547,10 @@ impl<'a> Checker<'a> {
                 c.function_body(body, span)
             })
         });
+        if is_pure && let Some(name) = self.changed_outside() {
+            self.impure(span, format!("changes `{name}`, which is outside it"));
+        }
+        (self.body.node, self.body.pure_border) = (outer_node, outer_border);
         self.close_closure(span);
         self.body.exits = outer_exits;
         self.body.loops = outer_loops;
@@ -4389,7 +4561,7 @@ impl<'a> Checker<'a> {
         self.body.in_parallel_for = outer_parallel_for;
         self.body.present = outer_present;
         let params = (0..params.len()).map(|i| types.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
-        Ty::Func { sendable: false, params, result: Box::new(result), fails }
+        Ty::Func { pure: is_pure, sendable: false, params, result: Box::new(result), fails }
     }
 
     fn binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr, expected: Option<&Ty>) -> Ty {
@@ -4404,15 +4576,15 @@ impl<'a> Checker<'a> {
             return Ty::Bool;
         }
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
-        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| t.is_number() || matches!(t, Ty::List(_)) || collected(t).is_some()) };
+        let guide = if compares { None } else { expected.map(Ty::present).filter(|t| self.is_numeric(t) || matches!(t, Ty::List(_)) || collected(t).is_some()) };
         // A literal takes the type of the other side, so look at the other side first.
         let (a, b) = if is_flexible(left) && !is_flexible(right) {
             let b = self.expr(right, guide);
-            (self.expr(left, Some(b.present())), b)
+            (self.number_beside(left, b.present()), b)
         } else {
             let a = self.expr(left, guide);
             let by = self.operand(op, &a);
-            let b = self.expr(right, Some(by.as_ref().unwrap_or(a.present())));
+            let b = self.number_beside(right, by.as_ref().unwrap_or(a.present()));
             (a, b)
         };
         if !compares {
@@ -4460,6 +4632,18 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Checks one side of a calculation or comparison. `other` is the type of the other side, which a number takes too.
+    fn number_beside(&mut self, expr: &Expr, other: &Ty) -> Ty {
+        let is_number = match &expr.kind {
+            ExprKind::Unary { op: UnaryOp::Negate, value } => matches!(value.kind, ExprKind::Int(_)),
+            kind => matches!(kind, ExprKind::Int(_)),
+        };
+        let outer = std::mem::replace(&mut self.beside, is_number);
+        let ty = self.expr(expr, Some(other));
+        self.beside = outer;
+        ty
+    }
+
     /// What the right side of `+`, `-` or `*` must be if the left side has one of the program's own types.
     fn operand(&self, op: BinaryOp, a: &Ty) -> Option<Ty> {
         let (_, id, _) = operator_law(op)?;
@@ -4494,7 +4678,7 @@ impl<'a> Checker<'a> {
                 (Mul, Ty::Decimal, other) | (Mul, other, Ty::Decimal) if other.is_whole() => return Ty::Decimal,
                 _ => {}
             }
-        } else if a == b && a.is_number() && (!whole_only || a.is_whole()) {
+        } else if a == b && (a.is_number() && (!whole_only || a.is_whole()) || matches!(op, Add | Sub | Mul) && self.is_open_number(a)) {
             return a.clone();
         }
         match (op, a, b) {
@@ -4523,6 +4707,8 @@ impl<'a> Checker<'a> {
         self.errors.push(match (a, b) {
             _ if self.operand(op, b).is_some_and(|by| self.fits(a, &by)) => diag.help(format!("the `{}` comes first, as in `value {sign} 2`", self.show(b))),
             _ if own(a) && let Some((law, ..)) = operator_law(op).filter(|(_, id, _)| self.trait_of(a, *id).is_none()) => diag.help(format!("give `{}` a `{sign}` with `: {law}`", self.show(a))),
+            _ if a == b && self.is_open_number(a) => diag.help("`T: Number` allows what all number types have: `+`, `-`, `*` and comparisons"),
+            (Ty::Param(name), _) if a == b && operator_law(op).is_some() => diag.help(format!("write `{name}: Number` for the built-in numbers")),
             (Ty::Str, _) | (_, Ty::Str) if op == Add => diag.help("put both in one string, as in `\"{a}{b}\"`"),
             (Ty::Decimal, Ty::Float) | (Ty::Float, Ty::Decimal) => diag.help("`Decimal` is exact and `Float` is not; use `Decimal` for both"),
             (Ty::Decimal, _) | (_, Ty::Decimal) if op == Div => diag.help("say how many decimals to keep, as in `a.divide(b, decimals: 2)`"),
@@ -4839,8 +5025,9 @@ impl<'a> Checker<'a> {
     }
 
     fn uses_computed(&mut self, ty: &Ty, name: &str, span: Span) {
-        let found = self.own_member(ty, name).and_then(|(i, _)| self.attached[i].computed.iter().find(|c| c.name.text == name).map(|c| c.node));
-        if let Some(node) = found {
+        let found = self.own_member(ty, name).and_then(|(i, known)| self.attached[i].computed.iter().find(|c| c.name.text == name).map(|c| (c.node, known)));
+        if let Some((node, known)) = found {
+            self.tells(&known, Some(node), span);
             self.effects[self.body.node].calls.push((node, span, name.into()));
         }
     }
@@ -5143,7 +5330,9 @@ impl<'a> Checker<'a> {
                     }
                     Found::Value { ty, .. } => {
                         let ty = ty.clone();
-                        self.impure(span, format!("calls the function in `{}`, which may do anything", name.text));
+                        if self.holds_function(&ty, &mut Vec::new()) {
+                            self.impure(span, format!("calls the function in `{}`, which may do anything", name.text));
+                        }
                         return (self.call_value(&ty, args, span, name.span), stops);
                     }
                     Found::Library(function, _) if has_attribute(function, "property") => {
@@ -5152,7 +5341,7 @@ impl<'a> Checker<'a> {
                     }
                     Found::Library(function, _) => {
                         let element = if let Ty::List(element) = &ty { element.present().clone() } else { Ty::Unknown };
-                        let wrong = (has_attribute(function, "number") && !element.is_number() && element != Ty::Unknown)
+                        let wrong = (has_attribute(function, "number") && !self.is_numeric(&element) && element != Ty::Unknown)
                             || (has_attribute(function, "strings") && !matches!(element, Ty::Str | Ty::Unknown))
                             || (has_attribute(function, "combine") && !self.satisfies(&element, &Bound::Trait(COMBINE, vec![element.clone()])))
                             || (has_attribute(function, "ordered") && !self.satisfies(&element, &Bound::Ord))
@@ -5178,6 +5367,9 @@ impl<'a> Checker<'a> {
                 let is_library = matches!(found, Found::Library(..));
                 let ty = self.call_found(found, &name.text, types, args, span, expected);
                 if is_library {
+                    if library("List", &name.text).is_some_and(|f| has_attribute(f, "number")) {
+                        self.asks(&ty, span);
+                    }
                     self.notes.insert(name.span, ty.clone());
                 }
                 return (ty, stops);
@@ -5264,7 +5456,7 @@ impl<'a> Checker<'a> {
 
     /// `f.then(g)` or `f.partial(value)`
     fn join_functions(&mut self, f: &Ty, name: &str, args: &[Arg], span: Span) -> Ty {
-        let Ty::Func { sendable, params, result, fails } = f else { return Ty::Unknown };
+        let Ty::Func { pure, sendable, params, result, fails } = f else { return Ty::Unknown };
         let [Arg { label: None, value }] = args else {
             self.quiet_args(args);
             self.error(span, format!("`{name}` takes 1 value"));
@@ -5278,13 +5470,13 @@ impl<'a> Checker<'a> {
             };
             self.separate(|c| c.check(value, first));
             let sendable = *sendable && self.satisfies(first, &Bound::Sendable);
-            return Ty::Func { sendable, params: rest.to_vec(), result: result.clone(), fails: fails.clone() };
+            return Ty::Func { pure: *pure, sendable, params: rest.to_vec(), result: result.clone(), fails: fails.clone() };
         }
         // After a function without a result, the next one takes nothing.
         let given = if **result == Ty::Void { Vec::new() } else { vec![(**result).clone()] };
-        let guide = Ty::Func { sendable: false, params: given.clone(), result: Box::new(Ty::Param("?U".into())), fails: Vec::new() };
+        let guide = Ty::Func { pure: false, sendable: false, params: given.clone(), result: Box::new(Ty::Param("?U".into())), fails: Vec::new() };
         let next = self.separate(|c| c.expr(value, Some(&guide)));
-        let Ty::Func { sendable: also, params: takes, result: last, fails: more } = &next else {
+        let Ty::Func { pure: pure_too, sendable: also, params: takes, result: last, fails: more } = &next else {
             if next != Ty::Unknown {
                 let message = format!("`then` needs a function, and this is `{}`", self.show(&next));
                 self.error(value.span, message);
@@ -5298,7 +5490,7 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let fails = fill_errors(&[&fails[..], &more[..]].concat(), &Known::new());
-        Ty::Func { sendable: *sendable && *also, params: params.clone(), result: last.clone(), fails }
+        Ty::Func { pure: *pure && *pure_too, sendable: *sendable && *also, params: params.clone(), result: last.clone(), fails }
     }
 
     fn call_found(&mut self, found: Found<'a>, name: &str, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
@@ -5307,6 +5499,7 @@ impl<'a> Checker<'a> {
                 self.calls(id, span);
                 let is_action = self.functions[id].action.is_some();
                 let signature = self.signature(id, span);
+                self.called = Some(self.functions[id].node);
                 let ty = self.call(signature, known, types, args, span, expected);
                 if is_action {
                     self.body.last_action = Some(span);
@@ -5342,7 +5535,7 @@ impl<'a> Checker<'a> {
                 }
                 if has_attribute(function, "numeric") {
                     let ty = self.call(signature, known, types, args, span, expected);
-                    if !ty.is_number() && !ty.is_unknown() {
+                    if !self.is_numeric(&ty) && !ty.is_unknown() {
                         let message = format!("`{name}` works on numbers, and this is `{}`", self.show(&ty));
                         self.error(span, message);
                         return Ty::Unknown;
@@ -5493,7 +5686,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks a call and returns its result. `known` holds type parameters already worked out.
-    fn call(&mut self, signature: Signature, mut known: Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+    fn call(&mut self, signature: Signature, known: Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
+        let called = self.called.take();
+        let mut known = known;
+        let ty = self.call_inner(signature, &mut known, types, args, span, expected);
+        self.tells(&known, called, span);
+        ty
+    }
+
+    fn call_inner(&mut self, signature: Signature, known: &mut Known, types: &[Type], args: &[Arg], span: Span, expected: Option<&Ty>) -> Ty {
         if !types.is_empty() {
             // What closures fail with is always clear, so those types can be left out.
             let chosen: Vec<_> = signature.generics.iter().filter(|g| types.len() == signature.generics.len() || !g.1.contains(&Bound::Error)).collect();
@@ -5540,14 +5741,14 @@ impl<'a> Checker<'a> {
             .iter()
             .zip(&chosen)
             .filter(|(p, c)| c.is_none() && !p.has_default)
-            .map(|(p, _)| if p.name.is_empty() { "a value".into() } else { format!("`{} {}`", self.show(&p.ty.fill(&known)), p.name) })
+            .map(|(p, _)| if p.name.is_empty() { "a value".into() } else { format!("`{} {}`", self.show(&p.ty.fill(known)), p.name) })
             .collect();
         if !missing.is_empty() {
             self.error(span, format!("`{}` still needs {}", signature.name, missing.join(", ")));
         }
         // The errors of every closure that is passed in count together.
         let errors: Vec<String> = signature.generics.iter().filter(|(n, b)| b.contains(&Bound::Error) && !known.contains_key(n)).map(|(n, _)| n.clone()).collect();
-        self.settle_literals(&signature, &chosen, &mut known, expected);
+        self.settle_literals(&signature, &chosen, known, expected);
         // Closures come last, because the other arguments may settle their parameter types.
         let mut fails: Vec<Ty> = Vec::new();
         // Arguments that could not be compared yet, because a type parameter was still open.
@@ -5569,14 +5770,14 @@ impl<'a> Checker<'a> {
                 if turn != wanted_turn {
                     continue;
                 }
-                let ty = self.argument(value, &param.ty, &mut known, &signature, &errors);
+                let ty = self.argument(value, &param.ty, known, &signature, &errors);
                 is_unclear |= ty.is_unknown();
                 if let (Ty::Func { result: wanted, .. }, Ty::Func { result, .. }) = (&param.ty, &ty)
                     && let (Ty::Param(name), Ty::Never) = (&**wanted, &**result)
                 {
                     empty.push(name.clone());
                 }
-                if has_open_params(&param.ty.fill(&known), &signature, &known) {
+                if has_open_params(&param.ty.fill(known), &signature, known) {
                     later.push((ty.clone(), &param.ty, value.span));
                 }
                 if signature.passes_errors
@@ -5594,7 +5795,7 @@ impl<'a> Checker<'a> {
                     && let Some(found) = self.trait_of(&ty, *id)
                 {
                     for (other, _) in &signature.generics {
-                        args.iter().zip(&found).for_each(|(a, b)| unify(a, b, &mut known, other));
+                        args.iter().zip(&found).for_each(|(a, b)| unify(a, b, known, other));
                     }
                 }
             }
@@ -5603,7 +5804,7 @@ impl<'a> Checker<'a> {
             if !known.contains_key(name)
                 && let Some(expected) = expected
             {
-                unify(&signature.result, expected.present(), &mut known, name);
+                unify(&signature.result, expected.present(), known, name);
             }
             let Some(ty) = known.get(name).cloned() else {
                 if errors.contains(name) {
@@ -5629,20 +5830,20 @@ impl<'a> Checker<'a> {
                 known.insert(name.clone(), Ty::Unknown);
                 continue;
             }
-            let bounds: Vec<Bound> = bounds.iter().map(|b| fill_bound(b, &known)).collect();
+            let bounds: Vec<Bound> = bounds.iter().map(|b| fill_bound(b, known)).collect();
             if !self.check_bounds(&signature.name, name, &bounds, &ty, span) {
                 known.insert(name.clone(), Ty::Unknown);
             }
         }
         for (ty, wanted, at) in later {
-            let wanted = wanted.fill(&known);
+            let wanted = wanted.fill(known);
             if !self.fits_argument(&ty, &wanted, signature.passes_errors) {
                 self.mismatch(&ty, &wanted, at);
             }
         }
-        fails.extend(fill_errors(&signature.fails, &known));
+        fails.extend(fill_errors(&signature.fails, known));
         self.raise(&fails, span);
-        signature.result.fill(&known)
+        signature.result.fill(known)
     }
 
     /// Literals take their type from the context, so a type parameter that only a literal would settle is looked up
@@ -5685,6 +5886,7 @@ impl<'a> Checker<'a> {
             if !self.satisfies(ty, bound) {
                 let what = match bound {
                     Bound::Ord => "has no order",
+                    Bound::Number => "is not a number",
                     Bound::Hash => "cannot be a key",
                     Bound::Sendable => "cannot go to a parallel task",
                     Bound::Error => "cannot be an error",
@@ -5704,6 +5906,7 @@ impl<'a> Checker<'a> {
             Bound::Eq => "Eq".into(),
             Bound::Hash => "Hash".into(),
             Bound::Ord => "Ord".into(),
+            Bound::Number => "Number".into(),
             Bound::Sendable => "Sendable".into(),
             Bound::Error => "an error".into(),
             Bound::Any => "anything".into(),
@@ -5759,8 +5962,8 @@ impl<'a> Checker<'a> {
 
     fn fits_argument(&self, ty: &Ty, wanted: &Ty, passes_errors: bool) -> bool {
         match (ty, wanted) {
-            (Ty::Func { sendable, params, result, .. }, Ty::Func { .. }) if passes_errors => {
-                let quiet = Ty::Func { sendable: *sendable, params: params.clone(), result: result.clone(), fails: Vec::new() };
+            (Ty::Func { pure, sendable, params, result, .. }, Ty::Func { .. }) if passes_errors => {
+                let quiet = Ty::Func { pure: *pure, sendable: *sendable, params: params.clone(), result: result.clone(), fails: Vec::new() };
                 self.fits(&quiet, wanted)
             }
             _ => self.fits(ty, wanted),
@@ -5882,8 +6085,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
         Ty::Entry(k, v) => format!("Entry<{}, {}>", write_type(k, name), write_type(v, name)),
         Ty::Optional(t) => format!("{}?", write_type(t, name)),
         Ty::Tuple(ts) => format!("({})", list(ts, ", ")),
-        Ty::Func { sendable, params, result, fails } => {
-            let mark = if *sendable { "sendable " } else { "" };
+        Ty::Func { pure, sendable, params, result, fails } => {
+            let mark = [("pure ", pure), ("sendable ", sendable)].iter().filter(|(_, is)| **is).map(|(m, _)| *m).collect::<String>();
             let fails = if fails.is_empty() { String::new() } else { format!(" fails {}", list(fails, " | ")) };
             format!("{mark}({}) => {}{fails}", list(params, ", "), write_type(result, name))
         }
