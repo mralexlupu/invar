@@ -20,7 +20,7 @@ pub(crate) use pipelines::Pipeline;
 pub(crate) use shared::Shared;
 
 use crate::ast::*;
-use crate::check::{BI_MAP, DEQUE, GRID, MULTI_MAP, ORDER, RESULT, SORTED_MAP, collection_name, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
+use crate::check::{BI_MAP, DEQUE, GRID, MULTI_MAP, ORDER, RESULT, SORTED_MAP, collection_name, operator_law, overlap, Captures, Global, Program, Target, TypeKindInfo, library};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
@@ -252,8 +252,9 @@ impl<'a, 'o> Machine<'a, 'o> {
             for id in attached.traits.iter().filter_map(|(ty, _)| ty.id()) {
                 let TypeKindInfo::Trait(wanted) = program.types[id].kind else { continue };
                 for function in wanted {
-                    let found = attached.functions.iter().find(|f| program.functions[**f].decl.name.text == function.name.text);
-                    if let Some(&found) = found {
+                    let same_type = program.attached.iter().filter(|a| a.ty == attached.ty).flat_map(|a| &a.functions);
+                    let found = attached.functions.iter().chain(same_type).find(|f| program.functions[**f].decl.name.text == function.name.text);
+                    if let Some(&found) = found.or_else(|| program.defaults.get(&function.name.span)) {
                         machine.implementations.entry(function).or_default().push((&attached.ty, found));
                     }
                 }
@@ -491,6 +492,14 @@ impl<'a, 'o> Machine<'a, 'o> {
         Ok(is_present)
     }
 
+    /// `+`, `-` or `*` for one of the program's own types.
+    fn own_operator(&mut self, op: BinaryOp, a: Value<'a>, b: Value<'a>, span: Span) -> Eval<'a> {
+        let law = operator_law(op).and_then(|(group, _, name)| library(group, name));
+        let Some(function) = law else { return unsupported(span, "this calculation") };
+        let id = self.implementation(function, &a, span)?;
+        self.call_declared(id, Some(a), vec![b], span)
+    }
+
     /// `==`, `<` and so on.
     fn compare_values(&mut self, op: BinaryOp, a: &Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a, bool> {
         let has_parts = matches!(a, Value::Tuple(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..));
@@ -600,13 +609,16 @@ impl<'a, 'o> Machine<'a, 'o> {
             AssignOp::Mul => BinaryOp::Mul,
             AssignOp::Div => BinaryOp::Div,
         };
-        if matches!(new, Value::Ordered(..)) {
+        {
+            // Only looked at here: a list that something else still holds would be copied below.
             let old = self.read(&place)?;
-            let joined = self.join_sets(op, old, &new, span)?;
-            return self.update(&place, &mut |current| {
-                *current = joined.clone();
-                Ok(())
-            });
+            if matches!(old, Value::Ordered(..) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..)) {
+                let joined = if let Value::Ordered(..) = old { self.join_sets(op, old, &new, span)? } else { self.own_operator(op, old, new, span)? };
+                return self.update(&place, &mut |current| {
+                    *current = joined.clone();
+                    Ok(())
+                });
+            }
         }
         self.update(&place, &mut |current| {
             let old = std::mem::replace(current, Value::Void);
@@ -816,6 +828,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                         let b = self.expr(right, env)?;
                         match (&a, &b) {
                             (Value::Ordered(..), Value::Ordered(..)) => self.join_sets(*op, a, &b, span)?,
+                            (Value::Data(..) | Value::Enum(..) | Value::Distinct(..), _) => self.own_operator(*op, a, b, span)?,
                             _ => arithmetic(*op, a, &b, span)?,
                         }
                     }

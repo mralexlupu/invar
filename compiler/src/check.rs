@@ -45,6 +45,24 @@ pub(crate) const BI_MAP: usize = ORDER + 12;
 pub(crate) const BIT_SET: usize = ORDER + 13;
 pub(crate) const GRID: usize = ORDER + 14;
 
+const ADD: usize = ORDER + 15;
+const SUBTRACT: usize = ORDER + 16;
+const MULTIPLY: usize = ORDER + 17;
+
+/// Traits of the library that mention the type itself: the name, the place, and the function, which must be pure.
+const LAWS: [(&str, usize, &str); 4] = [("Combine", COMBINE, "combine"), ("Add", ADD, "add"), ("Subtract", SUBTRACT, "subtract"), ("Multiply", MULTIPLY, "multiply")];
+
+/// The trait and function behind an operator, for the program's own types.
+pub(crate) fn operator_law(op: BinaryOp) -> Option<(&'static str, usize, &'static str)> {
+    let wanted = match op {
+        BinaryOp::Add => ADD,
+        BinaryOp::Sub => SUBTRACT,
+        BinaryOp::Mul => MULTIPLY,
+        _ => return None,
+    };
+    LAWS.iter().find(|(_, id, _)| *id == wanted).copied()
+}
+
 /// The name of a collection, its place, and its type parameters.
 type CollectionInfo = (&'static str, usize, &'static [(&'static str, Bound)]);
 
@@ -133,6 +151,8 @@ pub(crate) struct Program<'a> {
     pub upgrades: HashMap<usize, Upgrades<'a>>,
     /// What the closure of each `spawn` uses from around it, by the closure's place.
     pub captures: HashMap<Span, Captures>,
+    /// The functions that traits write for types without their own, by the place of their name.
+    pub defaults: HashMap<Span, usize>,
     /// Where entities are made that belong in a table.
     pub for_tables: HashSet<Span>,
     /// Whether it calls `ui.run`.
@@ -204,8 +224,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, defaults, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -538,6 +558,7 @@ struct Checker<'a> {
     opens_parallel_for: bool,
     has_window: bool,
     for_tables: HashSet<Span>,
+    defaults: HashMap<Span, usize>,
     /// The types of the store whose upgrade steps are being checked, by name.
     saved_names: HashMap<String, Ty>,
     body: Body,
@@ -586,6 +607,7 @@ impl<'a> Checker<'a> {
             in_loop_head: false,
             opens_parallel_for: false,
             for_tables: HashSet::new(),
+            defaults: HashMap::new(),
             saved_names: HashMap::new(),
             body: Body::default(),
         };
@@ -613,6 +635,11 @@ impl<'a> Checker<'a> {
         for (name, _, params) in &COLLECTIONS {
             let generics = params.iter().map(|(n, bound)| (n.to_string(), if *bound == Bound::Any { Vec::new() } else { vec![bound.clone()] })).collect();
             checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, public: true, kind: TypeKindInfo::Collection, foreign: None });
+        }
+        for (name, _, _) in &LAWS[1..] {
+            let generics = ["T", "B"][..if *name == "Multiply" { 2 } else { 1 }].iter().map(|n| (n.to_string(), Vec::new())).collect();
+            let kind = TypeKindInfo::Trait(functions(name).expect("in the prelude"));
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics, module: 0, public: true, kind, foreign: None });
         }
         checker.names.types.extend(common_names().into_iter().map(|(name, id)| (name.to_string(), Some(id))));
         checker
@@ -1250,8 +1277,8 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            if self.is_combine(written) {
-                attached.traits.push((Ty::Generic(COMBINE, vec![ty.clone()]), written.span));
+            if let Some(law) = self.law(written, &ty) {
+                attached.traits.push((law, written.span));
                 continue;
             }
             match self.resolve(written) {
@@ -1301,7 +1328,7 @@ impl<'a> Checker<'a> {
                 MemberKind::Function(function) => {
                     let id = self.add_function(function, false, Some(attached.ty.clone()), None);
                     self.functions[id].in_trait = !traits.is_empty();
-                    let is_law = (function.name.text == "compare" && attached.ord.is_some()) || (function.name.text == "combine" && attached.traits.iter().any(|(t, _)| t.id() == Some(COMBINE)));
+                    let is_law = (function.name.text == "compare" && attached.ord.is_some()) || LAWS.iter().any(|(_, id, name)| function.name.text == *name && attached.traits.iter().any(|(t, _)| t.id() == Some(*id)));
                     if is_law {
                         self.must_be_pure.push((self.functions[id].node, function.name.span, format!("`{}`", function.name.text)));
                     }
@@ -1377,6 +1404,15 @@ impl<'a> Checker<'a> {
                 self.constant_types.push(ty.clone());
                 self.names.constants.insert(name.text.clone(), (ty, id));
                 self.export(name, item.public, Global::Constant(id));
+            }
+            ItemKind::Trait { name, functions, .. } => {
+                let Some(id) = self.type_id(name) else { return };
+                // Each is checked once, for a value that is only known to have the trait.
+                for function in functions.iter().filter(|f| f.body.is_some()) {
+                    let added = self.add_function(function, item.public, Some(self.whole_type(id)), None);
+                    self.functions[added].outer = self.types[id].generics.clone();
+                    self.defaults.insert(function.name.span, added);
+                }
             }
             ItemKind::Function(function) => {
                 taken(self, &function.name);
@@ -1688,15 +1724,29 @@ impl<'a> Checker<'a> {
         found
     }
 
-    /// `Combine` without types in `< >`, unless the program has its own type with that name.
-    fn is_combine(&self, ty: &Type) -> bool {
-        matches!(&ty.kind, TypeKind::Named { path, args } if path.len() == 1 && path[0].text == "Combine" && args.is_empty()) && !self.names.types.contains_key("Combine")
+    /// A trait such as `Add` or `Multiply<Float>`, for the type `of`, unless the program has its own with that name.
+    fn law(&mut self, written: &Type, of: &Ty) -> Option<Ty> {
+        let TypeKind::Named { path, args } = &written.kind else { return None };
+        let [name] = &path[..] else { return None };
+        let (_, id, _) = LAWS.iter().find(|(law, ..)| *law == name.text).filter(|_| !self.names.types.contains_key(&name.text))?;
+        match &args[..] {
+            [] if *id == MULTIPLY => Some(Ty::Generic(*id, vec![of.clone(), of.clone()])),
+            [] => Some(Ty::Generic(*id, vec![of.clone()])),
+            [by] if *id == MULTIPLY => {
+                let by = self.element(by, "a type parameter");
+                Some(Ty::Generic(*id, vec![of.clone(), by]))
+            }
+            _ => {
+                self.error(written.span, format!("`{}` does not take these types in `< >`", name.text));
+                Some(Ty::Unknown)
+            }
+        }
     }
 
     /// `of` is the type parameter that gets the bound.
     fn bound(&mut self, of: &str, ty: &Type) -> Option<Bound> {
-        if self.is_combine(ty) {
-            return Some(Bound::Trait(COMBINE, vec![Ty::Param(of.into())]));
+        if let Some(Ty::Generic(id, args)) = self.law(ty, &Ty::Param(of.into())) {
+            return Some(Bound::Trait(id, args));
         }
         if let TypeKind::Named { path, .. } = &ty.kind {
             match path[0].text.as_str() {
@@ -2244,8 +2294,24 @@ impl<'a> Checker<'a> {
                         .functions
                         .iter()
                         .copied()
-                        .find(|f| self.functions[*f].decl.name.text == function.name.text);
+                        .find(|f| self.functions[*f].decl.name.text == function.name.text)
+                        // The type may have it from another place.
+                        .or_else(|| self.attached.iter().filter(|a| a.ty == ty).flat_map(|a| &a.functions).copied().find(|f| self.functions[*f].decl.name.text == function.name.text));
                     let (type_name, trait_name) = (self.show(&ty), self.show(&written));
+                    if found.is_none() && function.body.is_some() {
+                        // Reported once, at the later of the two.
+                        let mut others = self.attached.iter().filter(|a| a.ty == ty).flat_map(|a| &a.traits).filter(|(t, at)| *t != written && at.start < span.start);
+                        let twin = others.find(|(t, _)| {
+                            let kind = t.id().map(|id| &self.types[id].kind);
+                            matches!(kind, Some(TypeKindInfo::Trait(all)) if all.iter().any(|f| f.name.text == function.name.text && f.body.is_some()))
+                        });
+                        if let Some((twin, _)) = twin {
+                            let message = format!("`{type_name}` gets `{}` from both `{trait_name}` and `{}`", function.name.text, self.show(twin));
+                            let help = format!("add `{}`", self.write_signature(function, &written));
+                            self.error_help(span, message, help);
+                        }
+                        continue;
+                    }
                     let Some(found) = found else {
                         let help = format!("add `{}`", self.write_signature(function, &written));
                         self.error_help(
@@ -2308,7 +2374,7 @@ impl<'a> Checker<'a> {
         let Some(id) = of.id() else { return self.bare_signature(function, false) };
         // It mentions the trait's own type parameters, and not those of the code that uses it.
         let outer = std::mem::replace(&mut self.body.generics, self.types[id].generics.clone());
-        let signature = if id == COMBINE || id == ITERATE {
+        let signature = if id == ITERATE || LAWS.iter().any(|(_, law, _)| *law == id) {
             // Places in the prelude mean nothing in the user's file.
             let notes = std::mem::take(&mut self.notes);
             let signature = self.bare_signature(function, false);
@@ -2897,7 +2963,8 @@ impl<'a> Checker<'a> {
                 ExprKind::Index { object, .. } if map_parts(&self.keep_private(object, |c| c.silent(object))).is_some() => ty.clone().optional(),
                 _ => ty.clone(),
             };
-            let right = self.expr(value, Some(current.present()));
+            let by = self.operand(op, &current);
+            let right = self.expr(value, Some(by.as_ref().unwrap_or(current.present())));
             self.arithmetic(op, &current, &right, place.span, value.span)
         };
         if let ExprKind::Name(name) = &place.kind {
@@ -4344,7 +4411,8 @@ impl<'a> Checker<'a> {
             (self.expr(left, Some(b.present())), b)
         } else {
             let a = self.expr(left, guide);
-            let b = self.expr(right, Some(a.present()));
+            let by = self.operand(op, &a);
+            let b = self.expr(right, Some(by.as_ref().unwrap_or(a.present())));
             (a, b)
         };
         if !compares {
@@ -4390,6 +4458,12 @@ impl<'a> Checker<'a> {
             let message = format!("`{}` cannot be compared", self.show(a));
             self.error(span, message);
         }
+    }
+
+    /// What the right side of `+`, `-` or `*` must be if the left side has one of the program's own types.
+    fn operand(&self, op: BinaryOp, a: &Ty) -> Option<Ty> {
+        let (_, id, _) = operator_law(op)?;
+        self.trait_of(a, id)?.pop()
     }
 
     fn arithmetic(&mut self, op: BinaryOp, a: &Ty, b: &Ty, left: Span, right: Span) -> Ty {
@@ -4438,9 +4512,17 @@ impl<'a> Checker<'a> {
         if matches!(op, Add | Sub) && matches!(a, Ty::Set(_) | Ty::Generic(HASH_SET | SORTED_SET, _) | Ty::Named(BIT_SET)) && a == b {
             return a.clone();
         }
+        if let Some(wanted) = self.operand(op, a)
+            && self.fits(b, &wanted)
+        {
+            return a.clone();
+        }
         let message = format!("`{sign}` does not work with `{}` and `{}`", self.show(a), self.show(b));
         let diag = Diag::new(left.to(right), message);
+        let own = |t: &Ty| t.id().is_some_and(|id| matches!(self.types[id].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_) | TypeKindInfo::Distinct(_)));
         self.errors.push(match (a, b) {
+            _ if self.operand(op, b).is_some_and(|by| self.fits(a, &by)) => diag.help(format!("the `{}` comes first, as in `value {sign} 2`", self.show(b))),
+            _ if own(a) && let Some((law, ..)) = operator_law(op).filter(|(_, id, _)| self.trait_of(a, *id).is_none()) => diag.help(format!("give `{}` a `{sign}` with `: {law}`", self.show(a))),
             (Ty::Str, _) | (_, Ty::Str) if op == Add => diag.help("put both in one string, as in `\"{a}{b}\"`"),
             (Ty::Decimal, Ty::Float) | (Ty::Float, Ty::Decimal) => diag.help("`Decimal` is exact and `Float` is not; use `Decimal` for both"),
             (Ty::Decimal, _) | (_, Ty::Decimal) if op == Div => diag.help("say how many decimals to keep, as in `a.divide(b, decimals: 2)`"),
@@ -4459,6 +4541,20 @@ impl<'a> Checker<'a> {
     /// Finds the members with this name that the program gave a type, and what their type parameters stand for.
     fn own_member(&self, ty: &Ty, name: &str) -> Option<(usize, Known)> {
         self.attached.iter().enumerate().filter(|(_, a)| self.has_member(a, name)).find_map(|(i, a)| Some((i, self.belongs(a, ty)?)))
+    }
+
+    /// Finds a function that one of the type's traits writes for it.
+    fn default_member(&self, ty: &Ty, name: &str) -> Option<(&'a Function, Known)> {
+        self.attached.iter().find_map(|a| {
+            a.traits.iter().find_map(|(written, _)| {
+                let id = written.id()?;
+                let TypeKindInfo::Trait(functions) = self.types[id].kind else { return None };
+                let function = functions.iter().find(|f| f.name.text == name && f.body.is_some())?;
+                let known = self.belongs(a, ty)?;
+                let args: Vec<Ty> = written.args().iter().map(|t| t.fill(&known)).collect();
+                Some((function, self.types[id].known(&args)))
+            })
+        })
     }
 
     fn has_member(&self, attached: &Attached, name: &str) -> bool {
@@ -4504,6 +4600,9 @@ impl<'a> Checker<'a> {
             if let Some(&id) = attached.functions.iter().find(|f| self.functions[**f].decl.name.text == name) {
                 return Found::Function(id, known);
             }
+        }
+        if let Some((function, known)) = self.default_member(ty, name) {
+            return Found::TraitFunction(function, known);
         }
         if let Ty::Param(param) = ty {
             let bounds = self.body.generics.iter().find(|(n, _)| n == param).map_or(&[][..], |(_, b)| b);
@@ -5789,7 +5888,8 @@ fn write_type(ty: &Ty, name: &dyn Fn(usize) -> String) -> String {
             format!("{mark}({}) => {}{fails}", list(params, ", "), write_type(result, name))
         }
         Ty::Named(id) => name(*id),
-        Ty::Generic(COMBINE, _) => "Combine".into(),
+        Ty::Generic(MULTIPLY, args) if args[0] != args[1] => format!("Multiply<{}>", write_type(&args[1], name)),
+        Ty::Generic(id, _) if let Some((law, ..)) = LAWS.iter().find(|(_, at, _)| at == id) => law.to_string(),
         Ty::Generic(id, args) => format!("{}<{}>", name(*id), list(args, ", ")),
         Ty::Param(param) => param.clone(),
         Ty::Errors(ts) if ts.is_empty() => "nothing".into(),

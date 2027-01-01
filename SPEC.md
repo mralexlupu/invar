@@ -457,6 +457,28 @@ store Books version 3 {
   own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
   Release builds may specialize further.
 
+### Functions that a trait writes
+```
+trait Named {
+    String name()
+    String greeting() => "Hello {name()}"
+}
+```
+- A trait's function can have a body, which types get unless they write their own. The body knows only what the trait has.
+- If two traits of a type give the same function a body, the type must write its own.
+
+### Operators
+```
+data Vec(Float x, Float y): Add, Multiply<Float> {
+    Vec add(Vec other) => Vec(x + other.x, y + other.y)
+    Vec multiply(Float by) => Vec(x * by, y * by)
+}
+```
+- `Add`, `Subtract` and `Multiply` make `+`, `-` and `*` work on `data`, enums and distinct types. Their functions are
+  `add`, `subtract` and `multiply`, which must be pure. There are no other operators to define.
+- `+` and `-` take the same type on both sides. `: Multiply<Float>` with `Vec multiply(Float by)` allows `vec * 3`, but not
+  `3 * vec`. Plain `: Multiply` takes the same type. `T: Add` asks for such a type; the built-in numbers do not count.
+
 ### Order
 ```
 data Version(Int major, Int minor): Ord
@@ -941,27 +963,6 @@ A single file outside a package needs no declaration.
 
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
-
-### Traits
-- A trait's function can have a body, which types get unless they write their own. If two traits of a type give the same
-  function a body, the type must write its own.
-
-```
-trait Named {
-    String name()
-    String greeting() => "Hello {name()}"
-}
-```
-- `Add`, `Subtract` and `Multiply` make `+`, `-` and `*` work on `data`, enums and distinct types. Their functions are
-  `add`, `subtract` and `multiply`, which must be pure. There are no other operators to define.
-- `+` and `-` take the same type on both sides. `: Multiply<Float>` with `Vec multiply(Float by)` allows `vec * 3`, but not
-  `3 * vec`. Plain `: Multiply` takes the same type.
-
-```
-data Vec(Float x, Float y): Add {
-    Vec add(Vec other) => Vec(x + other.x, y + other.y)
-}
-```
 
 ### Generic functions
 ```

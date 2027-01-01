@@ -603,6 +603,40 @@ fn smaller_collections() {
 }
 
 #[test]
+fn traits_write_functions() {
+    prints(&[
+        ("trait Named {\n    String name()\n    String greeting() => \"Hello {name()}\"\n    String twice() => \"{greeting()}, {greeting()}\"\n}\ndata P(String n): Named {\n    String name() => n\n}\n\
+          data Q(Int n): Named {\n    String name() => \"q{n}\"\n    String greeting() => \"Hi\"\n}\nentity E(String n): Named {\n    String name() => n\n}\nextend Int: Named {\n    String name() => \"int\"\n}\n\
+          String f<T: Named>(T x) => x.twice()\nNamed[] all = [P(\"a\"), Q(1), E(\"e\"), 5]\nprint(\"{all.map(x => x.twice())}\")\nprint(\"{P(\"b\").greeting()} {f(Q(2))} {5.greeting()} {E(\"z\").twice()}\")",
+         "[\"Hello a, Hello a\", \"Hi, Hi\", \"Hello e, Hello e\", \"Hello int, Hello int\"]\nHello b Hi, Hi Hello int Hello z, Hello z"),
+        ("trait Source<T> {\n    T? at(Int n)\n    T[] all() {\n        T[] out = []\n        while var! x = at(out.length) { out += [x] }\n        return out\n    }\n    T first_or(T other) => at(0) ?? other\n}\ndata L<T>(T[] items): Source<T> {\n    T? at(Int n) => items.get(n)\n}\n\
+          data Ones(Int most): Source<Int> {\n    Int? at(Int n) => if n < most { 1 } else { none }\n}\nprint(\"{L([\"a\", \"b\"]).all()} {Ones(3).all()} {Ones(0).first_or(9)} {L([7]).first_or(1)}\")", "[\"a\", \"b\"] [1, 1, 1] 9 7"),
+        ("trait A {\n    Int a() => 1\n}\ndata P(Int x): A\nextend String: A { }\nprint(\"{P(0).a()} {\"s\".a()}\")", "1 1"),
+        // The type's own function counts, wherever it is written.
+        ("trait A {\n    Int a() => 1\n    Int b() => a() + 1\n}\ndata P(Int x) {\n    Int a() => 10\n}\nextend P: A { }\nprint(\"{P(0).b()} {P(0).a()}\")", "11 10"),
+    ]);
+}
+
+#[test]
+fn operators_for_own_types() {
+    let vec = "data Vec(Float x, Float y): Add, Subtract, Multiply<Float> {\n    Vec add(Vec other) => Vec(x + other.x, y + other.y)\n    Vec subtract(Vec other) => Vec(x - other.x, y - other.y)\n    Vec multiply(Float by) => Vec(x * by, y * by)\n}\n";
+    prints(&[
+        (&format!("{vec}var a = Vec(1, 2) + Vec(3, 4) * 2 - Vec(1, 1)\nprint(\"{{a}}\")\na += Vec(1, 0)\na -= Vec(0, 1)\na *= 0.5\nprint(\"{{a}}\")\nVec[] all = [Vec(1, 1)]\nall[0] += Vec(1, 1)\nprint(\"{{all}}\")"), "Vec(x: 6.0, y: 9.0)\nVec(x: 3.5, y: 4.0)\n[Vec(x: 2.0, y: 2.0)]"),
+        ("type Euro = distinct Decimal\nextend Euro: Add {\n    Euro add(Euro other) => Euro(value + other.value)\n}\nprint(\"{(Euro(1.5) + Euro(2)).value}\")", "3.5"),
+        ("data N(Int n): Multiply {\n    N multiply(N by) => N(n * by.n)\n}\nT square<T: Multiply>(T x) => x * x\nprint(\"{square(N(4)).n}\")", "16"),
+        ("enum B: Add {\n    Off\n    On\n    B add(B other) => if self == .On { .On } else { other }\n}\nprint(\"{B.Off + B.On} {B.Off + .Off}\")", "On Off"),
+        ("trait Add {\n    Int add()\n}\ndata P(Int x): Add {\n    Int add() => x\n}\nprint(\"{P(4).add()}\")", "4"),
+        ("data Box<T: Add>(T item): Add {\n    Box<T> add(Box<T> other) => Box(item + other.item)\n}\ndata N(Int n): Add {\n    N add(N other) => N(n + other.n)\n}\nprint(\"{(Box(N(1)) + Box(N(2))).item.n}\")", "3"),
+    ]);
+}
+
+#[test]
+fn adding_to_a_list_stays_fast() {
+    // If each `+=` copied the list, this would take minutes.
+    prints(&[("Int[] all = []\nfor i in 0..<60000 { all += [i] }\nprint(\"{all.length}\")", "60000")]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

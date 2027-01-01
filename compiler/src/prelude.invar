@@ -19,6 +19,17 @@ trait Combine {
     pure T combine(T other)
 }
 
+// What `+`, `-` and `*` do for a type. T is the type itself, as for `Combine`, and B is what it is multiplied by.
+trait Add {
+    pure T add(T other)
+}
+trait Subtract {
+    pure T subtract(T other)
+}
+trait Multiply {
+    pure T multiply(B by)
+}
+
 // T is `Order`. `then` decides when this is `.Equal`.
 trait Order {
     T then(T other)

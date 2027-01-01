@@ -91,7 +91,8 @@ enum ParamsOf {
 #[derive(Clone, Copy, PartialEq)]
 enum BodyRule {
     Required,
-    Forbidden,
+    /// In a trait, where a body is for the types that do not write their own.
+    Optional,
     /// The name in C may follow, as in `= "MessageBoxW"`.
     Foreign,
 }
@@ -481,7 +482,7 @@ impl Parser {
             let name = self.type_name("a trait")?;
             let generics = self.type_params()?;
             let open = self.expect("{")?;
-            return Ok(ItemKind::Trait { name, generics, functions: self.signatures(open, BodyRule::Forbidden) });
+            return Ok(ItemKind::Trait { name, generics, functions: self.signatures(open, BodyRule::Optional) });
         }
         if self.is_soft("extend") || (self.is_word("extend") && self.ahead_is(1, "<")) {
             self.advance();
@@ -905,8 +906,9 @@ impl Parser {
                     .help("remove `fails`, or replace `func` with the return type"),
             );
         }
-        if rule != BodyRule::Required {
-            if self.is("{") || self.is("=>") {
+        let has_body = self.is("{") || self.is("=>");
+        if rule != BodyRule::Required && !(rule == BodyRule::Optional && has_body) {
+            if has_body {
                 return Err(Diag::new(self.span(), "only the signature belongs here").help("remove the body"));
             }
             let symbol = if rule == BodyRule::Foreign && self.eat("=") { Some(self.text("the name in C")?) } else { None };

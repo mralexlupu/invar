@@ -715,6 +715,26 @@ fn smaller_collections_are_checked() {
     ]);
 }
 
+#[test]
+fn traits_with_bodies_and_operators() {
+    rejects(&[
+        ("trait A {\n Int x() => 1\n}\ntrait B {\n Int x() => 2\n}\ndata P(Int n): A, B", "`P` gets `x` from both `B` and `A`"),
+        ("trait A {\n Int x() => \"a\"\n}", "expected `Int`"),
+        ("trait A {\n Int x() => y()\n}", "nothing named `y`"),
+        ("trait A {\n Int a()\n Int b() => a()\n}\ndata P(Int n): A", "`P` has no `a`"),
+        ("trait A {\n pure Int x() {\n print(\"\")\n return 1\n }\n}", "must be pure"),
+        ("trait A {\n Int x() => 1\n}\npure Int f(A a) => a.x()", "does not mark `pure`"),
+        ("data V(Int x)\nV f(V a) => a + a", "give `V` a `+` with `: Add`"),
+        ("data V(Int x): Add {\n V add(V other) => other\n}\nV f(V a) => a + 1", "does not work with `V` and `Int`"),
+        ("data V(Int x): Multiply<Int> {\n V multiply(Int by) => V(x * by)\n}\nV f(V a) => 3 * a", "the `V` comes first"),
+        ("data V(Int x): Add {\n V add(V other) {\n print(\"\")\n return other\n }\n}", "`add` must be pure"),
+        ("data V(Int x): Add {\n Int add(V _other) => 1\n}", "write `V add(V other)`"),
+        ("data V(Int x): Multiply<Float>", "`V` has no `multiply`, which `Multiply<Float>` needs"),
+        ("data V(Int x): Add<Int>", "does not take these types"),
+        ("T f<T>(T a) => a + a", "does not work with `T` and `T`"),
+    ]);
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {
