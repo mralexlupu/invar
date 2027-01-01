@@ -99,7 +99,7 @@ impl<'a> Writer<'a> {
     // ------------------------------------------------------------ Making
 
     pub(super) fn closure(&mut self, params: &'a [Name], body: &'a Body, span: Span) -> Made {
-        let Some(ty) = self.program.values.get(&span) else { return refuse(span, "this closure") };
+        let Some(ty) = self.value_type(span) else { return refuse(span, "this closure") };
         let ty = ty.present().clone();
         let (types, result) = parts_of(&ty, span)?;
         self.known(&ty, span)?;
@@ -137,7 +137,8 @@ impl<'a> Writer<'a> {
 
     /// Starts the code of a closure.
     fn enter(&mut self, result: &Ty) {
-        let body = Body_ { captured: Some(Vec::new()), result: Some(result.clone()), outcome: Outcome::Returned, ..Body_::default() };
+        let types = self.body.types.clone();
+        let body = Body_ { captured: Some(Vec::new()), result: Some(result.clone()), outcome: Outcome::Returned, types, ..Body_::default() };
         self.outer.push(std::mem::replace(&mut self.body, body));
     }
 
@@ -195,7 +196,7 @@ impl<'a> Writer<'a> {
             head.push(format!("{} %a{i}", self.known(ty, span)?));
             values.push(Val::new(ty.clone(), format!("%a{i}")));
         }
-        let value = self.passing(span, |w| w.call_ready(id, &values, span))?;
+        let value = self.passing(span, |w| w.call_ready(id, &Known::new(), &values, span))?;
         self.give_back(value, span)?;
         self.leave_closure(&name, result, &head, span)?;
         self.closure_object(&name, ty, Vec::new(), &format!("function {}", info.decl.name.text), span)?;
@@ -203,7 +204,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Runs code whose errors leave the function.
-    fn passing(&mut self, span: Span, work: impl FnOnce(&mut Self) -> Made) -> Made {
+    pub(super) fn passing(&mut self, span: Span, work: impl FnOnce(&mut Self) -> Made) -> Made {
         let (label, place, done) = (self.fresh("caught"), self.place("ptr"), self.fresh("done"));
         self.body.handlers.push(Handler { label: label.clone(), place: place.clone(), held: self.body.held.len() });
         let value = work(self);

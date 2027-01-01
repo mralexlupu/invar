@@ -1,7 +1,7 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, text, `data`, enums, optionals, errors, lists, maps, sets, closures, constants, functions, conditions,
-//! loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
+//! It covers numbers, dates, text, `data`, enums, traits, optionals, errors, lists, maps, sets, closures, constants, functions,
+//! conditions, loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
 //! Variables are places on the stack; LLVM turns them into registers. Every text or object that an expression gives
@@ -12,16 +12,23 @@
 //! - Collections, tuples and functions are objects too. What an element of a collection is, a `Type` tells the runtime.
 //! - A variable that a closure uses is not on the stack but in an object, a box, which both hold. Constants are copied.
 //! - `T?` is a pointer that can be null, or else a pair: whether there is a value, and the value.
+//! - A value whose type is a trait is an object that holds the value itself. Its kind tells the type, and so which function to
+//!   call.
+//! - A generic function is written once for all types that it is used with.
 //! - A function that can fail returns a pair: the error, which is null if all went well, and the result.
 
 mod collections;
 mod functions;
+mod json;
+mod numbers;
+mod traits;
 
 use crate::ast::*;
+use crate::decimal::Decimal;
 use crate::check::{Global, ParamInfo, Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
 use crate::sources::Sources;
-use crate::types::Ty;
+use crate::types::{Known, Ty, fill_errors};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -29,6 +36,9 @@ type Made<T = Val> = Result<T, Diag>;
 
 /// Where `invar_print` puts the reason, and `invar_fail` the error.
 const REASON: char = '\u{1}';
+
+/// How many versions of generic functions one program can have.
+const MAX_INSTANCES: usize = 10_000;
 
 const RUNTIME: &str = "\
 @invar_stack_end = external global i64
@@ -38,7 +48,7 @@ declare void @invar_print(ptr, ptr)
 declare void @invar_keep(ptr)
 declare void @invar_drop(ptr)
 declare void @invar_fail(ptr, ptr) noreturn cold
-declare void @invar_crash_numbers(ptr, i64, i64) noreturn cold
+declare void @invar_crash_numbers(ptr, i64, i64, i64) noreturn cold
 declare ptr @invar_make_object(ptr)
 declare ptr @invar_unique_object(ptr)
 declare ptr @invar_make_list(ptr, i64)
@@ -79,6 +89,53 @@ declare i64 @invar_mix(i64, i64)
 declare i64 @invar_hash_text(ptr)
 declare i64 @invar_hash_object(ptr)
 declare i32 @invar_compare_float(double, double)
+declare zeroext i1 @invar_decimal_add(ptr, ptr, ptr)
+declare zeroext i1 @invar_decimal_subtract(ptr, ptr, ptr)
+declare zeroext i1 @invar_decimal_multiply(ptr, ptr, ptr)
+declare zeroext i1 @invar_decimal_negate(ptr, ptr)
+declare zeroext i1 @invar_decimal_round(ptr, i64, ptr)
+declare zeroext i1 @invar_decimal_divide(ptr, ptr, i64, ptr)
+declare zeroext i1 @invar_decimal_percent(ptr, i64, ptr)
+declare zeroext i1 @invar_decimal_to_text(ptr, i64, ptr)
+declare zeroext i1 @invar_decimal_parse(ptr, ptr)
+declare ptr @invar_show_decimal(ptr)
+declare i32 @invar_compare_decimal(ptr, ptr)
+declare zeroext i1 @invar_make_date(i64, i64, i64, ptr)
+declare i64 @invar_today()
+declare i64 @invar_date_part(i64, i32)
+declare zeroext i1 @invar_plus_days(i64, i64, ptr)
+declare zeroext i1 @invar_date_parse(ptr, ptr)
+declare ptr @invar_show_date(i64)
+declare ptr @invar_json_start()
+declare ptr @invar_json_finish(ptr)
+declare void @invar_json_add(ptr, ptr)
+declare void @invar_json_quote(ptr, ptr)
+declare zeroext i1 @invar_json_float(ptr, double)
+declare void @invar_json_decimal(ptr, ptr)
+declare void @invar_json_date(ptr, i64)
+declare void @invar_json_char(ptr, i32)
+declare zeroext i1 @invar_json_list(ptr, ptr, ptr)
+declare zeroext i1 @invar_json_set(ptr, ptr, ptr)
+declare zeroext i1 @invar_json_map(ptr, ptr, ptr, ptr, i1 zeroext)
+declare ptr @invar_json_parse(ptr, ptr)
+declare void @invar_json_free(ptr)
+declare zeroext i1 @invar_json_is_null(ptr)
+declare ptr @invar_json_read_whole(ptr, i64, i64, ptr, ptr)
+declare ptr @invar_json_read_float(ptr, ptr)
+declare ptr @invar_json_read_bool(ptr, ptr)
+declare ptr @invar_json_read_decimal(ptr, ptr)
+declare ptr @invar_json_read_date(ptr, ptr)
+declare ptr @invar_json_read_text(ptr, ptr)
+declare ptr @invar_json_read_char(ptr, ptr)
+declare ptr @invar_json_read_list(ptr, ptr, ptr, ptr)
+declare ptr @invar_json_read_set(ptr, ptr, ptr, ptr)
+declare ptr @invar_json_read_map(ptr, ptr, ptr, ptr, i1 zeroext, ptr)
+declare ptr @invar_json_part(ptr, i64, i64)
+declare zeroext i1 @invar_json_is_object(ptr)
+declare ptr @invar_json_field(ptr, ptr)
+declare ptr @invar_json_wrong(ptr, ptr)
+declare ptr @invar_json_inside(ptr, ptr)
+declare i64 @invar_json_variant(ptr, ptr, ptr, ptr, i64, ptr, ptr)
 declare void @invar_drop_object(ptr)
 declare ptr @invar_show_object(ptr)
 declare zeroext i1 @invar_same_object(ptr, ptr)
@@ -205,6 +262,8 @@ struct Body_<'a> {
     captured: Option<Vec<functions::Capture>>,
     result: Option<Ty>,
     outcome: Outcome,
+    /// What the type parameters of a generic function stand for.
+    types: Known,
     /// The code so far has left, so what follows cannot run and is not written.
     ended: bool,
     /// Labels that something jumps to.
@@ -212,7 +271,8 @@ struct Body_<'a> {
 }
 
 enum Job {
-    Function(usize),
+    /// A function, its name in the code, and what its type parameters stand for.
+    Function(usize, String, Known),
     Constant(usize),
     /// A computed property: its place among the attached members.
     Computed(usize, usize),
@@ -224,8 +284,20 @@ enum Job {
     Shape(Ty, String),
     /// A closure object for a declared function.
     Wrapper(usize),
+    /// The kind of a value of a trait that holds a value of this type.
+    Wrapped(Ty, String),
+    /// What writes and reads values of a type as JSON.
+    Write(Ty, String),
+    Read(Ty, String),
     /// The kind of a box or closure: what it holds, and the text of a closure.
     Holder(String, Vec<Ty>, Option<String>),
+}
+
+/// What a function takes and gives, without type parameters.
+struct Signed {
+    params: Vec<Ty>,
+    result: Ty,
+    fails: Vec<Ty>,
 }
 
 /// What a call can give a value for.
@@ -251,8 +323,18 @@ struct Writer<'a> {
     headers: HashMap<(usize, usize), &'a [Param]>,
     /// The type of each constant that was asked for.
     constants: HashMap<usize, Ty>,
+    /// The number of each generic function with each set of types.
+    instances: HashMap<(usize, Vec<Ty>), usize>,
+    /// The types whose values became values of a trait.
+    wrapped: Vec<Ty>,
+    /// The functions of traits that are called, and for how many wrapped types each was written. `None` is what shows a value.
+    promises: Vec<(Option<&'a Function>, usize)>,
+    /// The code of each of them, by its number. It is written again if there are more types later.
+    dispatchers: HashMap<usize, String>,
     /// The number of each type in the names of its `Type` and its kind.
     numbers: HashMap<Ty, usize>,
+    /// What the type parameters of a function that is called stand for. Its defaults can mention them.
+    defaults: Known,
     /// Names that are being declared can change.
     variable: bool,
     body: Body_<'a>,
@@ -287,7 +369,12 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         wanted: HashSet::new(),
         headers: HashMap::new(),
         constants: HashMap::new(),
+        instances: HashMap::new(),
+        wrapped: Vec::new(),
+        promises: Vec::new(),
+        dispatchers: HashMap::new(),
         numbers: HashMap::new(),
+        defaults: Known::new(),
         variable: false,
         body: Body_::default(),
         outer: Vec::new(),
@@ -311,9 +398,12 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
     }
     writer.give_back(Val::void(), Span::default())?;
     writer.finish("void @invar_program()");
-    while let Some(job) = writer.jobs.pop() {
+    while let Some(job) = writer.next_job()? {
         match job {
-            Job::Function(id) => writer.function(id)?,
+            Job::Function(id, name, types) => writer.function(id, &name, types)?,
+            Job::Wrapped(ty, name) => writer.write_kind(&name, std::slice::from_ref(&ty), &[String::new()], "", -1)?,
+            Job::Write(ty, name) => writer.json_writer(&ty, &name)?,
+            Job::Read(ty, name) => writer.json_reader(&ty, &name)?,
             Job::Constant(id) => writer.constant(id)?,
             Job::Computed(attached, i) => writer.computed(attached, i)?,
             Job::Kind(id, variant) => writer.kind(id, variant)?,
@@ -324,14 +414,26 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         }
     }
     Ok(format!(
-        "{RUNTIME}{}{}\ndefine i32 @main() {{\n  %code = call i32 @invar_start(ptr @invar_program)\n  ret i32 %code\n}}\n\
+        "{RUNTIME}{}{}{}\ndefine i32 @main() {{\n  %code = call i32 @invar_start(ptr @invar_program)\n  ret i32 %code\n}}\n\
         attributes #0 = {{ \"disable-tail-calls\"=\"true\" }}\n",
-        writer.globals, writer.functions
+        writer.globals, writer.functions, writer.dispatchers.into_values().collect::<String>()
     ))
 }
 
 impl<'a> Writer<'a> {
     // ------------------------------------------------------------ Types
+
+    /// What the checker noted about a place in the source. In a generic function, type parameters become real types.
+    fn note(&self, at: Span) -> Option<Ty> {
+        self.program.notes.get(&at).map(|ty| ty.fill(&self.body.types))
+    }
+    fn value_type(&self, at: Span) -> Option<Ty> {
+        self.program.values.get(&at).map(|ty| ty.fill(&self.body.types))
+    }
+
+    fn is_trait(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(id) if matches!(self.program.types[*id].kind, TypeKindInfo::Trait(_)))
+    }
 
     /// The type that a `distinct` type is made of, which looks the same.
     fn bare(&self, ty: &Ty) -> Ty {
@@ -351,6 +453,8 @@ impl<'a> Writer<'a> {
                 "32" => "i32",
                 _ => "i64",
             },
+            Ty::Date => "i64",
+            Ty::Decimal => numbers::DECIMAL,
             Ty::Float => "double",
             Ty::Bool => "i1",
             Ty::Char => "i32",
@@ -380,7 +484,7 @@ impl<'a> Writer<'a> {
                 "ptr"
             }
             Ty::Named(id) => match self.program.types[id] {
-                crate::check::TypeInfo { kind: TypeKindInfo::Data(_) | TypeKindInfo::Enum(_), foreign: None, .. } => "ptr",
+                crate::check::TypeInfo { kind: TypeKindInfo::Data(_) | TypeKindInfo::Enum(_) | TypeKindInfo::Trait(_), foreign: None, .. } => "ptr",
                 _ => return None,
             },
             Ty::Optional(inner) => match self.machine_type(&inner)?.as_str() {
@@ -600,7 +704,20 @@ impl<'a> Writer<'a> {
         let ty = self.known(to, span)?;
         match (&value.ty, to) {
             (Ty::None, Ty::Optional(_)) => self.none(to, span),
-            (Ty::Optional(_), Ty::Optional(_)) => refuse(span, "this conversion"),
+            (Ty::Optional(_), Ty::Optional(inner)) => {
+                let none = self.none(to, span)?;
+                let place = self.spill(&none, span)?;
+                let (some, done) = (self.fresh("some"), self.fresh("done"));
+                let present = self.is_present(&value, span)?;
+                self.split(&present, &some, &done);
+                self.label_after_jump(&some);
+                let value = self.unwrap(&value, span)?;
+                let value = self.convert(value, inner, span)?;
+                let value = self.convert(value, to, span)?;
+                self.line(format!("store {ty} {}, ptr {place}", value.code));
+                self.label(&done);
+                Ok(Val::new(to.clone(), self.value(format!("load {ty}, ptr {place}"))))
+            }
             (_, Ty::Optional(inner)) => {
                 let value = self.convert(value, inner, span)?;
                 if ty == "ptr" {
@@ -609,6 +726,7 @@ impl<'a> Writer<'a> {
                 let inner = self.known(inner, span)?;
                 Ok(Val::new(to.clone(), self.value(format!("insertvalue {ty} {{ i1 true, {inner} undef }}, {inner} {}, 1", value.code))))
             }
+            _ if self.is_trait(to) => self.wrap(value, to, span),
             (Ty::Tuple(from), Ty::Tuple(wanted)) => {
                 let mut parts = Vec::new();
                 for (i, wanted) in wanted.iter().enumerate() {
@@ -731,11 +849,15 @@ impl<'a> Writer<'a> {
 
     /// As `crash_if`, for a message with numbers where it has `\u{1}` and `\u{2}`.
     fn crash_with(&mut self, condition: &str, span: Span, message: &str, a: &str, b: &str) {
+        self.crash_with_three(condition, span, message, [a, b, "0"]);
+    }
+
+    fn crash_with_three(&mut self, condition: &str, span: Span, message: &str, [a, b, c]: [&str; 3]) {
         let (bad, good) = (self.fresh("bad"), self.fresh("good"));
         let message = self.message(span, message);
         self.split(condition, &bad, &good);
         self.label_after_jump(&bad);
-        self.line(format!("call void @invar_crash_numbers(ptr {message}, i64 {a}, i64 {b})"));
+        self.line(format!("call void @invar_crash_numbers(ptr {message}, i64 {a}, i64 {b}, i64 {c})"));
         self.end_with("unreachable");
         self.label_after_jump(&good);
     }
@@ -843,22 +965,24 @@ impl<'a> Writer<'a> {
 
     // ------------------------------------------------------------ Functions and constants
 
-    fn function(&mut self, id: usize) -> Made<()> {
+    fn function(&mut self, id: usize, name: &str, types: Known) -> Made<()> {
         let info = &self.program.functions[id];
-        let (Some(signature), Some(body)) = (&info.signature, &info.decl.body) else { return refuse(info.decl.name.span, "this function") };
         let at = info.decl.name.span;
-        self.body.result = Some(signature.result.clone());
-        self.body.outcome = if signature.fails.is_empty() { Outcome::Never } else { Outcome::Returned };
+        let (Some(signature), Some(body)) = (self.signature(id, &types), &info.decl.body) else { return refuse(at, "this function") };
+        let (fails, result) = (!signature.fails.is_empty(), signature.result);
+        self.body.types = types;
+        self.body.result = Some(result.clone());
+        self.body.outcome = if fails { Outcome::Returned } else { Outcome::Never };
         let mut head = Vec::new();
         if let Some(ty) = &info.owner {
             head.push(self.take_self(ty, at)?);
         }
-        for (i, (param, written)) in signature.params.iter().zip(&info.decl.params).enumerate() {
-            let value = Val::new(param.ty.clone(), format!("%a{i}"));
-            head.push(format!("{} {}", self.known(&param.ty, written.ty.span)?, value.code));
-            self.bind(&param.name, &value, written.ty.span)?;
+        for (i, (ty, written)) in signature.params.iter().zip(&info.decl.params).enumerate() {
+            let value = Val::new(ty.clone(), format!("%a{i}"));
+            head.push(format!("{} {}", self.known(ty, written.ty.span)?, value.code));
+            self.bind(&written.name.text, &value, written.ty.span)?;
         }
-        let result = self.result_type(&signature.result, !signature.fails.is_empty(), at)?;
+        let written = self.result_type(&result, fails, at)?;
         match body {
             Body::Expr(value) => {
                 let span = value.span;
@@ -867,12 +991,12 @@ impl<'a> Writer<'a> {
             }
             Body::Block(block) => {
                 self.block(block, false)?;
-                if matches!(signature.result, Ty::Void | Ty::Never) {
+                if matches!(result, Ty::Void | Ty::Never) {
                     self.give_back(Val::void(), at)?;
                 }
             }
         }
-        self.finish(&format!("{result} @f{id}({})", head.join(", ")));
+        self.finish(&format!("{written} {name}({})", head.join(", ")));
         Ok(())
     }
 
@@ -1047,7 +1171,8 @@ impl<'a> Writer<'a> {
             }
             StmtKind::Declare { ty, names, value, constant } => {
                 let [name] = names.as_slice() else { return refuse(stmt.span, "this declaration") };
-                let declared = ty.as_ref().and_then(|ty| self.program.notes.get(&ty.span));
+                let declared = ty.as_ref().and_then(|ty| self.note(ty.span));
+                let declared = declared.as_ref();
                 let value = match (value, declared) {
                     (Some(value), None) => self.expr(value)?,
                     (Some(value), Some(ty)) => {
@@ -1061,6 +1186,7 @@ impl<'a> Writer<'a> {
                         let code = match ty {
                             Ty::Str => self.text(""),
                             Ty::Float => float(0.0),
+                            Ty::Decimal => "zeroinitializer".into(),
                             _ => "0".into(),
                         };
                         Val::new(ty.clone(), code)
@@ -1179,9 +1305,10 @@ impl<'a> Writer<'a> {
         let span = expr.span;
         let value = match &expr.kind {
             ExprKind::Int(text) => self.number(text, false, span)?,
-            ExprKind::Float(text) => match self.program.notes.get(&span) {
-                Some(Ty::Float) => Val::new(Ty::Float, float(text.parse().unwrap_or(f64::INFINITY))),
-                _ => return refuse(span, "a `Decimal`"),
+            ExprKind::Float(text) => match (self.note(span), Decimal::parse(text)) {
+                (Some(Ty::Float), _) => Val::new(Ty::Float, float(text.parse().unwrap_or(f64::INFINITY))),
+                (Some(Ty::Decimal), Some(n)) => numbers::decimal(n),
+                _ => return refuse(span, "this number"),
             },
             ExprKind::Char(c) => Val::new(Ty::Char, (*c as u32).to_string()),
             ExprKind::Bool(b) => Val::new(Ty::Bool, b.to_string()),
@@ -1198,7 +1325,7 @@ impl<'a> Writer<'a> {
                     _ => return refuse(span, &format!("`{name}` as a value")),
                 };
                 // It was checked against `none` before.
-                match self.program.values.get(&span) {
+                match self.value_type(span) {
                     Some(ty) if !ty.is_optional() => self.unwrap(&value, span)?,
                     _ => value,
                 }
@@ -1214,6 +1341,7 @@ impl<'a> Writer<'a> {
                 let value = self.expr(value)?;
                 match value.ty {
                     Ty::Float => Val::new(Ty::Float, self.value(format!("fneg double {}", value.code))),
+                    Ty::Decimal => self.decimal_call("negate", &[&value], &[], span)?,
                     _ => self.arithmetic(BinaryOp::Sub, &Val::new(value.ty.clone(), "0"), &value, span)?,
                 }
             }
@@ -1291,7 +1419,8 @@ impl<'a> Writer<'a> {
             ExprKind::List(items) => self.list(items, span)?,
             ExprKind::Map(entries) => self.map(entries, span)?,
             ExprKind::Tuple(parts) => {
-                let Some(ty @ Ty::Tuple(types)) = self.program.values.get(&span).map(Ty::present) else { return refuse(span, "this tuple") };
+                let ty = self.value_type(span).map(|ty| ty.present().clone());
+                let Some(ty @ Ty::Tuple(types)) = &ty else { return refuse(span, "this tuple") };
                 let pairs: Vec<_> = parts.iter().zip(types.iter().cloned().map(Some)).collect();
                 match self.all(&pairs)? {
                     Some(values) => self.tuple(ty.clone(), &values, span)?,
@@ -1350,7 +1479,7 @@ impl<'a> Writer<'a> {
 
     fn number(&mut self, text: &str, negative: bool, span: Span) -> Made {
         let sign = if negative { "-" } else { "" };
-        match self.program.notes.get(&span).map(Ty::present) {
+        match self.note(span).as_ref().map(Ty::present) {
             Some(Ty::Float) => match text.parse::<f64>() {
                 Ok(n) => Ok(Val::new(Ty::Float, float(if negative { -n } else { n }))),
                 Err(_) => refuse(span, "this number"),
@@ -1359,7 +1488,11 @@ impl<'a> Writer<'a> {
                 Ok(n) => Ok(Val::new(ty.clone(), format!("{sign}{n}"))),
                 Err(_) => refuse(span, "this number"),
             },
-            _ => refuse(span, "a `Decimal`"),
+            Some(Ty::Decimal) => match text.parse::<i128>() {
+                Ok(n) => Ok(numbers::decimal(Decimal::whole(if negative { -n } else { n }))),
+                Err(_) => refuse(span, "this number"),
+            },
+            _ => refuse(span, "this number"),
         }
     }
 
@@ -1413,6 +1546,7 @@ impl<'a> Writer<'a> {
                 return Ok(Val::new(Ty::Str, text));
             }
             Ty::Range => return Ok(Val::new(Ty::Str, self.text("a range"))),
+            _ if !quoted && self.is_trait(&value.ty) => return self.show_wrapped(value, span),
             Ty::Named(_) | Ty::Errors(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } => {
                 self.known(&value.ty, span)?;
                 let text = self.value(format!("call ptr @invar_show_object(ptr {})", value.code));
@@ -1444,6 +1578,11 @@ impl<'a> Writer<'a> {
                 format!("call ptr @invar_show_{}(i64 {wide})", if signed { "int" } else { "unsigned" })
             }
             Ty::Float => format!("call ptr @invar_show_float(double {})", value.code),
+            Ty::Date => format!("call ptr @invar_show_date(i64 {})", value.code),
+            Ty::Decimal => {
+                let place = self.spill(&value, span)?;
+                format!("call ptr @invar_show_decimal(ptr {place})")
+            }
             Ty::Bool => format!("call ptr @invar_show_bool(i1 zeroext {})", value.code),
             Ty::Char => format!("call ptr @invar_{}_char(i32 {})", if quoted { "quote" } else { "show" }, value.code),
             _ => return refuse(span, "a value of this type"),
@@ -1467,11 +1606,13 @@ impl<'a> Writer<'a> {
             }
             Ty::Float => self.value(format!("fcmp oeq double {}, {}", a.code, b.code)),
             Ty::Func { .. } => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
-            Ty::Range => {
+            _ if self.is_trait(&ty) => self.value(format!("icmp eq ptr {}, {}", a.code, b.code)),
+            Ty::Range | Ty::Decimal => {
+                let part_type = if ty == Ty::Range { "i128" } else { "i64" };
                 let mut same = "true".to_string();
                 for i in 0..3 {
                     let (a, b) = (self.value(format!("extractvalue {written} {}, {i}", a.code)), self.value(format!("extractvalue {written} {}, {i}", b.code)));
-                    let part = self.value(format!("icmp eq i128 {a}, {b}"));
+                    let part = self.value(format!("icmp eq {part_type} {a}, {b}"));
                     same = self.value(format!("and i1 {same}, {part}"));
                 }
                 same
@@ -1516,7 +1657,12 @@ impl<'a> Writer<'a> {
                 let order = self.value(format!("call i32 @invar_compare(ptr {}, ptr {})", a.code, b.code));
                 format!("icmp s{word} i32 {order}, 0")
             }
-            Ty::Int | Ty::Sized(_) if is_signed(&a.ty) => format!("icmp s{word} {ty} {}, {}", a.code, b.code),
+            Ty::Decimal => {
+                let (a, b) = (self.spill(a, span)?, self.spill(b, span)?);
+                let order = self.value(format!("call i32 @invar_compare_decimal(ptr {a}, ptr {b})"));
+                format!("icmp s{word} i32 {order}, 0")
+            }
+            Ty::Int | Ty::Date | Ty::Sized(_) if is_signed(&a.ty) => format!("icmp s{word} {ty} {}, {}", a.code, b.code),
             Ty::Sized(_) | Ty::Char => format!("icmp u{word} {ty} {}, {}", a.code, b.code),
             _ => return refuse(span, "this comparison"),
         };
@@ -1534,6 +1680,9 @@ impl<'a> Writer<'a> {
             (Ty::Set(_), Add) => return Ok(Val::new(a.ty.clone(), self.value(format!("call ptr @invar_set_union(ptr {}, ptr {})", a.code, b.code)))),
             (Ty::Set(_), Sub) => return Ok(Val::new(a.ty.clone(), self.value(format!("call ptr @invar_set_filter(ptr {}, ptr {}, i1 zeroext false)", a.code, b.code)))),
             _ => {}
+        }
+        if a.ty == Ty::Decimal || b.ty == Ty::Decimal {
+            return self.decimal_arithmetic(op, a, b, span);
         }
         let (ty, x, y) = (self.known(&a.ty, span)?, &a.code, &b.code);
         if a.ty == Ty::Float {
@@ -1598,7 +1747,7 @@ impl<'a> Writer<'a> {
     /// `if`, `match`, `??` and `catch`. Without `wanted`, the values of the branches are dropped.
     fn branches(&mut self, expr: &'a Expr, wanted: bool) -> Made {
         let span = expr.span;
-        let ty = self.program.values.get(&span).cloned().unwrap_or(Ty::Void);
+        let ty = self.value_type(span).unwrap_or(Ty::Void);
         let wanted = wanted && !matches!(ty, Ty::Void | Ty::Never);
         let value = match ty {
             _ if !wanted => None,
@@ -1664,7 +1813,7 @@ impl<'a> Writer<'a> {
                 self.end_branch(value, &join, at)?;
                 self.label_after_jump(&caught);
                 let found = self.value(format!("load ptr, ptr {place}"));
-                let ty = self.program.values.get(&error.span).cloned().unwrap_or(Ty::Unknown);
+                let ty = self.value_type(error.span).unwrap_or(Ty::Unknown);
                 let made = self.scoped(|w| {
                     w.bind(&error.text, &Val::new(ty, found), error.span)?;
                     w.block(body, wanted)
@@ -1764,7 +1913,7 @@ impl<'a> Writer<'a> {
             PatternKind::Any => {}
             PatternKind::Name(name) => {
                 // After a case for `none`, the name has a value.
-                let value = match self.program.values.get(&span) {
+                let value = match self.value_type(span) {
                     Some(ty) if !ty.is_optional() => self.unwrap(value, span)?,
                     _ => value.clone(),
                 };
@@ -1777,13 +1926,13 @@ impl<'a> Writer<'a> {
                 tests.push((if *inclusive { BinaryOp::LessEqual } else { BinaryOp::Less }, &**end));
             }
             PatternKind::Typed { ty, name } => {
-                let Some(wanted) = self.program.notes.get(&ty.span) else { return refuse(span, "this pattern") };
-                self.has_type(value, wanted, next, held, span)?;
+                let Some(wanted) = self.note(ty.span) else { return refuse(span, "this pattern") };
+                self.has_type(value, &wanted, next, held, span)?;
                 self.keep(value);
                 self.bind(&name.text, &Val::new(wanted.clone(), value.code.clone()), span)?;
             }
             PatternKind::Data { ty, fields } => {
-                let Some(wanted @ Ty::Named(id)) = self.program.notes.get(&ty.span) else { return refuse(span, "this pattern") };
+                let Some(wanted @ Ty::Named(id)) = &self.note(ty.span) else { return refuse(span, "this pattern") };
                 self.has_type(value, wanted, next, held, span)?;
                 self.field_patterns(&self.field_types(*id, 0), fields, value, next, held)?;
             }
@@ -1829,6 +1978,9 @@ impl<'a> Writer<'a> {
     /// Jumps to `next` if an error has another type than this one. Other values always have the type they should have.
     fn has_type(&mut self, value: &Val, wanted: &Ty, next: &str, held: usize, span: Span) -> Made<()> {
         let (Ty::Errors(_), Ty::Named(id)) = (&value.ty, wanted) else { return Ok(()) };
+        if self.is_trait(wanted) {
+            return refuse(span, "this pattern");
+        }
         self.known(wanted, span)?;
         let kind = self.kind_of(value);
         let place = self.value(format!("getelementptr {{ ptr, ptr, ptr, ptr, ptr, i64, i64 }}, ptr {kind}, i64 0, i32 6"));
@@ -1875,7 +2027,9 @@ impl<'a> Writer<'a> {
             };
             let owner = owner.map(|(ty, place)| Local { name: "self".into(), ty, place, shared: None });
             let locals = std::mem::replace(&mut self.body.locals, owner.into_iter().collect());
+            let types = std::mem::replace(&mut self.body.types, self.defaults.clone());
             let value = self.expr(default);
+            self.body.types = types;
             self.body.locals = locals;
             let value = value?;
             let value = match &slot.ty {
@@ -1912,7 +2066,7 @@ impl<'a> Writer<'a> {
 
     /// `.Circle(2.0)`, whose type the checker noted at `at`.
     fn variant(&mut self, at: Span, name: &Name, args: &'a [Arg]) -> Made {
-        if let Some(Ty::Named(id)) = self.program.notes.get(&at).map(Ty::present)
+        if let Some(Ty::Named(id)) = self.note(at).as_ref().map(Ty::present)
             && let TypeKindInfo::Enum(all) = &self.program.types[*id].kind
             && let Some(variant) = all.iter().position(|(n, _)| *n == name.text)
         {
@@ -1979,6 +2133,9 @@ impl<'a> Writer<'a> {
             let this = self.this(span)?;
             return self.call_attached(this, name, function.span, args, span);
         }
+        if name == "Date" {
+            return self.make_date(args, span);
+        }
         if name != "print" {
             if self.program.values.contains_key(&function.span) {
                 let function = self.expr(function)?;
@@ -2002,46 +2159,74 @@ impl<'a> Writer<'a> {
         self.crash_if(&deep, span, "functions call each other too deeply; is there an end to it?");
     }
 
+    /// What a function takes and gives when its type parameters stand for these types.
+    fn signature(&self, id: usize, types: &Known) -> Option<Signed> {
+        let signature = self.program.functions[id].signature.as_ref()?;
+        Some(Signed {
+            params: signature.params.iter().map(|p| p.ty.fill(types)).collect(),
+            result: signature.result.fill(types),
+            fails: fill_errors(&signature.fails, types),
+        })
+    }
+
     /// Calls a function, which takes over the references of `this` and the arguments.
     fn call_declared(&mut self, id: usize, this: Option<Val>, args: &'a [Arg], span: Span) -> Made {
         let info = &self.program.functions[id];
-        let Some(signature) = &info.signature else { return refuse(span, "this function") };
+        let Some(written) = &info.signature else { return refuse(span, "this function") };
         if info.foreign.is_some() {
             return refuse(span, "a call to C");
         }
         if info.action.is_some() {
             return refuse(span, "an action");
         }
-        if !signature.generics.is_empty() {
-            return refuse(span, "a generic function");
+        let mut types = Known::new();
+        for (name, _) in &written.generics {
+            let Some(ty) = self.program.instances.get(&span).and_then(|all| all.get(name)) else { return refuse(span, "this generic function") };
+            types.insert(name.clone(), ty.fill(&self.body.types));
         }
-        let slots: Vec<Slot> = signature.params.iter().zip(&info.decl.params).map(|(p, written)| Slot { name: &p.name, ty: Some(p.ty.clone()), default: written.default.as_ref() }).collect();
-        if let Some(this) = &this {
-            self.hold(this);
-        }
-        let values = self.args(args, &slots, this.as_ref(), span)?;
-        if let Some(this) = &this {
-            self.let_go(this);
-        }
+        let Some(signature) = self.signature(id, &types) else { return refuse(span, "this function") };
+        let values = self.call_args(&info.decl.params, &signature.params, &types, this.as_ref(), args, span)?;
         let Some(values) = values else { return Ok(Val::never()) };
         let values: Vec<Val> = this.into_iter().chain(values).collect();
-        self.call_ready(id, &values, span)
+        self.call_ready(id, &types, &values, span)
+    }
+
+    /// Works out the arguments of a declared function or one of a trait. `types` is what its type parameters stand for.
+    fn call_args(&mut self, params: &'a [Param], wanted: &[Ty], types: &Known, this: Option<&Val>, args: &'a [Arg], span: Span) -> Made<Option<Vec<Val>>> {
+        let slots: Vec<Slot> = params.iter().zip(wanted).map(|(p, ty)| Slot { name: &p.name.text, ty: Some(ty.clone()), default: p.default.as_ref() }).collect();
+        if let Some(this) = this {
+            self.hold(this);
+        }
+        let outer = std::mem::replace(&mut self.defaults, types.clone());
+        let values = self.args(args, &slots, this, span);
+        self.defaults = outer;
+        let values = values?;
+        if let Some(this) = this {
+            self.let_go(this);
+        }
+        Ok(values)
     }
 
     /// Calls a function whose arguments, with `self` first, are worked out. It takes over their references.
-    fn call_ready(&mut self, id: usize, values: &[Val], span: Span) -> Made {
-        let Some(signature) = &self.program.functions[id].signature else { return refuse(span, "this function") };
-        if self.wanted.insert(format!("@f{id}")) {
-            self.jobs.push(Job::Function(id));
+    fn call_ready(&mut self, id: usize, types: &Known, values: &[Val], span: Span) -> Made {
+        let Some(signature) = self.signature(id, types) else { return refuse(span, "this function") };
+        let name = self.function_name(id, types, span)?;
+        if self.wanted.insert(name.clone()) {
+            self.jobs.push(Job::Function(id, name.clone(), types.clone()));
         }
         self.guard_stack(span);
+        self.call_code(&name, &signature, values, span)
+    }
+
+    /// Calls code that takes and gives what a signature says.
+    fn call_code(&mut self, name: &str, signature: &Signed, values: &[Val], span: Span) -> Made {
         let mut list = Vec::new();
         for value in values {
             list.push(format!("{} {}", self.known(&value.ty, span)?, value.code));
         }
         let fails = !signature.fails.is_empty();
         let written = self.result_type(&signature.result, fails, span)?;
-        let call = format!("call {written} @f{id}({})", list.join(", "));
+        let call = format!("call {written} {name}({})", list.join(", "));
         if fails {
             let both = self.value(call);
             return self.outcome_of(&both, &written, &signature.result, true, span);
@@ -2058,15 +2243,42 @@ impl<'a> Writer<'a> {
         Ok(Val::void())
     }
 
+    fn function_name(&mut self, id: usize, types: &Known, span: Span) -> Made<String> {
+        if types.is_empty() {
+            return Ok(format!("@f{id}"));
+        }
+        let mut names: Vec<_> = types.keys().collect();
+        names.sort();
+        let key = (id, names.into_iter().map(|name| types[name].clone()).collect());
+        let next = self.instances.len();
+        if next > MAX_INSTANCES {
+            // Each call could use the function with a larger type than the one before.
+            return refuse(span, "a generic function with this many types");
+        }
+        Ok(format!("@f{id}.{}", *self.instances.entry(key).or_insert(next)))
+    }
+
     /// A call to a function that belongs to the type of `this`.
     fn call_attached(&mut self, this: Val, name: &str, at: Span, args: &'a [Arg], span: Span) -> Made {
-        let Some(Target::Attached(ty)) = self.program.targets.get(&at) else { return refuse(at, "a function of a trait") };
-        let program = self.program;
-        let functions = program.attached.iter().filter(|a| a.ty == *ty).flat_map(|a| &a.functions);
-        match functions.copied().find(|id| program.functions[*id].decl.name.text == name) {
+        if this.ty == Ty::Never {
+            return Ok(this);
+        }
+        let ty = match self.program.targets.get(&at) {
+            Some(Target::Attached(ty)) => ty.clone(),
+            Some(Target::Trait(function)) => return self.call_promised(this, function, args, span),
+            _ => return refuse(at, &format!("`{name}`")),
+        };
+        match self.attached_function(&ty, name) {
             Some(id) => self.call_declared(id, Some(this), args, span),
             None => refuse(at, &format!("`{name}`")),
         }
+    }
+
+    /// The function with this name that belongs to a type.
+    fn attached_function(&self, ty: &Ty, name: &str) -> Option<usize> {
+        let program = self.program;
+        let functions = program.attached.iter().filter(|a| a.ty == *ty).flat_map(|a| &a.functions);
+        functions.copied().find(|id| program.functions[*id].decl.name.text == name)
     }
 
     /// A field or computed property of a value, which is dropped.
@@ -2121,6 +2333,8 @@ impl<'a> Writer<'a> {
         let ty = match first.as_str() {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
+            "Decimal" => Ty::Decimal,
+            "Date" => Ty::Date,
             _ => match crate::types::SIZED.iter().find(|(n, ..)| n == first) {
                 Some((sized, ..)) => Ty::Sized(sized),
                 // The checker has found it in `self`, which `values` tells. Otherwise it is a module or another type.
@@ -2130,6 +2344,7 @@ impl<'a> Writer<'a> {
                     let kind = self.shape_name(&ty);
                     return Ok(Some(Val::new(ty, self.value(format!("call ptr @invar_args(ptr {kind})")))));
                 }
+                None if first == "json" => return self.json(name, args, span).map(Some),
                 None if first == "fs" => return self.files(name, args, span).map(Some),
                 None => return refuse(span, &format!("`{first}.{}`", name.text)),
             },
@@ -2140,6 +2355,16 @@ impl<'a> Writer<'a> {
         let low = ty.range().map_or(0, |(low, _)| low);
         let high = ty.range().map_or(0, |(_, high)| high);
         Ok(Some(match (name.text.as_str(), args) {
+            ("today", Some(_)) if ty == Ty::Date => Val::new(ty, self.value("call i64 @invar_today()")),
+            ("parse", Some(args)) if matches!(ty, Ty::Date | Ty::Decimal) => {
+                let Some(values) = self.args(args, &slot(Ty::Str), None, span)? else { return Ok(Some(Val::never())) };
+                let inner = self.known(&ty, span)?;
+                let out = self.place(&inner);
+                let what = if ty == Ty::Date { "date" } else { "decimal" };
+                let fits = self.value(format!("call zeroext i1 @invar_{what}_parse(ptr {}, ptr {out})", values[0].code));
+                self.drop_value(&values[0]);
+                self.value_if(&fits, &ty, span, |_| Ok(out))?
+            }
             ("min", None) => Val::new(ty, low.to_string()),
             ("max", None) => Val::new(ty, high.to_string()),
             ("parse", Some(args)) => {
@@ -2231,6 +2456,8 @@ impl<'a> Writer<'a> {
             Ty::Map(..) => "Map",
             Ty::Set(_) => "Set",
             Ty::Range => "Range",
+            Ty::Decimal => "Decimal",
+            Ty::Date => "Day",
             _ => "",
         };
         let declared = library(group, &name.text).filter(|_| !self.program.targets.contains_key(&name.span));
@@ -2244,7 +2471,7 @@ impl<'a> Writer<'a> {
         let result = match name.text.as_str() {
             // These say themselves what they give.
             _ if !matches!(group, "Text" | "Whole") => Ty::Unknown,
-            "split" | "split_whitespace" | "lines" => Ty::Unknown,
+            "split" | "split_whitespace" | "lines" | "to_decimal" => Ty::Unknown,
             "length" => Ty::Int,
             "is_empty" | "is_blank" | "contains" | "starts_with" | "ends_with" => Ty::Bool,
             "lowercase" | "uppercase" | "trim" | "replace" => Ty::Str,
@@ -2259,6 +2486,9 @@ impl<'a> Writer<'a> {
         let args = self.args(args.unwrap_or(&[]), &slots, None, span)?;
         self.let_go(&value);
         let Some(args) = args else { return Ok(Val::never()) };
+        if matches!(value.ty, Ty::Decimal | Ty::Date) || name.text == "to_decimal" {
+            return self.number_call(&value, &name.text, &args, span);
+        }
         if result == Ty::Unknown {
             return self.collection_call(value, &name.text, args, span);
         }

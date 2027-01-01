@@ -136,6 +136,15 @@ pub struct List {
     row: Row,
 }
 
+impl List {
+    pub(super) fn length(&self) -> usize {
+        self.row.length
+    }
+    pub(super) fn element(&self, i: usize) -> *const u8 {
+        self.row.at(elements(self), i)
+    }
+}
+
 fn elements(list: &List) -> &'static Type {
     first(list.object.kind)
 }
@@ -386,6 +395,23 @@ impl Inside {
             self.hashes.push(hash);
         }
         if self.hashes.len() * 2 > self.places.len() { self.note_all() } else { self.note(self.hashes.len() - 1) }
+    }
+}
+
+/// The entries, by their number.
+impl Map {
+    pub(super) fn length(&self) -> usize {
+        unsafe { inside(self).hashes.len() }
+    }
+    pub(super) fn key(&self, i: usize) -> *const u8 {
+        unsafe { inside(self).keys.at(first(self.object.kind), i) }
+    }
+    pub(super) fn value(&self, i: usize) -> *const u8 {
+        unsafe { inside(self).values.at(second(self.object.kind).expect("this is a map"), i) }
+    }
+    /// Drops a key that did not get into the map.
+    pub(super) unsafe fn drop_key(&self, key: *const u8) {
+        unsafe { first(self.object.kind).drop(key) }
     }
 }
 

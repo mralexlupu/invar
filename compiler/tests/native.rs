@@ -65,6 +65,10 @@ fn samples() {
     prints("hello", &source, "Hello, world!");
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/03_shapes.invar")).unwrap();
     prints("shapes", &source, "12.56636\n12.0");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/04_config.invar")).unwrap();
+    prints("config", &source, "Using defaults: IoError(message: \"cannot read config.json: No such file or directory (os error 2)\")\nlight, 16");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/05_traits.invar")).unwrap();
+    prints("sample_traits", &source, "Dune, 612 pages\n9");
 }
 
 #[test]
@@ -670,6 +674,238 @@ fn a_program_gets_its_arguments() {
 }
 
 #[test]
+fn decimals_and_dates() {
+    prints(
+        "decimals",
+        r#"
+data Line(String name, Int quantity, Decimal price, Int vat = 19) {
+    Decimal net => (price * quantity).round(2)
+    Decimal total => net + net.percent(vat).round(2)
+}
+const Decimal RATE = 1.10
+Line[]! lines = [Line("a", 3, 19.99), Line("b", 1, 0.005), Line("c", 2, -5, 0)]
+for line in lines { print("{line.net} {line.total.to_text(decimals: 2)}") }
+print("{lines.map(l => l.total).sum()} {lines.sort_by(l => l.price).map(l => l.name)} {lines.max_by(l => l.total)?.name}")
+Decimal a = 10
+Int n = 3
+UInt8 u = 2
+Int64 low = Int64.min
+Decimal zero
+print("{a + 0.05} {0.05 - a} {a * n} {u * a} {low.to_decimal()} {UInt64.max.to_decimal() * 10} {-a} {zero} {RATE}")
+a += 0.2
+a *= 1.5
+print("{a} {a == 15.30} {a < 15.31} {a >= 15.3} {-a < 0} {[a: 1][15.3]} {[a, 15.30, 2].to_set()}")
+print("{a.divide(7, decimals: 4)} {a.divide(0.3, decimals: 0)} {a.round(0)} {Decimal.parse("12.50")} {Decimal.parse("1e5")} {n.to_decimal().percent(50)}")
+Decimal? maybe = none
+print("{maybe} {maybe ?? 2.5} {match a { 15.3 => "exact", _ => "other" }} {match a { 0..=10 => "low", _ => "high" }}")
+Date! day = Date(2028, month: 2, day: 28)
+Date! later = day.plus_days(2)
+print("{day} {later} {day.days_until(later)} {later.year} {later.month} {later.day} {day < later} {[later, day].sort_by(d => d)}")
+print("{Date.parse("2027-02-29")} {Date.parse("2027-02-28")} {Date.today() > day.plus_days(-5000)} {[day: "x"][Date(2028, 2, 28)]}")
+"#,
+        "59.97 71.36\n0.01 0.01\n-10 -10.00\n61.37 [\"c\", \"b\", \"a\"] a\n\
+        10.05 -9.95 30 20 -9223372036854775808 184467440737095516150 -10 0 1.1\n\
+        15.3 true true true true 1 [15.3, 2]\n2.1857 51 15 12.5 none 1.5\nnone 2.5 exact high\n\
+        2028-02-28 2028-03-01 2 2028 3 1 true [2028-02-28, 2028-03-01]\nnone 2027-02-28 true x",
+    );
+    stops("decimal_bugs", &[
+        ("Decimal a = 1\nprint(\"{a.divide(0, decimals: 2)}\")", "this divides by zero"),
+        ("Decimal a = 1\nprint(\"{a.round(29)}\")", "a `Decimal` has 0 to 28 decimals, not 29"),
+        ("Decimal a = 1\nInt n = -1\nprint(a.to_text(n))", "a `Decimal` has 0 to 28 decimals, not -1"),
+        ("Decimal a = 100000000000000000000\nprint(\"{a * a}\")", "too many digits"),
+        ("Int y = 2027\nprint(\"{Date(y, 2, 29)}\")", "there is no date 2027-2-29"),
+        ("print(\"{Date(2027, 1, 1).plus_days(99999999)}\")", "outside the years 1 to 9999"),
+    ]);
+}
+
+#[test]
+fn traits() {
+    prints(
+        "traits",
+        r#"
+data Bad(Int n)
+trait Shape {
+    Float area(Float scale = 1)
+    String? label()
+    Int check(Int n) fails Bad
+}
+data Square(Float side): Shape {
+    Float area(Float scale = 99) => side * side * scale
+    String? label() => "square"
+    Int check(Int n) => n
+}
+enum Odd: Shape {
+    Dot
+    Named(String name)
+    Float area(Float scale) => scale
+    String label() => match self { .Dot => "dot", .Named(n) => n }
+    Int check(Int n) fails Bad { fail Bad(n) }
+}
+extend String: Shape {
+    Float area(Float scale) => self.length.to_float() * scale
+    String? label() => none
+    Int check(Int n) fails Bad => if n > 1 { n } else { fail Bad(-n) }
+}
+extend Int[]: Shape {
+    Float area(Float scale) => self.sum().to_float()
+    String? label() => "list"
+    Int check(Int n) fails Bad => n * self.length
+}
+data Holder(Shape inner, Shape? other = none)
+Float total(Shape[] all) => all.map(s => s.area()).fold<Float>(0, (a, b) => a + b)
+Float twice<S: Shape>(S shape) => shape.area() + shape.area(scale: 2)
+Shape[]! all = [Square(2), Odd.Dot, Odd.Named("n"), "text", [1, 2, 3]]
+for s in all { print("{s} {s.area()} {s.area(scale: 0.5)} {s.label() ?? "-"} {s.check(2) catch e { e.n * 100 }}") }
+print("{total(all)} {twice(Square(1))} {twice("ab")} {twice(all[0])} {all}")
+Shape? some = if all.length > 1 { Odd.Dot } else { none }
+Holder! held = Holder("quoted", some)
+print("{held} {held.other?.area()} {held.inner.label()} {Holder(Square(1)).other?.label()}")
+type Label = distinct String
+extend Label: Shape {
+    Float area(Float scale) => scale
+    String? label() => value
+    Int check(Int n) => n
+}
+Shape! tag = Label("tag")
+print("{tag} {[tag]} {tag.label()}")
+Shape current = Square(3)
+current = "now text"
+print("{current}")
+"#,
+        "Square(side: 2.0) 4.0 2.0 square 2\nDot 1.0 0.5 dot 200\nNamed(\"n\") 1.0 0.5 n 200\ntext 4.0 2.0 - 2\n[1, 2, 3] 6.0 6.0 list 6\n\
+        16.0 3.0 6.0 12.0 [Square(side: 2.0), Dot, Named(\"n\"), \"text\", [1, 2, 3]]\n\
+        Holder(inner: \"quoted\", other: Dot) 1.0 none none\ntag [\"tag\"] tag\nnow text",
+    );
+}
+
+#[test]
+fn generic_functions() {
+    prints(
+        "generics",
+        r#"
+data Bad(Int n)
+data Worse(String why)
+data Pair(Int a, String b)
+trait Named { String title() }
+extend Pair: Named { String title() => "{b}{a}" }
+extend Int: Named { String title() => "no. {self}" }
+T? largest<T: Ord>(T[] items) {
+    T best = items.first ?? return none
+    for item in items { if item > best { best = item } }
+    return best
+}
+T[] sorted<T, K: Ord>(T[] items, (T) => K by) => items.sort_by(by)
+(A, B)[] pairs<A, B>(A[] a, B[] b) {
+    (A, B)[] out
+    for (i, x) in a.enumerate() { if var! y = b.get(i) { out += [(x, y)] } }
+    return out
+}
+Map<K, Int> tally<K: Hash>(K[] keys) {
+    Map<K, Int> counts
+    for key in keys { counts[key] = (counts[key] ?? 0) + 1 }
+    return counts
+}
+U[] each<T, U, E>(T[] items, (T) => U fails E work) fails E {
+    U[] out
+    for item in items { out += [try work(item)] }
+    return out
+}
+String titles<T: Named>(T[] items, String between = ", ") => items.map(i => i.title()).join(between)
+T repeat<T>(T value, Int times, (T) => T step) => if times == 0 { value } else { repeat(step(value), times - 1, step) }
+() => T later<T>(T value) {
+    Int calls
+    return () => {
+        calls += 1
+        if calls > 1 { print("again") }
+        return value
+    }
+}
+Int half(Int n) fails Bad => if n % 2 == 0 { n / 2 } else { fail Bad(n) }
+Int strict(Int n) fails Bad | Worse {
+    if n > 9 { fail Worse("{n}") }
+    return try half(n)
+}
+print("{largest([3, 9, 4])} {largest(["b", "c", "a"])} {largest([1.5, 0.5])} {largest([Date(2027, 1, 2), Date(2027, 1, 3)])} {largest<Int>([])}")
+print("{sorted(["ccc", "a", "bb"], s => s.length)} {sorted([1, 2, 3], n => -n)} {pairs([1, 2, 3], ["x", "y"])} {pairs(["k"], [Pair(1, "z")])}")
+print("{tally(["a", "b", "a"])} {tally([1, 1])} {tally([Pair(1, "x"), Pair(1, "x")])}")
+print("{each([1, 2], x => x * 2)} {each([2, 4], half) catch []} {each([2, 3], half) catch e { [e.n] }}")
+print("{each([2, 30], strict) catch e { match e { Bad b => [b.n], Worse w => [w.why.length] } }}")
+print("{titles([1, 2])} {titles([Pair(1, "x"), Pair(2, "y")], between: "+")} {repeat("a", 3, s => "{s}{s}")} {repeat(1, 10, n => n * 2)} {later("v")()} {later([1])()}")
+"#,
+        "9 c 1.5 2027-01-03 none\n[\"a\", \"bb\", \"ccc\"] [3, 2, 1] [(1, \"x\"), (2, \"y\")] [(\"k\", Pair(a: 1, b: \"z\"))]\n\
+        [\"a\": 2, \"b\": 1] [1: 2] [Pair(a: 1, b: \"x\"): 2]\n[2, 4] [1, 2] [3]\n[2]\nno. 1, no. 2 x1+y2 aaaaaaaa 1024 v [1]",
+    );
+}
+
+#[test]
+fn json() {
+    prints(
+        "json",
+        r#"
+type Id2 = distinct Int
+enum Kind { Off, On(Int level, String? note = "n") }
+data Inner(Int[] numbers, Map<String, Bool> flags, Map<Int, String> names)
+data All(String text, Id2 id, Decimal cost, Date? due, Float f, Char c, UInt8 small, (Int, String) pair, Set<Int> set, Kind[] kinds, Inner inner, Int extra = 7)
+All! all = All("q\"\n😀é", Id2(4), 1.50, Date(2027, 1, 2), 2, 'x', 9, (1, "b"), [3, 4], [.Off, .On(3, note: none)], Inner([1], ["a": true], [5: "five"]))
+String! text = json.encode(all)
+print(text)
+All! back = try json.decode(text)
+print("{back == all} {json.encode([1.5, 2])}")
+Map<Int, Int> nothing
+print("{json.encode(nothing)} {(try json.decode<Map<Int, Int>>("\{}")) == nothing} {(try json.decode<Map<Int, Int>>("[[1, 2]]"))}")
+Kind! kind = try json.decode("\{\"On\": \{\"level\": 2}}")
+print("{kind} {try json.decode<Kind>("\"Off\"")}")
+void bad(String text) {
+    All! all = json.decode(text) catch e {
+        print(e.message)
+        return
+    }
+    print("{all}")
+}
+bad("")
+bad("[1]")
+bad("\{}")
+bad("\{\"text\": 1}")
+bad("\{\"text\": \"a\", \"id\": 1.5}")
+bad(text.replace("\"small\":9", "\"small\":900"))
+bad(text.replace("2027-01-02", "2027-13-02"))
+bad(text.replace("\"Off\"", "\"On\""))
+bad(text.replace("\"level\":3", "\"level\":\"3\""))
+bad(text.replace("[1,\"b\"]", "[1]"))
+bad(text.replace("\"a\":true", "\"a\":null"))
+bad(text.replace("[5,\"five\"]", "[5]"))
+bad("[".replace("[", "[[[[[[[[[[").replace("[", "[[[[[[[[[[[[[[[[[[[[[[[[["))
+"#,
+        r#"{"text":"q\"\n😀é","id":4,"cost":"1.5","due":"2027-01-02","f":2.0,"c":"x","small":9,"pair":[1,"b"],"set":[3,4],"kinds":["Off",{"On":{"level":3,"note":null}}],"inner":{"numbers":[1],"flags":{"a":true},"names":[[5,"five"]]},"extra":7}
+true [1.5,2.0]
+{} true [1: 2]
+On(2, "n") Off
+expected a value (line 1)
+expected a `All`, found a list
+`text` is missing
+in `text`: expected text, found a number
+in `id`: `1.5` is not an `Int`
+in `small`: `900` does not fit in `UInt8`
+in `due`: `2027-13-02` is not a date such as 2027-01-15
+in `kinds`: `Kind` has no variant `On`
+in `kinds`: in `level`: expected a number, found text
+in `pair`: expected a list, found a list
+in `inner`: in `flags`: expected true or false, found null
+in `inner`: in `names`: expected a key and a value
+this is nested too deeply (line 1)"#,
+    );
+    // The interpreter cannot do this yet.
+    let folder = Folder::new("generic_json");
+    folder.write("app.invar", "T? load<T>(String text) => json.decode<T>(text) catch none\nprint(\"{load<Int>(\"5\")} {load<Int[]>(\"[1, 2]\")} {load<Int>(\"x\")}\")");
+    assert_eq!(folder.invar(&["build", "--native", "app.invar"]).0, Some(0));
+    assert_eq!(folder.start("./app", &[]), (Some(0), "5 [1, 2] none\n".into(), String::new()));
+    stops("json_bugs", &[
+        ("Float zero\nprint(json.encode([1 / zero]))", "a number that is not finite cannot be written as JSON"),
+        ("Int[]! a = try json.decode(\"[1, x]\")\nprint(\"{a}\")", "the program failed with JsonError(message: \"expected a value (line 1)\")"),
+    ]);
+}
+
+#[test]
 fn long_chains_are_freed() {
     prints(
         "chain",
@@ -755,7 +991,19 @@ Int lists(String text, Int i) {
     Set<String>! set = groups["new"]?.to_set() ?? []
     return calls + (set - ["bad"]).length + groups.entries().map(e => e.value.length).sum() + (all.max_by(s => try note(s)) catch none ?? "").length
 }
-for i in 1..=300000 { total += grow(text, i).length + work(text, i) + lists(text, i) }
+trait Sized2 { Int size() }
+extend String: Sized2 { Int size() => self.length }
+extend Pair: Sized2 { Int size() => a.length }
+T pick<T: Sized2>(T[] items, Int i) fails Bad => if i % 3 == 0 { fail Bad("none") } else { items.max_by(x => x.size()) ?? fail Bad("empty") }
+Int shared(String text, Int i) {
+    Sized2[]! all = [text, Pair(text, none, i), "{i}"]
+    String! written = json.encode([Pair(text, Pair("{i}", none, 2), none)])
+    Pair[]! back = json.decode(written.replace("2}", if i % 2 == 0 { "x}" } else { "3}" })) catch []
+    String! chosen = pick(["a", text], i) catch e { e.why }
+    Pair! best = pick(back, i) catch Pair("p", none, none)
+    return all.map(s => s.size()).sum() + back.length + chosen.length + best.size()
+}
+for i in 1..=200000 { total += grow(text, i).length + work(text, i) + lists(text, i) + shared(text, i) }
 print("{total}")
 "#;
     folder.write("app.invar", source);
@@ -791,13 +1039,11 @@ fn a_closed_output_is_reported() {
 fn what_cannot_be_compiled_is_refused() {
     let folder = Folder::new("refused");
     for (source, expected) in [
-        ("Decimal[] a = [1]\nprint(\"{a}\")", "a `Decimal` cannot be compiled"),
-        ("Date? a\nprint(\"{a}\")", "a value of this type cannot be compiled"),
-        ("trait T { Int f() }\ndata A(): T { Int f() => 1 }\nT! a = A()\nprint(\"{a.f()}\")", "a value of this type cannot be compiled"),
-        ("Decimal a = 1.5\nprint(\"{a}\")", "a `Decimal` cannot be compiled"),
+        ("Bytes? a\nprint(\"{a == none}\")", "a value of this type cannot be compiled"),
+        ("var! a = Mutex(0)\nprint(\"{a.get()}\")", "`Mutex` cannot be compiled"),
         ("defer print(\"a\")", "`defer` cannot be compiled"),
         ("entity A(Int n) { }\nA! a = A(1)\nprint(\"{a.n}\")", "a value of this type cannot be compiled"),
-        ("T same<T>(T a) => a\nprint(\"{same(1)}\")", "a generic function cannot be compiled"),
+        ("data A(() => Int f)\nprint(json.encode(A(() => 1)))", "JSON for a value of this type cannot be compiled"),
         ("var! a = Buffer<Int>()\nprint(\"{a.length}\")", "`Buffer` cannot be compiled"),
     ] {
         folder.write("app.invar", source);

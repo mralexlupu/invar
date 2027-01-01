@@ -2,11 +2,13 @@
 
 pub mod ast;
 pub mod check;
+mod dates;
 mod decimal;
 pub mod diag;
 mod files;
 mod foreign;
 mod json;
+mod json_text;
 pub mod lexer;
 mod library;
 mod native;

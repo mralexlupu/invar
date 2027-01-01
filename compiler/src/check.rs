@@ -14,6 +14,7 @@ pub(crate) use upgrades::{EntityStep, Source, Step, StepExpr, Upgrades, ValueSte
 pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 
 use crate::ast::{Body as Body_, *};
+use crate::dates::is_real_date;
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
 use crate::patterns::{Pat, Shape, Shapes, uncovered};
@@ -49,6 +50,11 @@ pub(crate) struct Program<'a> {
     pub values: HashMap<Span, Ty>,
     /// The places where names are declared that a closure inside their block uses.
     pub shared: HashSet<Span>,
+    /// What the type parameters stand for in each call to a generic function, by the call's place. Inside another generic
+    /// function, that can mention its type parameters.
+    pub instances: HashMap<Span, Known>,
+    /// The signature of each function of a trait, by the place of its name.
+    pub promised: HashMap<Span, Signature>,
     /// What each name found on a type's own list of functions, by the place of the name.
     pub targets: HashMap<Span, Target<'a>>,
     /// What each name declared outside types stands for, by its place. The same name can mean something else in another
@@ -122,8 +128,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, constant_types, functions, attached, views, notes, values, shared, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, constant_types, functions, attached, views, notes, values, shared, targets, globals, upgrades, captures, has_window })
+    let Checker { types, names, constants, constant_types, functions, attached, views, notes, values, shared, instances, promised, targets, globals, upgrades, captures, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, constant_types, functions, attached, views, notes, values, shared, instances, promised, targets, globals, upgrades, captures, has_window })
 }
 
 fn prelude() -> &'static File {
@@ -390,6 +396,8 @@ struct Checker<'a> {
     notes: HashMap<Span, Ty>,
     values: HashMap<Span, Ty>,
     shared: HashSet<Span>,
+    instances: HashMap<Span, Known>,
+    promised: HashMap<Span, Signature>,
     targets: HashMap<Span, Target<'a>>,
     globals: HashMap<Span, Global>,
     upgrades: HashMap<usize, Upgrades<'a>>,
@@ -437,6 +445,8 @@ impl<'a> Checker<'a> {
             notes: HashMap::new(),
             values: HashMap::new(),
             shared: HashSet::new(),
+            instances: HashMap::new(),
+            promised: HashMap::new(),
             targets: HashMap::new(),
             globals: HashMap::new(),
             upgrades: HashMap::new(),
@@ -1760,6 +1770,14 @@ impl<'a> Checker<'a> {
     }
 
     fn check_traits(&mut self) {
+        for i in 0..self.types.len() {
+            let TypeKindInfo::Trait(functions) = self.types[i].kind else { continue };
+            self.enter(self.types[i].module);
+            for function in functions {
+                let signature = self.bare_signature(function, false);
+                self.promised.insert(function.name.span, signature);
+            }
+        }
         for i in 0..self.attached.len() {
             let module = self.attached[i].module;
             self.enter(module);
@@ -4562,6 +4580,9 @@ impl<'a> Checker<'a> {
         }
         fails.extend(fill_errors(&signature.fails, &known));
         self.raise(&fails, span);
+        if !signature.generics.is_empty() {
+            self.instances.insert(span, known.clone());
+        }
         signature.result.fill(&known)
     }
 
@@ -4872,17 +4893,6 @@ fn unify(wanted: &Ty, found: &Ty, known: &mut Known, name: &str) {
         }
         _ => {}
     }
-}
-
-pub(crate) fn is_real_date(year: u32, month: u32, day: u32) -> bool {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        2 => 28 + u32::from(leap),
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return false,
-    };
-    (1..=9999).contains(&year) && (1..=days).contains(&day)
 }
 
 fn count(n: usize, what: &str) -> String {

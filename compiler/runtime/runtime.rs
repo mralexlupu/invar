@@ -3,6 +3,17 @@
 //! Text is written exactly as the interpreter writes it, because both use the same functions of Rust's library.
 
 mod collections;
+#[allow(dead_code)]
+#[path = "../src/dates.rs"]
+mod dates;
+#[allow(dead_code)]
+#[path = "../src/decimal.rs"]
+mod decimal;
+mod json;
+#[allow(dead_code)]
+#[path = "../src/json_text.rs"]
+mod json_text;
+mod numbers;
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::io::Write;
@@ -97,10 +108,10 @@ fn stop(message: &str) -> ! {
     std::process::exit(1)
 }
 
-/// As `invar_crash`, for a message with one or two numbers, which go where it has `\u{1}` and `\u{2}`.
+/// As `invar_crash`, for a message with up to three numbers, which go where it has `\u{1}`, `\u{2}` and `\u{3}`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn invar_crash_numbers(message: *const Text, a: i64, b: i64) -> ! {
-    stop(&unsafe { read(message) }.replacen('\u{1}', &a.to_string(), 1).replacen('\u{2}', &b.to_string(), 1))
+pub unsafe extern "C" fn invar_crash_numbers(message: *const Text, a: i64, b: i64, c: i64) -> ! {
+    stop(&unsafe { read(message) }.replacen('\u{1}', &a.to_string(), 1).replacen('\u{2}', &b.to_string(), 1).replacen('\u{3}', &c.to_string(), 1))
 }
 
 /// `problem` is the message for when this fails, with `\u{1}` where the reason goes.

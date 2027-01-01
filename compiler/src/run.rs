@@ -1572,7 +1572,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
         let [year, month, day] = parts;
         let small = |n: i64| u32::try_from(n).unwrap_or(0);
-        if !crate::check::is_real_date(small(year), small(month), small(day)) || !(1..=9999).contains(&year) {
+        if !crate::dates::is_real_date(small(year), small(month), small(day)) || !(1..=9999).contains(&year) {
             return crash(span, format!("there is no date {year}-{month}-{day}"));
         }
         Ok(Value::Date(to_days(year, month, day)))

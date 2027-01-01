@@ -150,6 +150,12 @@ impl<'a> Writer<'a> {
         let code = &value.code;
         Ok(match &ty {
             Ty::Float | Ty::Range | Ty::Func { .. } => "0".into(),
+            _ if self.is_trait(&ty) => "0".into(),
+            Ty::Decimal => {
+                let parts = [0, 1, 2].map(|i| self.value(format!("extractvalue {written} {code}, {i}")));
+                let hash = self.value(format!("call i64 @invar_mix(i64 {}, i64 {})", parts[0], parts[1]));
+                self.value(format!("call i64 @invar_mix(i64 {hash}, i64 {})", parts[2]))
+            }
             Ty::Optional(inner) if written != "ptr" => {
                 let present = self.is_present(value, span)?;
                 let inner = Val::new((**inner).clone(), self.value(format!("extractvalue {written} {code}, 1")));
@@ -172,7 +178,7 @@ impl<'a> Writer<'a> {
         let less = match &a.ty {
             Ty::Float => return Ok(Some(self.value(format!("call i32 @invar_compare_float(double {}, double {})", a.code, b.code)))),
             Ty::Str => return Ok(Some(self.value(format!("call i32 @invar_compare(ptr {}, ptr {})", a.code, b.code)))),
-            Ty::Int | Ty::Sized(_) | Ty::Char => self.compare(BinaryOp::Less, a, b, span)?.code,
+            Ty::Int | Ty::Sized(_) | Ty::Char | Ty::Date | Ty::Decimal => self.compare(BinaryOp::Less, a, b, span)?.code,
             _ => return Ok(None),
         };
         let more = self.compare(BinaryOp::Greater, a, b, span)?.code;
@@ -200,7 +206,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Puts a value where the runtime can find it.
-    fn spill(&mut self, value: &Val, span: Span) -> Made<String> {
+    pub(super) fn spill(&mut self, value: &Val, span: Span) -> Made<String> {
         let ty = self.known(&value.ty, span)?;
         let place = self.place(&ty);
         self.line(format!("store {ty} {}, ptr {place}", value.code));
@@ -216,7 +222,8 @@ impl<'a> Writer<'a> {
 
     /// `[a, b]`, which is a set where a set is expected.
     pub(super) fn list(&mut self, items: &'a [Expr], span: Span) -> Made {
-        let Some(ty @ (Ty::List(element) | Ty::Set(element))) = self.program.values.get(&span).map(Ty::present) else { return refuse(span, "this list") };
+        let ty = self.value_type(span);
+        let Some(ty @ (Ty::List(element) | Ty::Set(element))) = ty.as_ref().map(Ty::present) else { return refuse(span, "this list") };
         let pairs: Vec<_> = items.iter().map(|item| (item, Some((**element).clone()))).collect();
         let Some(values) = self.all(&pairs)? else { return Ok(Val::never()) };
         let made = self.empty(ty, span)?;
@@ -232,7 +239,8 @@ impl<'a> Writer<'a> {
     }
 
     pub(super) fn map(&mut self, entries: &'a [(Expr, Expr)], span: Span) -> Made {
-        let Some(ty @ Ty::Map(key, value)) = self.program.values.get(&span).map(Ty::present) else { return refuse(span, "this map") };
+        let ty = self.value_type(span);
+        let Some(ty @ Ty::Map(key, value)) = ty.as_ref().map(Ty::present) else { return refuse(span, "this map") };
         let pairs: Vec<_> = entries.iter().flat_map(|(k, v)| [(k, Some((**key).clone())), (v, Some((**value).clone()))]).collect();
         let Some(values) = self.all(&pairs)? else { return Ok(Val::never()) };
         let made = self.empty(ty, span)?;
@@ -294,7 +302,7 @@ impl<'a> Writer<'a> {
     }
 
     /// The value at an address if the condition is true, with a reference of its own, and otherwise `none`.
-    fn value_if(&mut self, condition: &str, ty: &Ty, span: Span, place: impl FnOnce(&mut Self) -> Made<String>) -> Made {
+    pub(super) fn value_if(&mut self, condition: &str, ty: &Ty, span: Span, place: impl FnOnce(&mut Self) -> Made<String>) -> Made {
         let optional = ty.clone().optional();
         let none = self.none(&optional, span)?;
         let result = self.spill(&none, span)?;
@@ -905,7 +913,11 @@ impl<'a> Writer<'a> {
             }
             "join" => Val::new(Ty::Str, self.value(format!("call ptr @invar_join_list(ptr {code}, ptr {first})"))),
             "sum" => {
-                let zero = Val::new(ty.clone(), if *ty == Ty::Float { float(0.0) } else { "0".into() });
+                let zero = Val::new(ty.clone(), match ty {
+                    Ty::Float => float(0.0),
+                    Ty::Decimal => "zeroinitializer".into(),
+                    _ => "0".into(),
+                });
                 let total = self.spill(&zero, span)?;
                 let written = self.known(ty, span)?;
                 self.each(&list, span, |w, item, _, _| {

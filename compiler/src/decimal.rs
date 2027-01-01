@@ -1,4 +1,4 @@
-//! Exact decimal numbers.
+//! Exact decimal numbers. The runtime of compiled programs uses this file too.
 
 use std::cmp::Ordering;
 
@@ -38,6 +38,11 @@ impl Decimal {
         }
         let part = part.trim_end_matches('0');
         Self::new(format!("{sign}{whole}{part}").parse().ok()?, part.len().try_into().ok()?)
+    }
+
+    /// The whole number and the power of ten that it is divided by.
+    pub fn parts(self) -> (i128, u32) {
+        (self.digits, self.decimals)
     }
 
     pub fn is_whole(self) -> bool {
