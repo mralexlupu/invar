@@ -7,7 +7,7 @@
 use crate::diag::{Diag, Span};
 use crate::ast::{Body, Name};
 use crate::check::Captures;
-use crate::value::{Env, Func, Plain, Slot, Table, Value, parts};
+use crate::value::{Env, Func, Kinds, Plain, Slot, Table, Value, parts};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +43,7 @@ pub(crate) struct PackedClosure<'a> {
     used: &'a Captures,
     vars: Vec<(&'a str, Parcel<'a>)>,
     this: Option<Parcel<'a>>,
+    kinds: Kinds<'a>,
 }
 
 impl<'a> PackedClosure<'a> {
@@ -52,12 +53,12 @@ impl<'a> PackedClosure<'a> {
             Some((name.as_str(), Parcel::pack(&slot.borrow())?))
         };
         let this = if used.this { Some(Parcel::pack(env.this.as_ref()?)?) } else { None };
-        Some(PackedClosure { params, body, used, vars: used.names.iter().map(pack).collect::<Option<_>>()?, this })
+        Some(PackedClosure { params, body, used, vars: used.names.iter().map(pack).collect::<Option<_>>()?, this, kinds: env.kinds.clone() })
     }
 
     pub fn unpack(&self) -> Value<'a> {
         let vars = self.vars.iter().map(|(name, parcel)| (*name, Slot::new(parcel.unpack().into()))).collect();
-        let env = Env { vars, this: self.this.as_ref().map(Parcel::unpack) };
+        let env = Env { vars, this: self.this.as_ref().map(Parcel::unpack), kinds: self.kinds.clone() };
         Value::Func(Rc::new(Func::Closure { params: self.params, body: self.body, used: Some(self.used), env }))
     }
 }

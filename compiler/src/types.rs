@@ -72,7 +72,8 @@ pub enum Ty {
     Optional(Box<Ty>),
     Tuple(Vec<Ty>),
     /// `sendable` if it can go to a parallel task.
-    Func { sendable: bool, params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
+    /// `pure` if calling it has no effects.
+    Func { pure: bool, sendable: bool, params: Vec<Ty>, result: Box<Ty>, fails: Vec<Ty> },
     /// A declared type: an index into the checker's list.
     Named(usize),
     /// A declared type with type parameters, and what they stand for.
@@ -200,8 +201,8 @@ impl Ty {
             Ty::Generic(id, ts) => Ty::Generic(*id, all(ts)),
             Ty::Id(id, ts) => Ty::Id(*id, all(ts)),
             Ty::Errors(ts) => Ty::Errors(all(ts)),
-            Ty::Func { sendable, params, result, fails: errors } => {
-                Ty::Func { sendable: *sendable, params: all(params), result: go(result), fails: fails(errors) }
+            Ty::Func { pure, sendable, params, result, fails: errors } => {
+                Ty::Func { pure: *pure, sendable: *sendable, params: all(params), result: go(result), fails: fails(errors) }
             }
             _ => self.clone(),
         }

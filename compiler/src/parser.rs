@@ -856,7 +856,10 @@ impl Parser {
             attributes.push(self.name("an attribute")?);
         }
         let memo = self.memo()?;
-        let pure = self.is_soft("pure") || (self.is_word("pure") && matches!(self.ahead(1).tok, Tok::Word(_)));
+        let start = self.pos;
+        // In `pure (Int) => Int twice = ...`, it belongs to the type of a name.
+        let may_be_type = memo.is_none() && attributes.is_empty() && self.is_word("pure") && (self.ahead_is(1, "(") || self.ahead_is(2, "("));
+        let pure = self.is_soft("pure") || (self.is_word("pure") && (may_be_type || matches!(self.ahead(1).tok, Tok::Word(_))));
         if pure {
             self.advance();
         }
@@ -873,6 +876,10 @@ impl Parser {
                 Some((ty, after_name)) => {
                     self.pos = after_name - 1;
                     ResultType::Type(ty)
+                }
+                None if may_be_type => {
+                    self.pos = start;
+                    return Ok(None);
                 }
                 None if pure || memo.is_some() || !attributes.is_empty() => return Err(self.expected("a function")),
                 None => return Ok(None),
@@ -1029,15 +1036,17 @@ impl Parser {
 
     fn type_inner(&mut self) -> Parsed<Type> {
         let start = self.span();
+        let pure = (self.ahead_is(1, "(") || (matches!(&self.ahead(1).tok, Tok::Word(w) if w == "sendable") && self.ahead_is(2, "("))) && self.eat_word("pure");
         let sendable = self.ahead_is(1, "(") && self.eat_word("sendable");
         let kind = if self.eat("(") {
             let mut parts = self.list(")", Self::ty)?;
             if self.eat("=>") {
                 let result =
                     if self.eat_word("void") { ResultType::Void } else { ResultType::Type(self.ty()?) };
-                TypeKind::Function { sendable, params: parts, result: Box::new(result), fails: self.fails()? }
-            } else if sendable {
-                return Err(self.expected("`=>`, because only functions are marked `sendable`"));
+                TypeKind::Function { pure, sendable, params: parts, result: Box::new(result), fails: self.fails()? }
+            } else if pure || sendable {
+                let mark = if sendable { "sendable" } else { "pure" };
+                return Err(self.expected(&format!("`=>`, because only functions are marked `{mark}`")));
             } else if parts.len() == 1 {
                 parts.remove(0).kind
             } else if parts.is_empty() {

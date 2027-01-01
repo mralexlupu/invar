@@ -249,7 +249,8 @@ pub enum TypeKind {
     /// `IoError | JsonError`, which only stands between `<` and `>`.
     AnyOf(Vec<Type>),
     /// `sendable` says that it can go to a parallel task.
-    Function { sendable: bool, params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
+    /// `pure` says that calling it has no effects.
+    Function { pure: bool, sendable: bool, params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

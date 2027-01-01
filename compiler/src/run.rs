@@ -154,6 +154,8 @@ pub(crate) struct Machine<'a, 'o> {
     implementations: HashMap<*const Function, Vec<(&'a Ty, usize)>>,
     /// The results of each `memo` function.
     memos: HashMap<usize, Memo<'a>>,
+    /// For the function or computed property that is about to start, and only then.
+    kinds: Kinds<'a>,
     /// The `compare` of each type that writes its own.
     pub orders: HashMap<usize, usize>,
     stores: Vec<Weak<Entity<'a>>>,
@@ -211,6 +213,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             attached: HashMap::new(),
             implementations: HashMap::new(),
             memos: HashMap::new(),
+            kinds: None,
             orders: HashMap::new(),
             stores: Vec::new(),
             entities: Herd::new(),
@@ -755,7 +758,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     pub fn expr(&mut self, expr: &'a Expr, env: &mut Env<'a>) -> Eval<'a> {
         let span = expr.span;
         Ok(match &expr.kind {
-            ExprKind::Int(text) => self.number(text, false, span)?,
+            ExprKind::Int(text) => self.number(text, false, span, env)?,
             ExprKind::Float(text) => match self.program.notes.get(&span) {
                 Some(Ty::Decimal) => Decimal::parse(text).map_or_else(|| crash(span, "this number is too large"), |n| Ok(Value::Decimal(n)))?,
                 _ => Value::Float(text.parse().unwrap_or(f64::INFINITY)),
@@ -841,7 +844,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             ExprKind::Unary { op: UnaryOp::Not, value } => Value::Bool(!self.expr(value, env)?.is_true()),
             ExprKind::Unary { op: UnaryOp::Negate, value } => {
                 if let ExprKind::Int(text) = &value.kind {
-                    return self.number(text, true, span);
+                    return self.number(text, true, span, env);
                 }
                 match self.expr(value, env)? {
                     Value::Float(n) => Value::Float(-n),
@@ -933,16 +936,20 @@ impl<'a, 'o> Machine<'a, 'o> {
         })
     }
 
-    fn number(&self, text: &str, negative: bool, span: Span) -> Eval<'a> {
+    fn number(&self, text: &str, negative: bool, span: Span, env: &Env<'a>) -> Eval<'a> {
         let whole = || text.parse::<i128>().ok().map(|n| if negative { -n } else { n });
-        let value = match self.program.notes.get(&span) {
+        let noted = self.program.notes.get(&span);
+        let is_open = matches!(noted, Some(Ty::Param(_)));
+        let value = match noted.and_then(|ty| kind_of(ty, env)) {
+            // Beside another value, which has the type. `alike` turns it into that.
+            None if is_open => whole().and_then(|n| n.try_into().ok()).map(Value::Int),
             Some(Ty::Int) => whole().and_then(|n| n.try_into().ok()).map(Value::Int),
-            Some(Ty::Sized(name)) => whole().map(|n| Value::Sized(name, n)),
+            Some(Ty::Sized(name)) => whole().filter(|n| { let (low, high) = sized_range(name); (low..=high).contains(n) }).map(|n| Value::Sized(name, n)),
             Some(Ty::Float) => text.parse::<f64>().ok().map(|n| Value::Float(if negative { -n } else { n })),
             Some(Ty::Decimal) => whole().map(|n| Value::Decimal(Decimal::whole(n))),
             _ => return unsupported(span, "this code"),
         };
-        value.map_or_else(|| crash(span, "this number is too large"), Ok)
+        value.map_or_else(|| crash(span, "this number does not fit in its type"), Ok)
     }
 
     fn name(&mut self, name: &'a str, span: Span, env: &mut Env<'a>) -> Eval<'a> {
@@ -951,7 +958,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Some(Global::Function(id)) => return Ok(Value::Func(Rc::new(Func::Declared(*id, None)))),
             Some(Global::Own) => {
                 let this = env.this.clone().unwrap_or(Value::Void);
-                return self.member(&this, name, span, true)?.map_or_else(|| unsupported(span, &format!("`{name}`")), Ok);
+                return self.member_at(&this, name, span, true, env)?.map_or_else(|| unsupported(span, &format!("`{name}`")), Ok);
             }
             _ => {}
         }
@@ -959,7 +966,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             return Ok(slot.borrow().clone());
         }
         if let Some(this) = env.this.clone()
-            && let Some(value) = self.member(&this, name, span, false)?
+            && let Some(value) = self.member_at(&this, name, span, false, env)?
         {
             return Ok(value);
         }
@@ -1147,8 +1154,9 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     /// Runs a computed property. These can call each other without end, so they count as calls.
     fn computed(&mut self, body: &'a Expr, this: &Value<'a>, span: Span) -> Eval<'a> {
+        let kinds = self.kinds.take();
         self.guard_stack(span)?;
-        self.expr(body, &mut Env { vars: Vec::new(), this: Some(this.clone()) })
+        self.expr(body, &mut Env { vars: Vec::new(), this: Some(this.clone()), kinds })
     }
 
     pub fn implementation(&self, function: &'a Function, value: &Value<'a>, span: Span) -> Eval<'a, usize> {
@@ -1215,7 +1223,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     return Ok(Some(value));
                 }
                 let Some(value) = self.receiver(object, *optional, env)? else { return Ok(None) };
-                match self.member(&value, &name.text, name.span, true)? {
+                match self.member_at(&value, &name.text, name.span, true, env)? {
                     Some(value) => Ok(Some(value)),
                     None => unsupported(name.span, &format!("`{}`", name.text)),
                 }
@@ -1483,7 +1491,10 @@ impl<'a, 'o> Machine<'a, 'o> {
             };
             if let Some(id) = id {
                 let this = env.this.clone();
-                return Err(Stop::Again(self.call_args(id, this.as_ref(), None, args, env)?));
+                let kinds = self.kinds_at(span, env);
+                let values = self.call_args(id, this.as_ref(), None, args, &kinds, env)?;
+                self.kinds = kinds;
+                return Err(Stop::Again(values));
             }
         }
         match &function.kind {
@@ -1527,7 +1538,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     return self.call_with(id, Some(this), promised, args, span, env).map(Some);
                 }
                 if let (Some(Global::Own), Some(this)) = (self.program.globals.get(&function.span), env.this.clone())
-                    && let Some(Value::Func(func)) = self.member(&this, name, function.span, true)?
+                    && let Some(Value::Func(func)) = self.member_at(&this, name, function.span, true, env)?
                     && let Func::Library(group, function, this, ty) = &*func
                 {
                     let values = self.present_args(args, &function.params, env)?;
@@ -1574,7 +1585,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 if let Some((id, promised)) = self.target(&value, &name.text, name.span)? {
                     return self.call_with(id, Some(value), promised, args, span, env).map(Some);
                 }
-                let Some(found) = self.member(&value, &name.text, name.span, true)? else {
+                let Some(found) = self.member_at(&value, &name.text, name.span, true, env)? else {
                     return unsupported(name.span, &format!("`{}`", name.text));
                 };
                 if let Value::Func(func) = &found
@@ -1611,6 +1622,26 @@ impl<'a, 'o> Machine<'a, 'o> {
         })
     }
 
+    /// What number types the type parameters of what is called here stand for.
+    fn kinds_at(&self, span: Span, env: &Env<'a>) -> Kinds<'a> {
+        let all = self.program.kinds.get(&span)?;
+        Some(all.iter().filter_map(|(name, ty)| Some((name.as_str(), kind_of(ty, env)?))).collect())
+    }
+
+    /// `member`, for a name in the code around `env`.
+    fn member_at(&mut self, value: &Value<'a>, name: &str, span: Span, with_library: bool, env: &Env<'a>) -> Eval<'a, Option<Value<'a>>> {
+        self.kinds = self.kinds_at(span, env);
+        let found = self.member(value, name, span, with_library);
+        self.kinds = None;
+        Ok(found?.map(|value| match &value {
+            Value::Func(f) => match &**f {
+                Func::Library(group, function, this, Some(ty @ Ty::Param(_))) => Value::Func(Rc::new(Func::Library(group, function, this.clone(), kind_of(ty, env)))),
+                _ => value,
+            },
+            _ => value,
+        }))
+    }
+
     fn call_with(
         &mut self,
         id: usize,
@@ -1620,7 +1651,9 @@ impl<'a, 'o> Machine<'a, 'o> {
         span: Span,
         env: &mut Env<'a>,
     ) -> Eval<'a> {
-        let values = self.call_args(id, this.as_ref(), promised, args, env)?;
+        let kinds = self.kinds_at(span, env);
+        let values = self.call_args(id, this.as_ref(), promised, args, &kinds, env)?;
+        self.kinds = kinds;
         self.call_declared(id, this, values, span)
     }
 
@@ -1631,6 +1664,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         this: Option<&Value<'a>>,
         promised: Option<&'a Function>,
         args: &'a [Arg],
+        kinds: &Kinds<'a>,
         env: &mut Env<'a>,
     ) -> Eval<'a, Vec<Value<'a>>> {
         // Callers through a trait use the trait's parameter names and defaults.
@@ -1640,7 +1674,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             if value.is_none()
                 && let Some(default) = &param.default
             {
-                *value = Some(self.expr(default, &mut Env { vars: Vec::new(), this: this.cloned() })?);
+                *value = Some(self.expr(default, &mut Env { vars: Vec::new(), this: this.cloned(), kinds: kinds.clone() })?);
             }
         }
         Ok(values.into_iter().flatten().collect())
@@ -1683,6 +1717,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     pub fn call_declared(&mut self, id: usize, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span) -> Eval<'a> {
+        let kinds = self.kinds.take();
         self.guard_stack(span)?;
         let info = &self.program.functions[id];
         if info.foreign.is_some() {
@@ -1691,8 +1726,8 @@ impl<'a, 'o> Machine<'a, 'o> {
         let Some(body) = &info.decl.body else {
             return unsupported(span, "this function");
         };
-        let mut env = Env { vars: Vec::with_capacity(args.len() + 4), this };
-        let key = info.decl.memo.map(|most| (most, Value::Tuple(parts(env.this.iter().chain(&args).cloned().collect()))));
+        let mut env = Env { vars: Vec::with_capacity(args.len() + 4), this, kinds };
+        let key = info.decl.memo.map(|most| (most, Value::Tuple(parts(env.this.iter().chain(&args).cloned().chain(env.kinds.as_ref().map(|k| Value::text(format!("{k:?}")))).collect()))));
         if let Some((_, key)) = &key
             && let Some(found) = self.memos.entry(id).or_default().found.get(key)
         {
@@ -1710,6 +1745,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                     self.go_on()?;
                     // New places for the values, because a closure may still have the old ones.
                     env.vars.clear();
+                    env.kinds = self.kinds.take();
                     for (param, value) in info.decl.params.iter().zip(args) {
                         bind(&mut env, &param.name.text, value);
                     }
@@ -2053,7 +2089,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         for i in 0..self.shapes.get(&entity.ty).map_or(0, |s| s.rules.len()) {
             let (text, condition) = self.shapes[&entity.ty].rules[i];
             self.reading = Some((Rc::as_ptr(entity), false));
-            let holds = self.expr(condition, &mut Env { vars: Vec::new(), this: Some(Value::Entity(entity.clone())) });
+            let holds = self.expr(condition, &mut Env { vars: Vec::new(), this: Some(Value::Entity(entity.clone())), kinds: None });
             wide |= self.reading.take().is_some_and(|(_, wide)| wide);
             if !holds?.is_true() {
                 return Ok((Some(text), wide));
@@ -2308,7 +2344,31 @@ fn rebuild<'a>(pattern: &Pattern, value: &Value<'a>, names: &mut std::slice::Ite
     }
 }
 
+/// The number type that a type stands for.
+fn kind_of<'a>(ty: &'a Ty, env: &Env<'a>) -> Option<&'a Ty> {
+    let Ty::Param(name) = ty else { return Some(ty) };
+    env.kinds.as_ref()?.iter().find(|(n, _)| n == name).map(|(_, ty)| *ty)
+}
+
+/// In generic code, a number beside a value can be an `Int` where the value is something else. This gives it the value's type.
+fn alike<'a>(number: &Value<'a>, other: &Value<'a>) -> Option<Value<'a>> {
+    let Value::Int(n) = number else { return None };
+    match other {
+        Value::Float(_) => Some(Value::Float(*n as f64)),
+        Value::Decimal(_) => Some(Value::Decimal(Decimal::whole((*n).into()))),
+        // One that does not fit still compares as it should.
+        Value::Sized(name, _) => Some(Value::Sized(name, (*n).into())),
+        _ => None,
+    }
+}
+
 fn compare<'a>(op: BinaryOp, a: &Value<'a>, b: &Value<'a>) -> bool {
+    if let Some(a) = alike(a, b) {
+        return compare(op, &a, b);
+    }
+    if let Some(b) = alike(b, a) {
+        return compare(op, a, &b);
+    }
     match op {
         BinaryOp::Equal => a == b,
         BinaryOp::NotEqual => a != b,
@@ -2349,6 +2409,14 @@ pub(crate) fn arithmetic<'a>(op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Sp
         };
         result.map_or_else(|| crash(span, TOO_MANY_DIGITS), |n| Ok(Value::Decimal(n)))
     };
+    if !matches!((&a, b), (Value::Int(_), Value::Int(_))) {
+        if let Some(a) = alike(&a, b) {
+            return arithmetic(op, a, b, span);
+        }
+        if let Some(b) = alike(b, &a) {
+            return arithmetic(op, a, &b, span);
+        }
+    }
     Ok(match (a, b) {
         (Value::Int(a), Value::Int(b)) => {
             Value::Int(whole(a.into(), (*b).into(), i64::MIN.into(), i64::MAX.into())? as i64)

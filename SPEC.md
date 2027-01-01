@@ -283,6 +283,15 @@ A pure function changes nothing outside itself and does no input or output, incl
 entity state. `pub pure Decimal total(...)` promises purity to callers. Views and computed properties must be pure.
 A trait's function counts as impure unless the trait marks it `pure`.
 
+A function that takes a closure is pure in a call if everything else in it is pure and the closure is too. So
+`pure U[] each<T, U>(T[] items, (T) => U work)` is fine, and `each(items, x => { print(x) })` makes its caller impure.
+
+`pure (T) => U` is the type of functions that are pure. `pure sendable (T) => U` asks for both.
+- A closure, or a declared function given by name, is checked where such a type is expected. Anything else needs the type where
+  it is declared: `pure (Int) => Int twice = x => x * 2`.
+- A pure closure cannot change a variable outside it, or use a `Buffer`, an `Iterate` or a function from outside that may have effects.
+- An action can take a pure function, but no other.
+
 `memo Int paths(Int x, Int y) { ... }` remembers the results of a function, which must be pure. Its parameters must be usable as
 keys, and cannot be or hold entities, because those can change. Each domain remembers up to 10,000 results and forgets the
 oldest; `memo(most: 100)` changes that. Errors are not remembered.
@@ -488,6 +497,21 @@ data Vec(Float x, Float y): Add, Multiply<Float> {
   `add`, `subtract` and `multiply`, which must be pure. There are no other operators to define.
 - `+` and `-` take the same type on both sides. `: Multiply<Float>` with `Vec multiply(Float by)` allows `vec * 3`, but not
   `3 * vec`. Plain `: Multiply` takes the same type. `T: Add` asks for such a type; the built-in numbers do not count.
+
+### Functions for all numbers
+```
+T total<T: Number>(T[] items) {
+    T sum = 0
+    for x in items { sum += x }
+    return sum
+}
+```
+- `T: Number` stands for any built-in number type. It allows `+`, `-`, `*`, comparisons and whole number literals, and what
+  works on any number, such as `max` and `sum`. There is no `/`, because `Decimal` has none, and no `-x`, because `UInt8` has none.
+- A literal has the type that `T` stands for in the call, so `total` of an empty `Float[]` is `0.0`. One that does not fit
+  panics.
+- Code that is not called directly does not know that type: a trait's functions, and the code of entities. There, a literal can
+  only be calculated or compared with a value, as in `x + 1`.
 
 ### Order
 ```
@@ -975,15 +999,6 @@ A single file outside a package needs no declaration.
 
 ## 14. Decided, not built yet
 Nothing in this section works yet. Each part moves to its own section above once it is built.
-
-### Generic functions
-```
-T twice<T: Number>(T x) => x + x
-```
-- A function that takes a closure is pure in a call if everything else in it is pure and the closure is too. A parameter of
-  type `pure (T) => U` accepts only pure functions. `pure sendable (T) => U` asks for both.
-- `T: Number` stands for any built-in number type. It allows `+`, `-`, `*`, comparisons and number literals. There is no `/`,
-  because `Decimal` has none.
 
 ### Text
 - `to_text` works on all numbers and dates: `x.to_text(decimals: 2)`, `n.to_text(width: 8)`,

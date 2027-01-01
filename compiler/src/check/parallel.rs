@@ -251,7 +251,7 @@ impl Checker<'_> {
 
     /// `s.spawn(work)`, where `work` holds a function.
     fn spawned_value(&mut self, value: &Expr, ty: Ty, scope_name: &str, form: &str) -> Ty {
-        let wanted = Ty::Func { sendable: true, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+        let wanted = Ty::Func { pure: false, sendable: true, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
         let ty = self.as_sendable(value, ty, Some(&wanted));
         if let Ty::Func { sendable: false, .. } = ty {
             let why = self.stuck.get(&value.span).cloned().unwrap_or_else(|| ANY_FUNCTION.into());
@@ -346,7 +346,7 @@ impl Checker<'_> {
             return match ty {
                 Ty::Unknown => Ty::Unknown,
                 Ty::List(work) => match *work {
-                    Ty::Func { sendable: true, params, result, fails } if params.is_empty() => {
+                    Ty::Func { sendable: true, params, result, fails, .. } if params.is_empty() => {
                         self.must_be_sendable(&result, "the result of this work cannot leave its task", span);
                         self.raise(&fails, span);
                         *result
@@ -365,11 +365,11 @@ impl Checker<'_> {
             };
         }
         let result = expected.filter(|e| !is_open(e) && **e != Ty::Void).cloned().unwrap_or_else(|| Ty::Param("?result".into()));
-        let wanted = Ty::Func { sendable: true, params: Vec::new(), result: Box::new(result), fails: Vec::new() };
+        let wanted = Ty::Func { pure: false, sendable: true, params: Vec::new(), result: Box::new(result), fails: Vec::new() };
         let (mut all, mut errors) = (Ty::Never, Vec::new());
         for work in works {
             let ty = self.separate(|c| c.expr(work, Some(&wanted)));
-            let Ty::Func { sendable, params, result, fails } = ty else {
+            let Ty::Func { sendable, params, result, fails, .. } = ty else {
                 if ty != Ty::Unknown {
                     self.error_help(work.span, format!("this is `{}`, not a function", self.show(&ty)), "put `() =>` before it");
                 }
@@ -477,7 +477,7 @@ impl Checker<'_> {
             self.check(at_once, &Ty::Int);
         }
         let ExprKind::Closure { params, body, .. } = &work.kind else { return };
-        let wanted = Ty::Func { sendable: false, params: vec![item], result: Box::new(Ty::Void), fails: Vec::new() };
+        let wanted = Ty::Func { pure: false, sendable: false, params: vec![item], result: Box::new(Ty::Void), fails: Vec::new() };
         self.open_border(true);
         self.opens_parallel_for = true;
         let ty = self.separate(|c| c.closure(params, &[], body, Some(&wanted), work.span));
@@ -505,7 +505,7 @@ impl Checker<'_> {
         for (work, expected) in works.iter().zip(expected) {
             let ExprKind::Closure { params, body, .. } = &work.kind else { continue };
             let place = if let Body_::Expr(value) = &**body { value.span } else { work.span };
-            let wanted = expected.map(|ty| Ty::Func { sendable: false, params: Vec::new(), result: Box::new(ty.clone()), fails: Vec::new() });
+            let wanted = expected.map(|ty| Ty::Func { pure: false, sendable: false, params: Vec::new(), result: Box::new(ty.clone()), fails: Vec::new() });
             self.open_border(true);
             let ty = self.separate(|c| c.closure(params, &[], body, wanted.as_ref(), work.span));
             let border = self.body.borders.pop().expect("added above");
@@ -572,7 +572,7 @@ impl Checker<'_> {
             self.error_help(span, message, form);
             return Ty::Unknown;
         };
-        let function = Ty::Func { sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
+        let function = Ty::Func { pure: false, sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
         // Only the number of parameters is known, so a closure gets nothing else to go by.
         let expected = matches!(&value.kind, ExprKind::Closure { params, .. } if !params.is_empty()).then_some(&function);
         let count = self.errors.len();
@@ -614,6 +614,11 @@ impl Checker<'_> {
 
     pub(super) fn open_border(&mut self, is_task: bool) {
         self.body.borders.push(Border { is_task, size: self.body.locals.len(), names: Vec::new(), this: None, changes: None });
+    }
+
+    /// A variable outside the innermost closure that it changes.
+    pub(super) fn changed_outside(&self) -> Option<String> {
+        self.body.borders.last()?.changes.clone()
     }
 
     /// Notes what a closure uses from around it, and whether that can go to a parallel task.
@@ -673,8 +678,9 @@ impl Checker<'_> {
 
     /// The type of a function where a `sendable` one is expected: marked if it can go to a parallel task.
     pub(super) fn as_sendable(&mut self, expr: &Expr, ty: Ty, expected: Option<&Ty>) -> Ty {
+        let ty = self.as_pure(expr, ty, expected);
         let Some(Ty::Func { sendable: true, .. }) = expected.map(Ty::present) else { return ty };
-        let Ty::Func { sendable: false, params, result, fails } = ty else { return ty };
+        let Ty::Func { pure, sendable: false, params, result, fails } = ty else { return ty };
         let carried = self.carried_by(expr);
         let problem = carried.as_ref().map_or(Some(ANY_FUNCTION.to_string()), |c| c.problem.clone());
         let sendable = problem.is_none();
@@ -684,7 +690,7 @@ impl Checker<'_> {
             }
             None => self.send_locals(&carried.expect("known to be sendable"), expr.span),
         }
-        Ty::Func { sendable, params, result, fails }
+        Ty::Func { pure, sendable, params, result, fails }
     }
 
     /// These names go to a parallel task, so they may not change.

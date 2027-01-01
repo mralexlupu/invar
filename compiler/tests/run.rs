@@ -637,6 +637,22 @@ fn adding_to_a_list_stays_fast() {
 }
 
 #[test]
+fn functions_for_all_numbers() {
+    prints(&[
+        ("T twice<T: Number>(T x) => x + x\nT total<T: Number>(T[] items) {\n    T sum = 0\n    for x in items { sum += x }\n    return sum\n}\nT plus<T: Number>(T x, T y = 1) => x + y\nBool big<T: Number>(T x) => x > 10 and 5 < x\nT product<T: Number>(T[] items) => items.fold(1, (a, b) => a * b)\nT both<T: Number>(T[] items) => total(items) + product(items) + items.sum()\nmemo T kept<T: Number>(Int _n) => 0\nT count<T: Number>(Int n, T so_far) => if n == 0 { so_far } else { count(n - 1, so_far + 1) }\nString name<T: Number>(T x) => match x { 0 => \"zero\", 1..=9 => \"small\", _ => \"big\" }\nextend<T: Number> T[] {\n    T added => fold(0, (a, b) => a + b)\n    T scaled(T by) => added * by + total(self)\n}\ndata Vec<T: Number>(T x, T y): Ord, Add {\n    Vec<T> add(Vec<T> other) => Vec(x + other.x + 0, y + other.y)\n    T length => x * x + y * y\n}\nFloat[] none_f = []\nDecimal[] none_d = []\nUInt8[] none_u = []\nprint(\"{twice(3)} {twice(1.5)} {total(none_f)} {total(none_d)} {total(none_u)} {total([1, 2])} {total([0.5, 1])}\")\nprint(\"{plus(2)} {plus(2.5)} {big(11)} {big(2.5)} {product(none_f)} {both(none_f)} {both([2.0, 3.0])}\")\nprint(\"{kept<Int>(1)} {kept<Float>(1)} {kept<Int>(1)} {count(5, 0.5)} {name(0.0)} {name(5)} {name(50.5)}\")\nprint(\"{none_f.added} {[1, 2].added} {[1.5].scaled(2)} {none_f.scaled(2)}\")\nprint(\"{Vec(1.5, 2) + Vec(1, 1)} {Vec(3, 4).length} {Vec(1, 2) < Vec(1, 3)}\")", "6 3.0 0.0 0 0 3 1.5\n3 3.5 true false 1.0 1.0 16.0\n0 0.0 0 5.5 zero small big\n0.0 3 4.5 0.0\nVec(x: 2.5, y: 3.0) 25 true"),
+        // The task knows the type too.
+        ("T total<T: Number>(T[] items) {\n    T sum = 0\n    for x in items { sum += x }\n    return sum\n}\nFloat in_task<T: Number>(T[] items) {\n    scope s {\n        var! t = s.spawn(() => \"{total(items)}\")\n        print(\"{t.join()}\")\n    }\n    return 0\n}\n_ = in_task<Float>([])", "0.0"),
+        ("trait Number {\n    Int n()\n}\ndata P(Int x): Number {\n    Int n() => x\n}\nInt f<T: Number>(T t) => t.n()\nprint(\"{f(P(3))}\")", "3"),
+    ]);
+    stops(&[("T f<T: Number>(T x) => x + 300\nInt8 a = 1\nprint(\"{f(a)}\")", "does not fit")]);
+}
+
+#[test]
+fn functions_that_must_be_pure() {
+    prints(&[("pure U[] each<T, U>(T[] items, (T) => U work) {\n    U[] out = []\n    for x in items { out += [work(x)] }\n    return out\n}\npure Int sum(Int[] a) => each(a, x => x * 2).sum()\nInt add1(Int x) => x + 1\nInt twice(pure (Int) => Int f, Int x) => f(f(x))\npure (Int) => Int triple = x => x * 3\nentity E(pure (Int) => Int rule) {\n    Int n = 1\n    Int shown => rule(n)\n    action go(pure (Int) => Int f) { n = f(n) }\n}\npure (Int, Int) pair() => (1, 2)\nE! e = E(add1)\ntry e.go(x => x + 10)\nvar! k = 4\nprint(\"{sum([1, 2])} {twice(add1, 1)} {twice(triple, 1)} {twice(x => x + k, 1)} {e.shown} {twice(triple.then(triple), 1)} {pair()}\")", "6 3 9 9 12 81 (1, 2)")]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

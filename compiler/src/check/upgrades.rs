@@ -1005,7 +1005,7 @@ impl<'a> Checker<'a> {
         let ChangeKind::Set(value) = &change.kind else { unreachable!("only these have values") };
         let takes_old = matches!(value.kind, ExprKind::Closure { .. });
         let expected = if takes_old {
-            Ty::Func { sendable: false, params: vec![old.clone()], result: Box::new(wanted), fails: Vec::new() }
+            Ty::Func { pure: false, sendable: false, params: vec![old.clone()], result: Box::new(wanted), fails: Vec::new() }
         } else {
             wanted
         };
