@@ -577,10 +577,8 @@ A single file outside a package needs no declaration.
     functions, closures, traits, errors, conditions, loops, `print`, `json`, `env.args`, `fs.read_text` and `fs.write_text`.
   - Still missing are saved stores, windows, tasks, `Buffer`, `Mutex` and `Atomic`, the rest of `fs`, `hash`, `use`, `defer`,
     `assert` and C functions.
-  - It does not find circles of references yet. A closure that uses the variable which holds it is such a circle, and stays in
-    memory until the program ends.
-  - Anything else that the program uses is an error while building. What is compiled does the same as in the interpreter,
-    including the messages of bugs.
+  - Its circle collector does not work in small steps yet. It looks at everything in one go, each time the number of entities
+    and of variables shared with closures has doubled.
 - macOS is not supported yet, because every change to an executable there needs a new signature.
 - On Linux it needs a system with the same or newer basic libraries, so build on the oldest one you support.
 

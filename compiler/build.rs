@@ -6,7 +6,7 @@ use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
 /// Its modules, some of which the interpreter uses too. Only those in `runtime` export functions.
-const MORE: [&str; 7] = ["runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs"];
+const MORE: [&str; 8] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs"];
 
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|e| panic!("cannot start {command:?}: {e}"));

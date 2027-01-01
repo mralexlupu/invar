@@ -2,6 +2,7 @@
 //!
 //! Text is written exactly as the interpreter writes it, because both use the same functions of Rust's library.
 
+mod circles;
 mod collections;
 #[allow(dead_code)]
 #[path = "../src/dates.rs"]
@@ -162,6 +163,9 @@ pub struct Kind {
     /// The places of the fields that are objects or `none`.
     links: *const usize,
     link_count: usize,
+    /// For an entity or box: what drops only what it holds, and where that starts.
+    drop_contents: Option<unsafe extern "C" fn(*mut Object)>,
+    start: usize,
 }
 
 // The `id` of kinds that are not declared types.

@@ -1013,6 +1013,7 @@ gs += [near]
 is += [near_item]
 _ = gs
 _ = is
+_ = far_item
 "#;
 
 #[test]
@@ -1093,6 +1094,61 @@ print("{invoice.status(day)} {acme.invoices.length}")
         Invoice 1\nTo: Acme\n\n2 x Design: 120.00\n1 x Hosting: 13.63\n\nNet: 112.50\nVAT: 21.13\nTotal: 133.63\n\
         100 Open Overdue 2\nStillReferenced(message: \"a `Invoice` still needs this `Customer`\")\nPaid 1",
     );
+}
+
+/// Objects that refer to each other, a million times. They would take far more than the memory that this allows.
+#[test]
+fn circles_are_freed() {
+    let folder = Folder::new("circles");
+    let source = r#"
+data Box(Node[] held, Map<String, Node> named)
+entity Node(Int n, String text) {
+    Node? next
+    Box? box
+    () => Int work = () => 1
+    void tie(Node other) {
+        next = other
+        box = Box([self, other], ["me": self])
+        work = () => n + other.n
+    }
+}
+entity Item(String name) {
+    Item? friend
+    action meet(Item other) { friend = other }
+}
+store Shop {
+    table Item all
+    action add(String name) { return all.add(Item(name)) }
+}
+Int recursive(Int n) {
+    (Int) => Int f = x => x
+    f = x => if x > 0 { f(x - 1) + 1 } else { 0 }
+    return f(n)
+}
+Node! kept = Node(1, "kept")
+kept.tie(kept)
+String! long = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+Int total
+for i in 1..=300000 {
+    var! (a, b) = (Node(i, "{long}{i}"), Node(2, "{long}{long}"))
+    a.tie(b)
+    b.tie(a)
+    total += a.work() + recursive(3)
+    if i % 10 == 0 {
+        Shop! shop = Shop.in_memory()
+        Item! x = try shop.add("{long}{i}")
+        Item! y = try shop.add(long)
+        try x.meet(y)
+        try y.meet(x)
+        total += shop.all.length
+    }
+}
+print("{total} {kept.work()} {kept.next?.box?.held.length} {kept.box?.named["me"]?.text}")
+"#;
+    folder.write("app.invar", source);
+    assert_eq!(folder.invar(&["build", "--native", "app.invar"]).0, Some(0));
+    let (code, out, error) = folder.start("sh", &["-c", "ulimit -v 500000 && ./app"]);
+    assert_eq!((code, out.as_str(), error.as_str()), (Some(0), "45001710000 2 2 kept\n", ""));
 }
 
 #[test]

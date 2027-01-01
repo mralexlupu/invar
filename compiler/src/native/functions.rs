@@ -62,7 +62,7 @@ impl<'a> Writer<'a> {
         let mut inside = Local { name: name.into(), ty: outside.ty, place: field.clone(), shared: None };
         if outside.shared.is_some() {
             let place = self.fresh("%p");
-            let _ = write!(lines, "  {object} = load ptr, ptr {field}\n  {place} = getelementptr {{ i64, ptr, {inner} }}, ptr {object}, i64 0, i32 2\n");
+            let _ = write!(lines, "  {object} = load ptr, ptr {field}\n  {place} = getelementptr {{ i64, ptr, i64, {inner} }}, ptr {object}, i64 0, i32 3\n");
             inside.place = place;
             inside.shared = Some(object);
         }
@@ -76,7 +76,7 @@ impl<'a> Writer<'a> {
     pub(super) fn box_name(&mut self, ty: &Ty) -> String {
         let name = format!("@b{}", self.type_number(ty));
         if self.wanted.insert(name.clone()) {
-            self.jobs.push(Job::Holder(name.clone(), vec![ty.clone()], None));
+            self.jobs.push(Job::Holder(name.clone(), vec![Ty::Int, ty.clone()], None));
         }
         name
     }
@@ -92,8 +92,17 @@ impl<'a> Writer<'a> {
             self.finish(&format!("ptr {show}(ptr %a)"));
         }
         let size = self.size_of(&self.object_type(types, Span::default())?);
+        let mut drop = format!("{name}.drop");
+        if text.is_none() {
+            // A box is in the list of all boxes.
+            drop = format!("{name}.free");
+            self.line("call void @invar_forget_box(ptr %a)");
+            self.line(format!("call void {name}.drop(ptr %a)"));
+            self.end_with("ret void");
+            self.finish(&format!("void {drop}(ptr %a)"));
+        }
         let links = self.links_of(name, types)?;
-        self.declare_kind(name, [&format!("{name}.drop"), &format!("{name}.keep"), &show, "null", "null"], &size, -2, ["null", "null", "null", &links.0, &links.1]);
+        self.declare_kind(name, [&drop, &format!("{name}.keep"), &show, "null", "null"], &size, -2, ["null", "null", "null", &links.0, &links.1]);
         Ok(())
     }
 

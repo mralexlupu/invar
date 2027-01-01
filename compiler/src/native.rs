@@ -51,6 +51,8 @@ declare void @invar_drop(ptr)
 declare void @invar_fail(ptr, ptr) noreturn cold
 declare void @invar_crash_numbers(ptr, i64, i64, i64) noreturn cold
 declare ptr @invar_make_object(ptr)
+declare void @invar_add_box(ptr)
+declare void @invar_forget_box(ptr)
 declare ptr @invar_unique_object(ptr)
 declare ptr @invar_make_list(ptr, i64)
 declare ptr @invar_unique_list(ptr)
@@ -717,10 +719,16 @@ impl<'a> Writer<'a> {
     /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash. The last list has the types of
     /// the elements of a collection, what an entity is like, and the fields that are objects.
     fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, [first, second, entity, links, count]: [&str; 5]) {
+        // The circles that an entity or box is part of are broken by emptying it.
+        let (contents, start) = match name {
+            _ if entity != "null" => (format!("{name}.drop"), 64),
+            _ if name.starts_with("@b") => (format!("{name}.drop"), 24),
+            _ => ("null".into(), 0),
+        };
         let functions = functions.map(|f| format!("ptr {f}")).join(", ");
         let _ = writeln!(
             self.globals,
-            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count} }}"
+            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64, ptr, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count}, ptr {contents}, i64 {start} }}"
         );
     }
 
@@ -984,9 +992,10 @@ impl<'a> Writer<'a> {
         }
         let (place, shared) = if self.variable && self.program.shared.contains(&span) {
             let kind = self.box_name(&value.ty);
-            let object = self.object_of(&kind, std::slice::from_ref(value), span)?;
+            let object = self.object_of(&kind, &[Val::new(Ty::Int, "0"), value.clone()], span)?;
+            self.line(format!("call void @invar_add_box(ptr {object})"));
             self.body.held.push(Held { code: object.clone(), in_place: false, drop: "invar_drop_object", back: None });
-            (self.field_place(&object, std::slice::from_ref(&value.ty), 0, span)?, Some(object))
+            (self.field_place(&object, &[Ty::Int, value.ty.clone()], 1, span)?, Some(object))
         } else {
             let place = self.place(&ty);
             self.line(format!("store {ty} {}, ptr {place}", value.code));

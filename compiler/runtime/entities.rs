@@ -4,6 +4,7 @@
 //! noted in a log, so that it can be undone. After the outermost action, the log also says which rules to check.
 
 use super::collections::{List, Map, Type, invar_list_push, invar_make_list, invar_map_remove, invar_remove_at, invar_unique_list, invar_unique_map};
+use super::circles::{entity_added, entity_gone};
 use super::{Kind, Object, Text, invar_drop_object, invar_keep, make, read, stop};
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
@@ -135,6 +136,15 @@ pub unsafe extern "C" fn invar_reads(entity: *const Entity) {
     state().reads_others |= unsafe { entity != invar_reading };
 }
 
+/// Whether no action is running and no rule is being checked.
+pub(super) fn can_search() -> bool {
+    unsafe { state().marks.is_empty() && invar_reading.is_null() }
+}
+pub(super) fn all_entities() -> impl Iterator<Item = *mut Object> {
+    let some = |entity: *mut Entity| (!entity.is_null()).then_some(entity);
+    std::iter::successors(some(state().first), move |e| some(unsafe { (**e).after })).map(|e| e.cast())
+}
+
 unsafe fn keep(entity: *mut Entity) {
     unsafe { invar_keep(entity.cast()) };
 }
@@ -180,6 +190,7 @@ pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const T
             }
         }
     }
+    entity_added();
 }
 
 fn note_wide(entity: *mut Entity) {
@@ -191,6 +202,7 @@ fn note_wide(entity: *mut Entity) {
 /// An entity is being freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_forget_entity(entity: *mut Entity) {
+    entity_gone();
     let s = state();
     unsafe {
         let Entity { before, after, wide, .. } = *entity;
