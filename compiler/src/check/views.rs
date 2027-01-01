@@ -142,7 +142,7 @@ impl<'a> Checker<'a> {
             let ViewInfo { decl, owner, params, .. } = &self.views[i];
             let (decl, owner, params) = (*decl, owner.map(Ty::Named), params.clone());
             let node = self.node();
-            self.check_defaults(node, &decl.params);
+            self.check_defaults(node, &Vec::new(), &decl.params);
             let span = decl.name.as_ref().map_or(decl.body.span, |n| n.span);
             let what = if decl.name.is_some() { format!("the view `{}`", self.views[i].name()) } else { "a view".into() };
             self.must_be_pure.push((node, span, what));

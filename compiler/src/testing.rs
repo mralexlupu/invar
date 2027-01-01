@@ -186,9 +186,9 @@ impl<'a> Maker<'a> {
                 if length == 0 || self.below(4) == 0 { Value::None } else { self.value(inner, size, depth + 1)? }
             }
             Ty::Tuple(types) => Value::Tuple(parts(types.iter().map(|t| self.value(t, size, depth + 1)).collect::<Option<_>>()?)),
-            Ty::Named(id) => match &self.program.types[*id].kind {
+            Ty::Named(id) | Ty::Generic(id, _) => match &self.program.types[*id].kind {
                 TypeKindInfo::Distinct(base) => Value::Distinct(*id, Rc::new(self.value(base, size, depth)?)),
-                TypeKindInfo::Data(fields) => Value::Data(*id, parts(self.fields(fields, size, depth)?)),
+                TypeKindInfo::Data(fields) => Value::Data(*id, parts(self.fields(&self.program.types[*id].filled(fields, ty.args()), size, depth)?)),
                 TypeKindInfo::Enum(variants) => {
                     let plain: Vec<usize> = (0..variants.len()).filter(|i| variants[*i].1.is_empty()).collect();
                     let index = if depth >= MAX_DEPTH && !plain.is_empty() {
@@ -196,7 +196,7 @@ impl<'a> Maker<'a> {
                     } else {
                         self.below(variants.len())
                     };
-                    Value::Enum(*id, index, parts(self.fields(&variants[index].1, size, depth)?))
+                    Value::Enum(*id, index, parts(self.fields(&self.program.types[*id].filled(&variants[index].1, ty.args()), size, depth)?))
                 }
                 _ => return None,
             },

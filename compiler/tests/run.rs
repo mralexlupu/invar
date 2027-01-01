@@ -332,6 +332,22 @@ fn errors_pass_through_generic_functions() {
 }
 
 #[test]
+fn generic_types_and_extend() {
+    prints(&[
+        ("enum Tree<T: Ord> {\n    Leaf\n    Node(Tree<T> left, T value, Tree<T> right)\n    Tree<T> put(T item) => match self {\n        .Leaf => .Node(.Leaf, item, .Leaf)\n        \
+          .Node(l, v, r) if item < v => .Node(l.put(item), v, r)\n        .Node(l, v, r) => .Node(l, v, r.put(item))\n    }\n    T[] all => match self {\n        .Leaf => []\n        \
+          .Node(l, v, r) => l.all + [v] + r.all\n    }\n}\nTree<Int> tree = .Leaf\nfor n in [3, 1, 2] { tree = tree.put(n) }\nprint(\"{tree.all}\")\nprint(\"{Tree.Leaf.put(\"b\").put(\"a\").all}\")".replace("Tree.Leaf.put(\"b\")", "Tree.Node(.Leaf, \"b\", .Leaf)").as_str(), "[1, 2, 3]\n[\"a\", \"b\"]"),
+        ("data Page<T>(T[] items, Int total = 7)\nPage<Int> p = try json.decode(\"{{\\\"items\\\": [1, 2]}\".replace(\"{{\", \"{\"))\nprint(\"{p}\")\nprint(json.encode(p))".replace("\"{{", "\"\\{").replace("2]}\".replace(\"\\{\", \"{\")", "2]\\}\"").as_str(), "Page(items: [1, 2], total: 7)\n{\"items\":[1,2],\"total\":7}"),
+        ("data Page<T>(T[] items)\nextend Page<Int> {\n    Int sum() => items.sum()\n}\nextend Page<String> {\n    String sum() => items.join(\"+\")\n}\nextend<T> Page<T> {\n    T? last => items.last\n}\n\
+          print(\"{Page([1, 2]).sum()} {Page([\"a\", \"b\"]).sum()} {Page([1, 2]).last}\")", "3 a+b 2"),
+        ("trait Describe {\n    String describe()\n}\ndata Book(String title): Describe {\n    String describe() => title\n}\nextend<T: Describe> T[]: Describe {\n    \
+          String describe() => \"[{map(x => x.describe()).join(\", \")}]\"\n}\nDescribe[] all = [Book(\"a\"), [Book(\"b\"), Book(\"c\")]]\nprint(all.describe())", "[a, [b, c]]"),
+        ("data Bad<T>(T why)\nInt f(Int n) fails Bad<Int> | IoError => if n > 1 { fail Bad(n) } else { n }\n_ = f(5) catch e {\n    match e {\n        Bad(why) => print(\"{why}\")\n        IoError _e => print(\"io\")\n    }\n    0\n}", "5"),
+    ]);
+    assert_eq!(tests("data Page<T>(T[] items)\nenum Tree<T> {\n    Leaf\n    Node(Tree<T> left, T value)\n}\ntest \"t\" for Page<Int> p, Tree<String> t { assert p == p and t == t }"), ["ok"]);
+}
+
+#[test]
 fn long_chains_do_not_crash() {
     prints(&[
         ("data Node(Int n, Node? next)\nNode? list\nInt i\nwhile i < 300000 {\n    list = Node(i, list)\n    i += 1\n}\nlist = none\nprint(\"done\")", "done"),

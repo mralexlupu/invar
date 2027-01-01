@@ -33,6 +33,7 @@ pub(crate) fn saved_types(types: &[TypeInfo], store: usize) -> Result<Vec<usize>
                     Ty::Task(..) | Ty::Scope | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Atomic | Ty::File => problem = Some("it belongs to the running program".into()),
                     Ty::Buffer(_) => problem = Some("a `Buffer` can change outside actions; `freeze` it and keep the list".into()),
                     Ty::Bytes => problem = Some("`Bytes` cannot be saved yet".into()),
+                    Ty::Generic(id, _) => problem = Some(format!("types with type parameters, such as `{}`, cannot be saved yet", types[*id].name)),
                     Ty::Named(id) => match &types[*id].kind {
                         TypeKindInfo::Trait(_) => problem = Some(format!("`{}` can be any type", types[*id].name)),
                         TypeKindInfo::Entity(info) if info.is_store => problem = Some("it holds a store".into()),

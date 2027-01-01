@@ -467,7 +467,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn type_name(&self, ty: &Ty) -> String {
-        if let Ty::Named(id) = ty { self.program.types[*id].name.clone() } else { "a value".into() }
+        if let Some(id) = ty.id() { self.program.types[id].name.clone() } else { "a value".into() }
     }
 
     fn default_value(&mut self, ty: &Type) -> Eval<'a> {
@@ -830,6 +830,10 @@ impl<'a, 'o> Machine<'a, 'o> {
         match self.program.globals.get(&span) {
             Some(Global::Constant(id)) => return self.constant(*id, name, span),
             Some(Global::Function(id)) => return Ok(Value::Func(Rc::new(Func::Declared(*id, None)))),
+            Some(Global::Own) => {
+                let this = env.this.clone().unwrap_or(Value::Void);
+                return self.member(&this, name, span, true)?.map_or_else(|| unsupported(span, &format!("`{name}`")), Ok);
+            }
             _ => {}
         }
         if let Some(slot) = local(env, name) {
@@ -894,7 +898,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             }
             PatternKind::Data { ty, fields } => {
                 let Value::Data(id, parts) = value else { return Ok(false) };
-                self.program.notes.get(&ty.span) == Some(&Ty::Named(*id)) && self.match_all(fields, parts, env)?
+                self.program.notes.get(&ty.span).and_then(Ty::id) == Some(*id) && self.match_all(fields, parts, env)?
             }
             PatternKind::List { before, rest, after } => {
                 let Value::List(items) = value else { return Ok(false) };
@@ -913,10 +917,10 @@ impl<'a, 'o> Machine<'a, 'o> {
                 match (value, self.program.notes.get(&ty.span)) {
                     (Value::None, _) => false,
                     // Only errors are told apart by type, and those are `data` or enums.
-                    (Value::Data(id, _) | Value::Enum(id, ..), Some(Ty::Named(wanted))) => {
+                    (Value::Data(id, _) | Value::Enum(id, ..), Some(Ty::Named(wanted) | Ty::Generic(wanted, _))) => {
                         id == wanted || matches!(self.program.types[*wanted].kind, TypeKindInfo::Trait(_))
                     }
-                    (_, Some(Ty::Named(wanted))) => {
+                    (_, Some(Ty::Named(wanted) | Ty::Generic(wanted, _))) => {
                         !matches!(self.program.types[*wanted].kind, TypeKindInfo::Data(_) | TypeKindInfo::Enum(_))
                     }
                     _ => true,
@@ -1226,7 +1230,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     fn variant(&mut self, span: Span, name: &Name, args: &'a [Arg], env: &mut Env<'a>) -> Eval<'a> {
-        if let Some(Ty::Named(id)) = self.program.notes.get(&span).map(Ty::present)
+        if let Some(Ty::Named(id) | Ty::Generic(id, _)) = self.program.notes.get(&span).map(Ty::present)
             && let TypeKindInfo::Enum(all) = &self.program.types[*id].kind
             && let Some(variant) = all.iter().position(|(n, _)| *n == name.text)
         {
@@ -1338,6 +1342,13 @@ impl<'a, 'o> Machine<'a, 'o> {
                     && let Some((id, promised)) = self.target(&this, name, function.span)?
                 {
                     return self.call_with(id, Some(this), promised, args, span, env).map(Some);
+                }
+                if let (Some(Global::Own), Some(this)) = (self.program.globals.get(&function.span), env.this.clone())
+                    && let Some(Value::Func(func)) = self.member(&this, name, function.span, true)?
+                    && let Func::Library(group, function, this, ty) = &*func
+                {
+                    let values = self.present_args(args, &function.params, env)?;
+                    return self.call_library(group, name, this.clone(), values, *ty, span).map(Some);
                 }
                 let is_field = matches!(&env.this, Some(Value::Entity(e)) if self.part(e, name).is_some())
                     || matches!(&env.this, Some(Value::Data(id, _)) if self.data_field(*id, name).is_some());

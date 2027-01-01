@@ -358,6 +358,95 @@ fn type_parameters_stand_for_errors() {
     }
 }
 
+const GENERIC: &str = "trait Describe {\n String describe()\n}\ndata Book(String title): Describe {\n String describe() => title\n}\n\
+    data Page<T>(T[] items, Int total = 0) {\n T? first => items.first\n Bool has(Int n) => n < items.length\n Page<T> only(Int n) => self with { items: items.take(n) }\n\
+    Page<U> change<U>((T) => U by) => Page(items.map(by), total: total)\n}\n\
+    enum Tree<T: Ord> {\n Leaf\n Node(Tree<T> left, T value, Tree<T> right)\n Int size => match self {\n .Leaf => 0\n .Node(l, _, r) => l.size + 1 + r.size\n }\n}\n";
+
+#[test]
+fn types_with_type_parameters() {
+    for good in [
+        "Page<Book> page = Page([Book(\"a\")], total: 90)\nString? t = page.first?.title\nprint(\"{t}\")",
+        "Int? f() => Page([1, 2]).first",
+        "Page<Int> f() => Page([])",
+        "Page<Describe> f() => Page([Book(\"a\")])",
+        "String[] f() => Page([1]).change(n => \"{n}\").items",
+        "Page<Int> f(Page<Int> p) => p with { total: 3 }",
+        "var! p = Page<Int>([])\nprint(\"{p}\")",
+        "T? f<T>(Page<T> p) => p.only(1).first\nInt? n = f(Page([1]))\nprint(\"{n}\")",
+        "Bool f(Page<Int> a, Page<Int> b) => a == b",
+        "Set<Page<Int>> f(Page<Int> a) => [a]",
+        "Tree<Int> f() => .Node(.Leaf, 5, .Leaf)",
+        "Tree<Int> f() => Tree.Leaf",
+        "var! t = Tree.Node(.Leaf, 5, .Node(.Leaf, 6, .Leaf))\nprint(\"{t.size}\")",
+        "Tree<T> put<T: Ord>(Tree<T> tree, T item) => match tree {\n .Leaf => .Node(.Leaf, item, .Leaf)\n .Node(l, v, r) if item < v => .Node(put(l, item), v, r)\n .Node(l, v, r) => .Node(l, v, put(r, item))\n}\n\
+         print(\"{put(.Leaf, 5).size}\")",
+        "Int f(Tree<Int> t) => match t {\n Tree.Leaf => 0\n Tree.Node(_, v, _) => v\n}",
+        "Int f(Page<Int> p) => match p {\n Page([], _) => 0\n Page([x, ..], _) => x\n}",
+        "data Bad<T>(T why)\nInt f(Int n) fails Bad<Int> => if n > 1 { fail Bad(n) } else { n }\nInt g() => f(1) catch e { e.why }",
+        "data Job<E>(() => void fails E work) {\n void run() fails E { try work() }\n}\nvoid f(Job<IoError> j) fails IoError { try j.run() }",
+        "scope s {\n var! p = Page([1])\n var! t = s.spawn(() => p.items.length)\n print(\"{t.join()}\")\n}",
+        "test \"t\" for Page<Int> p, Tree<Int> t { assert p.items.length + t.size >= 0 }",
+        "data Nest<T>(T item, Nest<T[]>? inner = none)\nBool f(Nest<Int> a) => a == a",
+        "data Pair<A, B>(A a, B b)\nPair<B, A> swap<A, B>(Pair<A, B> p) => Pair(p.b, p.a)\nString f() => swap(swap(Pair(\"a\", 1))).a",
+    ] {
+        accepts(&[&format!("{GENERIC}{good}")]);
+    }
+    for (bad, expected) in [
+        ("void f(Page _p) {}", "`Page` needs 1 type"),
+        ("void f(Page<Int, Int> _p) {}", "`Page` needs 1 type"),
+        ("void f(Page<Int?> _p) {}", "cannot hold optional"),
+        ("void f(Book<Int> _p) {}", "does not take types"),
+        ("var! b = Book<Int>(\"a\")\nprint(\"{b}\")", "does not take types"),
+        ("void f(Tree<Book> _t) {}", "`Tree` needs `T: Ord`, but `Book` has no order"),
+        ("var! t = Tree.Node(.Leaf, Book(\"a\"), .Leaf)\nprint(\"{t}\")", "`Book` has no order"),
+        ("var! p = Page([])\nprint(\"{p}\")", "empty list is not clear"),
+        ("var! t = Tree.Leaf\nprint(\"{t}\")", "type `T` of `Tree.Leaf` is not clear"),
+        ("Page<Describe> f(Page<Book> p) => p", "expected `Page<Describe>`, found `Page<Book>`"),
+        ("Page<Int> f() => Page([\"a\"])", "found `String`"),
+        ("Int f(Page<Int> p) => p.frst ?? 1", "did you mean `first`"),
+        ("Int f(Tree<Int> t) => match t {\n .Node(_, v, _) => v\n}", "does not cover `.Leaf`"),
+        ("Int f(Page<Bool> p) => match p {\n Page([], _) => 0\n Page([true, ..], _) => 1\n}", "does not cover `Page([false, ..], _)`"),
+        ("Bool f(Page<() => Int> a) => a == a", "cannot be compared"),
+        ("void f(Page<Buffer<Int>> p) {\n scope s { s.spawn(() => p.items.length) }\n}", "`Buffer`"),
+        ("store S {\n Page<Int>? p\n}\n_ = S.open(\"x\") catch return", "type parameters, such as `Page`, cannot be saved yet"),
+        ("data Two<T, T>(T a)", "two type parameters named `T`"),
+        ("data Twice<T>(T a) {\n T f<T>(T x) => x\n}", "already has a type parameter `T`"),
+        ("data Bad<T>(T why)\nvoid f(Int n) fails Bad<Int> | Bad<String> {\n if n > 1 { fail Bad(n) }\n fail Bad(\"a\")\n}\n\
+          f(1) catch e {\n match e {\n Bad<Int> b => print(\"{b.why}\")\n _ => print(\"\")\n }\n}", "cannot tell `Bad<Int>` and `Bad<String>` apart"),
+    ] {
+        rejects(&[(&format!("{GENERIC}{bad}"), expected)]);
+    }
+    let (_, errors) = invar::parse("entity E<T>(T item)");
+    assert!(errors[0].message.contains("cannot have type parameters yet"), "{errors:?}");
+}
+
+#[test]
+fn extending_types_with_type_parameters() {
+    for good in [
+        "extend<T: Ord> T[] {\n T? largest => max_by(x => x)\n Bool tops(T x) => largest == x\n}\nprint(\"{[1, 2].largest} {[\"a\"].tops(\"b\")}\")",
+        "extend<T> Page<T> {\n Int count_all() => items.length\n}\nprint(\"{Page([1]).count_all()}\")",
+        "extend Page<Int> {\n Int sum() => items.sum()\n}\nextend Page<String> {\n String sum() => items.join(\"\")\n}\nprint(\"{Page([1]).sum()} {Page([\"a\"]).sum()}\")",
+        "extend<T: Describe> T[]: Describe {\n String describe() => map(x => x.describe()).join(\", \")\n}\nDescribe d = [Book(\"a\")]\nprint(d.describe())\nprint([[Book(\"a\")]].describe())",
+        "extend<T: Describe> Page<T>: Describe {\n String describe() => \"{items.map(x => x.describe())}\"\n}\nString f<T: Describe>(T x) => x.describe()\nprint(f(Page([Book(\"a\")])))",
+        "extend<K: Hash, V> Map<K, V> {\n V[] pick(K[] all) => all.flat_map(k => values().take(if contains_key(k) { 1 } else { 0 }))\n}\nprint(\"{[\"a\": 1].pick([\"a\"])}\")",
+        "extend<T> T[] {\n (T, U)[] with_each<U>(U other) => map(x => (x, other))\n}\nprint(\"{[1].with_each(\"a\")}\")",
+    ] {
+        accepts(&[&format!("{GENERIC}{good}")]);
+    }
+    for (bad, expected) in [
+        ("extend<T: Ord> T[] {\n T? largest => max_by(x => x)\n}\nBook? f(Book[] b) => b.largest", "it needs `T: Ord`, and `T` is `Book` here"),
+        ("extend<T> T {\n Int one() => 1\n}", "type parameter alone"),
+        ("extend<T, U> T[] {\n Int one() => 1\n}", "`U` is not part of"),
+        ("extend<T> T[] {\n Int one() => 1\n}\nextend Int[] {\n Int one() => 2\n}", "already has `one`"),
+        ("extend<T> Page<T> {\n Int total() => 1\n}", "already"),
+        ("extend Page<Int>: Describe {\n String describe() => \"\"\n}", "only some types of this kind"),
+        ("extend<T: Describe> T[]: Describe {\n String describe() => \"\"\n}\nDescribe d = [1]\nprint(d.describe())", "expected `Describe`, found `Int[]`"),
+    ] {
+        rejects(&[(&format!("{GENERIC}{bad}"), expected)]);
+    }
+}
+
 /// Ways to make a checked value disappear again. Each must be caught.
 #[test]
 fn checks_against_none_do_not_outlive_changes() {

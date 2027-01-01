@@ -783,7 +783,7 @@ impl<'a> Checker<'a> {
     }
 
     fn add_type(&mut self, name: &str, version: u32, kind: TypeKindInfo<'a>) -> usize {
-        self.types.push(TypeInfo { name: name.into(), version: Some(version), module: self.module, public: true, kind, foreign: None });
+        self.types.push(TypeInfo { name: name.into(), version: Some(version), generics: Vec::new(), module: self.module, public: true, kind, foreign: None });
         self.types.len() - 1
     }
 
