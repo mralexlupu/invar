@@ -151,7 +151,7 @@ pub fn build_native(code: &str, output: &Path) -> Result<(), String> {
     let result = (|| {
         let [source, runtime, sqlite, made] = ["program.ll", "runtime.o.gz", "sqlite.o.gz", "program"].map(|name| folder.join(name));
         // Only programs with windows or dialogs need the toolkit.
-        let has_window = code.contains("call ptr @invar_run_window(") || code.contains("call ptr @invar_ask_path(");
+        let has_window = ["run_window", "ask_path", "ui_start"].iter().any(|name| code.contains(&format!("call ptr @invar_{name}(")));
         let mut parts = vec![(&source, code.as_bytes()), (&runtime, if has_window { WINDOW } else { RUNTIME })];
         // Only programs that keep stores in files need it.
         if code.contains("call ptr @invar_open_store(") {

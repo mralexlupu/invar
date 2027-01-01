@@ -5,10 +5,13 @@
 
 use super::collections::{List, Map, Type, invar_list_push, invar_make_list, invar_map_remove, invar_remove_at, invar_unique_list, invar_unique_map};
 use super::circles::{entity_added, entity_gone};
+use super::parcels::Room;
 use super::{Kind, Object, Text, invar_drop_object, invar_keep, invar_make_object, make, read, stop};
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
+use std::mem::ManuallyDrop;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// What every entity starts with. Its fields follow, and then the tables of a store.
 #[repr(C)]
@@ -69,9 +72,6 @@ fn has(entity: *const Entity, state: i64) -> bool {
     unsafe { (*entity).state & state != 0 }
 }
 
-/// Room for a value of any type.
-type Room = [u128; 8];
-
 /// One change made by an action. It holds a reference to each entity in it.
 enum Change {
     /// The value that a field had.
@@ -95,7 +95,6 @@ struct Mark {
 struct State {
     first: *mut Entity,
     last: *mut Entity,
-    next_id: i64,
     /// In the order in which they were made.
     stores: Vec<*mut Entity>,
     log: Vec<Change>,
@@ -108,40 +107,50 @@ struct State {
     is_opening: bool,
 }
 
-/// Compiled programs have only one thread so far.
-struct Shared(UnsafeCell<State>);
-unsafe impl Sync for Shared {}
-static STATE: Shared = Shared(UnsafeCell::new(State {
+// Each thread has its own.
+thread_local! {
+    static STATE: UnsafeCell<ManuallyDrop<State>> = const { UnsafeCell::new(ManuallyDrop::new(EMPTY)) };
+}
+const EMPTY: State = State {
     first: null_mut(),
     last: null_mut(),
-    next_id: 1,
     stores: Vec::new(),
     log: Vec::new(),
     marks: Vec::new(),
     wide: Vec::new(),
     reads_others: false,
     is_opening: false,
-}));
+};
+
+/// No two entities have the same one, in whichever task they were made.
+static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
 /// Nobody may hold this while code runs that can get here again: rules, and dropping references.
 #[allow(clippy::mut_from_ref)]
 fn state() -> &'static mut State {
-    unsafe { &mut *STATE.0.get() }
+    STATE.with(|s| unsafe { &mut *s.get() })
 }
 
-/// The entity whose rule is being checked, or null. Compiled code looks here before it reads an entity.
-#[unsafe(no_mangle)]
-pub static mut invar_reading: *const Entity = null();
+// Where this thread has the entity whose rule is being checked, or null. Compiled code looks there before it reads an entity.
+unsafe extern "C" {
+    fn invar_reading_place() -> *mut *const Entity;
+}
+fn reading() -> *const Entity {
+    unsafe { *invar_reading_place() }
+}
+fn set_reading(entity: *const Entity) {
+    unsafe { *invar_reading_place() = entity };
+}
 
 /// Called when a rule is being checked and code reads an entity, or anything that depends on all of them, for null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_reads(entity: *const Entity) {
-    state().reads_others |= unsafe { entity != invar_reading };
+    state().reads_others |= entity != reading();
 }
 
 /// Whether no action is running and no rule is being checked.
 pub(super) fn can_search() -> bool {
-    unsafe { state().marks.is_empty() && invar_reading.is_null() && !state().is_opening }
+    state().marks.is_empty() && reading().is_null() && !state().is_opening
 }
 pub(super) fn all_entities() -> impl Iterator<Item = *mut Object> {
     let some = |entity: *mut Entity| (!entity.is_null()).then_some(entity);
@@ -186,8 +195,7 @@ unsafe fn link(entity: *mut Entity, id: i64) {
 pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const Text, broken: *const Text) {
     let s = state();
     unsafe {
-        link(entity, s.next_id);
-        s.next_id += 1;
+        link(entity, NEXT_ID.fetch_add(1, Ordering::Relaxed));
         if !s.marks.is_empty() {
             keep(entity);
             s.log.push(Change::Created(entity, unadded));
@@ -410,9 +418,9 @@ pub(super) unsafe fn broken_rule(entity: *mut Entity) -> (*const Text, bool) {
     let Some(rules) = info(entity).rules else { return (null(), false) };
     unsafe {
         state().reads_others = false;
-        invar_reading = entity;
+        set_reading(entity);
         let broken = rules(entity);
-        invar_reading = null();
+        set_reading(null());
         (broken, state().reads_others)
     }
 }
@@ -545,7 +553,7 @@ unsafe fn unlink(item: *mut Entity) -> Result<(), String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_many(target: *const Entity, store: &'static Kind, table: usize, field: usize, list: &'static Kind) -> *mut List {
     unsafe {
-        if !invar_reading.is_null() {
+        if !reading().is_null() {
             invar_reads(null());
         }
         let found = invar_make_list(list, 0);
@@ -615,11 +623,11 @@ pub(super) fn set_opening(is_opening: bool) {
     state().is_opening = is_opening;
 }
 pub(super) fn next_id() -> u64 {
-    state().next_id as u64
+    NEXT_ID.load(Ordering::Relaxed) as u64
 }
 /// An `id` of a file is never used again.
 pub(super) fn take_next_id(next: u64) {
-    state().next_id = state().next_id.max(next as i64);
+    NEXT_ID.fetch_max(next as i64, Ordering::Relaxed);
 }
 
 pub(super) struct Changed {
@@ -635,4 +643,20 @@ pub(super) fn changes() -> Vec<Changed> {
         Change::Field(entity, ..) | Change::Created(entity, _) | Change::Added(_, _, entity) | Change::Removed(.., entity) => *entity,
     });
     added.chain(others).map(|entity| Changed { entity, was_removed: has(entity, REMOVED) }).collect()
+}
+
+// ---------------------------------------------------------------- Tasks
+
+pub(super) fn is_acting() -> bool {
+    !state().marks.is_empty()
+}
+/// Undoes what is going on, because the code that did it has crashed.
+pub(super) fn leave_everything() {
+    set_reading(null());
+    while is_acting() {
+        unsafe { invar_undo_action() };
+    }
+}
+pub(super) fn end_thread() {
+    *state() = EMPTY;
 }

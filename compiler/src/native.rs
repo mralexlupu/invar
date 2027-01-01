@@ -1,6 +1,6 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores, windows, optionals, errors, lists, maps, sets, closures, constants, functions,
+//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores, windows, tasks, optionals, errors, lists, maps, sets, closures, constants, functions,
 //! conditions, loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
@@ -15,7 +15,8 @@
 //! - A value whose type is a trait is an object that holds the value itself. Its kind tells the type, and so which function to
 //!   call.
 //! - A generic function is written once for all types that it is used with.
-//! - A function that can fail returns a pair: the error, which is null if all went well, and the result.
+//! - A function that can fail returns a pair: the error, which is null if all went well, and the result. With tasks, all do.
+//! - What changes while the program runs belongs to one thread, and there are as many of it as there are threads.
 
 mod collections;
 mod entities;
@@ -23,6 +24,7 @@ mod functions;
 mod json;
 mod numbers;
 mod stores;
+mod tasks;
 mod traits;
 mod views;
 
@@ -30,6 +32,7 @@ use crate::ast::*;
 use crate::decimal::Decimal;
 use crate::check::{Global, ParamInfo, Program, Target, TypeKindInfo, library};
 use crate::diag::{Diag, Span};
+use crate::hub::STUCK;
 use crate::sources::Sources;
 use crate::types::{Known, Ty, fill_errors};
 use std::collections::{HashMap, HashSet};
@@ -44,7 +47,49 @@ const REASON: char = '\u{1}';
 const MAX_INSTANCES: usize = 10_000;
 
 const RUNTIME: &str = "\
-@invar_stack_end = external global i64
+@invar_stack_end = internal thread_local global i64 0
+@invar_reading = internal thread_local global ptr null
+@invar_seen = internal thread_local global i64 0
+@invar_cancels = external global i64
+@invar_cancelled = external constant { i64, ptr }
+define ptr @invar_stack_end_place() {
+  ret ptr @invar_stack_end
+}
+define ptr @invar_reading_place() {
+  ret ptr @invar_reading
+}
+define ptr @invar_seen_place() {
+  ret ptr @invar_seen
+}
+declare zeroext i1 @invar_go_on()
+declare zeroext i1 @invar_cleaning(i1 zeroext)
+declare zeroext i1 @invar_is_task()
+declare ptr @invar_scope_begin()
+declare ptr @invar_scope_end(ptr, i1 zeroext, ptr, ptr)
+declare ptr @invar_start_task(ptr, ptr, ptr, ptr, ptr, ptr)
+declare ptr @invar_spawn(ptr, ptr, ptr, ptr, ptr, ptr)
+declare ptr @invar_ui_start(ptr, ptr, ptr, ptr, ptr)
+declare void @invar_task_cancel(ptr)
+declare ptr @invar_task_join(ptr, ptr, ptr, ptr)
+declare void @invar_channel(i64, ptr, ptr)
+declare ptr @invar_send(ptr, ptr, ptr, ptr, ptr)
+declare void @invar_close(ptr)
+declare i32 @invar_receive(ptr, ptr, ptr)
+declare ptr @invar_make_mutex(ptr, ptr)
+declare void @invar_mutex_get(ptr, ptr)
+declare ptr @invar_mutex_take(ptr, ptr, ptr)
+declare void @invar_mutex_put(ptr, ptr, ptr)
+declare void @invar_mutex_abandon(ptr)
+declare ptr @invar_make_atomic(i64)
+declare i64 @invar_atomic_get(ptr)
+declare void @invar_atomic_set(ptr, i64)
+declare zeroext i1 @invar_atomic_add(ptr, i64, ptr)
+declare zeroext i1 @invar_atomic_replace(ptr, i64, i64)
+declare zeroext i1 @invar_read_bytes(ptr, ptr)
+declare i64 @invar_byte_count(ptr)
+declare ptr @invar_sha256(ptr)
+declare ptr @invar_hex(ptr)
+declare ptr @invar_walk(ptr, ptr)
 declare i32 @invar_start(ptr)
 declare void @invar_crash(ptr) noreturn cold
 declare void @invar_print(ptr, ptr)
@@ -94,7 +139,6 @@ declare i64 @invar_mix(i64, i64)
 declare i64 @invar_hash_text(ptr)
 declare i64 @invar_hash_object(ptr)
 declare i32 @invar_compare_float(double, double)
-@invar_reading = external global ptr
 declare void @invar_reads(ptr)
 declare void @invar_add_entity(ptr, ptr, ptr)
 declare void @invar_forget_entity(ptr)
@@ -126,8 +170,8 @@ declare i64 @invar_date_part(i64, i32)
 declare zeroext i1 @invar_plus_days(i64, i64, ptr)
 declare zeroext i1 @invar_date_parse(ptr, ptr)
 declare ptr @invar_show_date(i64)
-declare ptr @invar_ask_path(ptr, ptr)
-declare ptr @invar_run_window(ptr, ptr, ptr)
+declare ptr @invar_ask_path(ptr, ptr, ptr)
+declare ptr @invar_run_window(ptr, ptr, ptr, ptr, ptr)
 declare void @invar_enter_view(i64)
 declare void @invar_leave_view()
 declare void @invar_widget(i32, i64, ptr)
@@ -135,7 +179,7 @@ declare void @invar_widget_text(i32, ptr)
 declare void @invar_widget_number(i32, i64)
 declare void @invar_widget_selected(i1 zeroext)
 declare void @invar_widget_key(i64)
-declare void @invar_widget_call(ptr, i1 zeroext)
+declare void @invar_widget_call(ptr, i32)
 declare void @invar_widget_bind(ptr, i32, i64, i64, ptr)
 declare void @invar_open_widget()
 declare void @invar_close_widget()
@@ -248,6 +292,8 @@ struct Held {
     drop: &'static str,
     /// Not a reference, but an element of a `for var` that goes back into its list: its place in `returns`.
     back: Option<usize>,
+    /// Not a reference, but something in `lates`: its place there, counted from 1.
+    late: usize,
 }
 
 /// Where a `try` or `catch` takes the errors of the calls in it.
@@ -302,6 +348,9 @@ struct Body_<'a> {
     handlers: Vec<Handler>,
     chains: Vec<Chain>,
     returns: Vec<collections::Return<'a>>,
+    lates: Vec<tasks::Late<'a>>,
+    /// The `defer`s whose code is being written: what the code around each leaves with, and whether it cleaned up before.
+    deferred: Vec<(Option<Val>, Option<String>)>,
     /// Statements describe widgets.
     in_view: bool,
     bound: Vec<views::Bound>,
@@ -390,10 +439,16 @@ struct Writer<'a> {
     /// The kind of function that writes the parts of a value as JSON, and that which reads them.
     json_writes: &'static str,
     json_reads: &'static str,
+    /// Whether code can be cancelled.
+    has_tasks: bool,
+    /// The function that runs a task for each type of result, as LLVM writes it.
+    runners: HashMap<String, usize>,
     /// What the type parameters of a function that is called stand for. Its defaults can mention them.
     defaults: Known,
     /// Where the `message` of the kind that is declared next is, or 0.
     message_at: String,
+    /// How many fields of it are texts.
+    texts_held: usize,
     /// Names that are being declared can change.
     variable: bool,
     body: Body_<'a>,
@@ -408,6 +463,12 @@ fn refuse<T>(span: Span, what: &str) -> Made<T> {
 
 fn is_signed(ty: &Ty) -> bool {
     !matches!(ty, Ty::Sized(name) if name.starts_with('U'))
+}
+
+/// Whether a program has tasks, or windows, whose handlers are tasks. Without them, its code can be simpler. This looks only for
+/// the words, so it finds all.
+fn has_tasks(sources: &Sources) -> bool {
+    sources.modules.iter().any(|m| m.text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "scope" || word == "ui"))
 }
 
 /// Exactly this number, and not one that was rounded for writing.
@@ -436,8 +497,11 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         numbers: HashMap::new(),
         json_writes: "write",
         json_reads: "read",
+        has_tasks: has_tasks(sources),
+        runners: HashMap::new(),
         defaults: Known::new(),
         message_at: "0".into(),
+        texts_held: 0,
         variable: false,
         body: Body_::default(),
         outer: Vec::new(),
@@ -487,6 +551,7 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
             Job::Holder(name, types, text) => writer.holder(&name, &types, text.as_deref())?,
         }
     }
+    writer.drop_constants()?;
     Ok(format!(
         "{RUNTIME}{}{}{}\ndefine i32 @main() {{\n  %code = call i32 @invar_start(ptr @invar_program)\n  ret i32 %code\n}}\n\
         attributes #0 = {{ \"disable-tail-calls\"=\"true\" }}\n",
@@ -532,7 +597,15 @@ impl<'a> Writer<'a> {
             Ty::Float => "double",
             Ty::Bool => "i1",
             Ty::Char => "i32",
-            Ty::Str | Ty::Errors(_) => "ptr",
+            Ty::Str | Ty::Errors(_) | Ty::Bytes | Ty::Scope | Ty::Atomic => "ptr",
+            Ty::Sender(held) | Ty::Receiver(held) | Ty::Mutex(held) => {
+                self.machine_type(&held)?;
+                "ptr"
+            }
+            Ty::Task(result, _) => {
+                self.machine_type(&result)?;
+                "ptr"
+            }
             Ty::Void => "void",
             // Only closures and entities hold these: the address of their code, and of other entities.
             Ty::Pointer => "ptr",
@@ -579,8 +652,9 @@ impl<'a> Writer<'a> {
     /// What drops a reference to a value, if it is a text or an object.
     fn dropper(&self, ty: &Ty) -> Option<&'static str> {
         match self.bare(ty) {
-            Ty::Str => Some("invar_drop"),
+            Ty::Str | Ty::Bytes => Some("invar_drop"),
             Ty::Optional(inner) => self.dropper(&inner),
+            Ty::Scope | Ty::Atomic | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Task(..) => Some("invar_drop_object"),
             Ty::Errors(_) | Ty::Named(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } => Some("invar_drop_object"),
             _ => None,
         }
@@ -750,25 +824,32 @@ impl<'a> Writer<'a> {
         Ok(format!("ptrtoint (ptr getelementptr ({layout}, ptr null, i64 0, i32 {}) to i64)", i + 2))
     }
 
-    /// Writes the places of the fields that are objects or `none`. Returns the name of the list, and how many there are.
+    /// Writes the places of the fields that are objects or `none`, and then those of texts. Returns the name of the list, and how
+    /// many are objects.
     fn links_of(&mut self, name: &str, types: &[Ty]) -> Made<(String, String)> {
         let mut places = Vec::new();
-        for (i, ty) in types.iter().enumerate() {
-            if self.dropper(ty) == Some("invar_drop_object") {
-                places.push(format!("i64 {}", self.offset_of(types, i)?));
+        let mut count = 0;
+        for drop in ["invar_drop_object", "invar_drop"] {
+            count = places.len();
+            for (i, ty) in types.iter().enumerate() {
+                if self.dropper(ty) == Some(drop) {
+                    places.push(format!("i64 {}", self.offset_of(types, i)?));
+                }
             }
         }
+        self.texts_held = places.len() - count;
         if places.is_empty() {
             return Ok(("null".into(), "0".into()));
         }
         let _ = writeln!(self.globals, "{name}.links = private constant [{} x i64] [{}]", places.len(), places.join(", "));
-        Ok((format!("{name}.links"), places.len().to_string()))
+        Ok((format!("{name}.links"), count.to_string()))
     }
 
     /// `functions` are those for dropping and keeping the fields, for text, for `==` and for the hash. The last list has the types of
     /// the elements of a collection, what an entity is like, and the fields that are objects.
     fn declare_kind(&mut self, name: &str, functions: [&str; 5], size: &str, id: i64, [first, second, entity, links, count]: [&str; 5]) {
         let message = std::mem::replace(&mut self.message_at, "0".into());
+        let texts = std::mem::take(&mut self.texts_held);
         // The circles that an entity or box is part of are broken by emptying it.
         let (contents, start) = match name {
             _ if entity != "null" => (format!("{name}.drop"), 64),
@@ -778,7 +859,7 @@ impl<'a> Writer<'a> {
         let functions = functions.map(|f| format!("ptr {f}")).join(", ");
         let _ = writeln!(
             self.globals,
-            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64, ptr, i64, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count}, ptr {contents}, i64 {start}, i64 {message} }}"
+            "{name} = internal constant {{ ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, i64, ptr, i64, i64, i64 }} {{ {functions}, i64 {size}, i64 {id}, ptr {first}, ptr {second}, ptr {entity}, ptr {links}, i64 {count}, ptr {contents}, i64 {start}, i64 {message}, i64 {texts} }}"
         );
     }
 
@@ -985,7 +1066,7 @@ impl<'a> Writer<'a> {
 
     fn hold(&mut self, value: &Val) {
         if let Some(drop) = self.dropper(&value.ty) {
-            self.body.held.push(Held { code: value.code.clone(), in_place: false, drop, back: None });
+            self.body.held.push(Held { code: value.code.clone(), in_place: false, drop, back: None, late: 0 });
         }
     }
 
@@ -1010,14 +1091,30 @@ impl<'a> Writer<'a> {
 
     /// Drops what came to be held after the first `size`, but remembers it for the other ways out.
     fn leave(&mut self, size: usize) -> Made<()> {
-        for Held { code, in_place, drop, back } in self.body.held[size..].to_vec().into_iter().rev() {
+        self.leave_with(size, None)
+    }
+
+    /// As `leave`, for code that leaves with a value or error, which it has a reference to.
+    fn leave_with(&mut self, size: usize, pending: Option<&Val>) -> Made<()> {
+        if self.body.ended {
+            return Ok(());
+        }
+        let all = self.body.held.clone();
+        for (i, Held { code, in_place, drop, back, late }) in all.iter().cloned().enumerate().skip(size).rev() {
+            // Code that runs here can leave too, and then only the rest is left to drop.
+            self.body.held.truncate(i);
             if let Some(back) = back {
                 self.put_back(back)?;
+                continue;
+            }
+            if late > 0 {
+                self.end_late(late, pending)?;
                 continue;
             }
             let code = if in_place { self.value(format!("load ptr, ptr {code}")) } else { code };
             self.line(format!("call void @{drop}(ptr {code})"));
         }
+        self.body.held = all;
         Ok(())
     }
 
@@ -1044,7 +1141,7 @@ impl<'a> Writer<'a> {
             let kind = self.box_name(&value.ty);
             let object = self.object_of(&kind, &[Val::new(Ty::Int, "0"), value.clone()], span)?;
             self.line(format!("call void @invar_add_box(ptr {object})"));
-            self.body.held.push(Held { code: object.clone(), in_place: false, drop: "invar_drop_object", back: None });
+            self.body.held.push(Held { code: object.clone(), in_place: false, drop: "invar_drop_object", back: None, late: 0 });
             (self.field_place(&object, &[Ty::Int, value.ty.clone()], 1, span)?, Some(object))
         } else {
             let place = self.place(&ty);
@@ -1066,7 +1163,7 @@ impl<'a> Writer<'a> {
 
     fn hold_place(&mut self, ty: &Ty, place: &str) {
         if let Some(drop) = self.dropper(ty) {
-            self.body.held.push(Held { code: place.into(), in_place: true, drop, back: None });
+            self.body.held.push(Held { code: place.into(), in_place: true, drop, back: None, late: 0 });
         }
     }
 
@@ -1086,7 +1183,7 @@ impl<'a> Writer<'a> {
         if let (Some((when, _)), false) = (info.action, name.ends_with(".body")) {
             return self.action(id, name, when, &signature, types);
         }
-        let (fails, result) = (!signature.fails.is_empty(), signature.result);
+        let (fails, result) = (self.can_fail(&signature.fails), signature.result);
         self.body.types = types;
         self.body.result = Some(result.clone());
         self.body.outcome = if fails { Outcome::Returned } else { Outcome::Never };
@@ -1100,6 +1197,7 @@ impl<'a> Writer<'a> {
             self.bind(&written.name.text, &value, written.ty.span)?;
         }
         let written = self.result_type(&result, fails, at)?;
+        self.check_cancelled(at)?;
         match body {
             Body::Expr(value) => {
                 let span = value.span;
@@ -1128,8 +1226,10 @@ impl<'a> Writer<'a> {
         let owner = &self.program.attached[attached];
         let computed = &owner.computed[i];
         self.body.result = Some(computed.ty.clone());
+        let fails = self.can_fail(&[]);
+        self.body.outcome = if fails { Outcome::Returned } else { Outcome::Never };
         let head = self.take_self(&owner.ty, computed.name.span)?;
-        let result = self.known(&computed.ty, computed.name.span)?;
+        let result = self.result_type(&computed.ty, fails, computed.name.span)?;
         let value = self.expr(computed.value)?;
         self.give_back(value, computed.value.span)?;
         self.finish(&format!("{result} @m{attached}.{i}({head})"));
@@ -1152,11 +1252,13 @@ impl<'a> Writer<'a> {
         let fails = self.body.outcome == Outcome::Returned;
         if matches!(result, Ty::Void | Ty::Never) {
             self.drop_value(&value);
+            self.leave_deferred();
             self.leave(0)?;
             self.line(if fails { "ret ptr null" } else { "ret void" });
         } else {
             let value = self.convert(value, &result, span)?;
-            self.leave(0)?;
+            self.leave_deferred();
+            self.leave_with(0, Some(&value))?;
             let ty = self.known(&result, span)?;
             if fails {
                 let both = self.value(format!("insertvalue {{ ptr, {ty} }} {{ ptr null, {ty} undef }}, {ty} {}, 1", value.code));
@@ -1171,17 +1273,28 @@ impl<'a> Writer<'a> {
 
     /// Leaves the function with an error, as `fail` and `try` do.
     fn fail_with(&mut self, error: Val, span: Span) -> Made<()> {
+        self.fail_as(error, None, span)
+    }
+
+    /// As `fail_with`. `problem` is what to say if the error ends the program, where that is not about `span`.
+    fn fail_as(&mut self, error: Val, problem: Option<&str>, span: Span) -> Made<()> {
+        self.leave_deferred();
         match self.body.outcome {
             _ if self.body.ended => {}
             Outcome::Never => return refuse(span, "an error here"),
             Outcome::Ends => {
-                let error = self.show(error, false, span)?;
-                let problem = self.message(span, format!("the program failed with {REASON}"));
-                self.line(format!("call void @invar_fail(ptr {}, ptr {problem})", error.code));
+                if self.body.held.iter().any(|h| h.late > 0) {
+                    self.leave_with(0, Some(&error))?;
+                }
+                if error.code != "@invar_cancelled" {
+                    let error = self.show(error, false, span)?;
+                    let here = self.message(span, format!("the program failed with {REASON}"));
+                    self.line(format!("call void @invar_fail(ptr {}, ptr {})", error.code, problem.unwrap_or(&here)));
+                }
                 self.line("unreachable");
             }
             Outcome::Returned => {
-                self.leave(0)?;
+                self.leave_with(0, Some(&error))?;
                 let result = self.body.result.clone().unwrap_or(Ty::Void);
                 let ty = self.result_type(&result, true, span)?;
                 if ty == "ptr" {
@@ -1200,7 +1313,7 @@ impl<'a> Writer<'a> {
     fn raise(&mut self, error: &str, span: Span) -> Made<()> {
         let Some(Handler { label, place, held }) = self.body.handlers.last() else { return refuse(span, "an error here") };
         let (label, place, held) = (label.clone(), place.clone(), *held);
-        self.leave(held)?;
+        self.leave_with(held, Some(&Val::new(Ty::Errors(Vec::new()), error)))?;
         self.line(format!("store ptr {error}, ptr {place}"));
         self.jump(&label);
         Ok(())
@@ -1220,11 +1333,15 @@ impl<'a> Writer<'a> {
     fn constant(&mut self, id: usize) -> Made<()> {
         let value = self.program.constants[id];
         self.line(format!("store i8 1, ptr @c{id}.state"));
+        let was_cleaning = if self.has_tasks { Some(self.value("call zeroext i1 @invar_cleaning(i1 zeroext true)")) } else { None };
         let made = self.expr(value)?;
         let wanted = self.program.constant_types.get(id).cloned().unwrap_or(Ty::Unknown);
         let made = self.convert(made, &wanted, value.span)?;
         let ty = self.known(&wanted, value.span)?;
         self.line(format!("store {ty} {}, ptr @c{id}", made.code));
+        if let Some(was_cleaning) = was_cleaning {
+            self.line(format!("call zeroext i1 @invar_cleaning(i1 zeroext {was_cleaning})"));
+        }
         self.line(format!("store i8 2, ptr @c{id}.state"));
         self.give_back(Val::void(), value.span)?;
         self.finish(&format!("void @c{id}.make()"));
@@ -1238,7 +1355,7 @@ impl<'a> Writer<'a> {
             None => {
                 let ty = self.program.constant_types.get(id).cloned().unwrap_or(Ty::Unknown);
                 let written = self.known(&ty, span)?;
-                let _ = writeln!(self.globals, "@c{id} = internal global {written} zeroinitializer\n@c{id}.state = internal global i8 0");
+                let _ = writeln!(self.globals, "@c{id} = internal thread_local global {written} zeroinitializer\n@c{id}.state = internal thread_local global i8 0");
                 self.constants.insert(id, ty.clone());
                 self.jobs.push(Job::Constant(id));
                 ty
@@ -1251,6 +1368,7 @@ impl<'a> Writer<'a> {
         self.label_after_jump(&make);
         let running = self.value(format!("icmp eq i8 {state}, 1"));
         self.crash_if(&running, span, format!("the constant `{name}` needs its own value"));
+        self.guard_constant(&ty, name, span);
         self.line(format!("call void @c{id}.make()"));
         self.label(&ready);
         self.load(ty, &format!("@c{id}"), span)
@@ -1312,6 +1430,7 @@ impl<'a> Writer<'a> {
                 self.scoped(|w| {
                     let held = w.body.held.len();
                     w.condition(name, condition, &run, &end)?;
+                    w.check_cancelled(stmt.span)?;
                     w.loop_body(body, &test, &end, held)
                 })?;
                 self.jump(&test);
@@ -1322,10 +1441,18 @@ impl<'a> Writer<'a> {
                 ExprKind::Range { .. } => self.for_range(pattern, items, body),
                 _ => self.for_each(*variable, pattern, items, body),
             },
-            StmtKind::Use { .. } => refuse(stmt.span, "`use`"),
-            StmtKind::Defer(_) => refuse(stmt.span, "`defer`"),
+            StmtKind::Use { name, value, close } => {
+                let value = self.expr(value)?;
+                self.bind(&name.text, &value, name.span)?;
+                self.defer(close);
+                Ok(())
+            }
+            StmtKind::Defer(body) => {
+                self.defer(body);
+                Ok(())
+            }
             StmtKind::Assert { .. } => refuse(stmt.span, "`assert`"),
-            StmtKind::Scope { .. } => refuse(stmt.span, "a scope"),
+            StmtKind::Scope { name, body } => self.scope(name, body, stmt.span),
             StmtKind::Widget { widget, children } => match &widget.kind {
                 ExprKind::Call { function, args, .. } => self.widget(function, args, Some(children)),
                 _ => self.widget(widget, &[], Some(children)),
@@ -1392,6 +1519,7 @@ impl<'a> Writer<'a> {
         self.split(&some, &run, &done);
         self.label_after_jump(&run);
         self.scoped(|w| {
+            w.check_cancelled(pattern.span)?;
             if let Some(name) = name {
                 let now = w.value(format!("load i64, ptr {index}"));
                 w.bind(name, &Val::new(Ty::Int, now), pattern.span)?;
@@ -1515,7 +1643,7 @@ impl<'a> Writer<'a> {
                 Val::never()
             }
             ExprKind::Break | ExprKind::Continue => {
-                let Some(Loop { next, end, held }) = self.body.loops.last() else { return refuse(span, "this") };
+                let Some(Loop { next, end, held }) = self.body.loops.last() else { return refuse(span, "this in a `defer`") };
                 let (to, held) = (if expr.kind == ExprKind::Break { end.clone() } else { next.clone() }, *held);
                 self.leave(held)?;
                 self.jump(&to);
@@ -1673,9 +1801,14 @@ impl<'a> Writer<'a> {
                 self.drop_value(&value);
                 return Ok(Val::new(Ty::Str, text));
             }
+            Ty::Bytes => {
+                let text = self.value(format!("call ptr @invar_hex(ptr {})", value.code));
+                self.drop_value(&value);
+                return Ok(Val::new(Ty::Str, text));
+            }
             Ty::Range => return Ok(Val::new(Ty::Str, self.text("a range"))),
             _ if !quoted && self.is_trait(&value.ty) => return self.show_wrapped(value, span),
-            Ty::Named(_) | Ty::Errors(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } => {
+            Ty::Named(_) | Ty::Errors(_) | Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Entry(..) | Ty::Tuple(_) | Ty::Func { .. } | Ty::Scope | Ty::Atomic | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Task(..) => {
                 self.known(&value.ty, span)?;
                 let text = self.value(format!("call ptr @invar_show_object(ptr {})", value.code));
                 self.drop_value(&value);
@@ -2265,6 +2398,9 @@ impl<'a> Writer<'a> {
         if name == "Date" {
             return self.make_date(args, span);
         }
+        if matches!(name.as_str(), "channel" | "Mutex" | "Atomic") {
+            return self.make_shared(name, args, span);
+        }
         if name != "print" {
             if self.program.values.contains_key(&function.span) {
                 let function = self.expr(function)?;
@@ -2350,12 +2486,12 @@ impl<'a> Writer<'a> {
         for value in values {
             list.push(format!("{} {}", self.known(&value.ty, span)?, value.code));
         }
-        let fails = !signature.fails.is_empty();
+        let fails = self.can_fail(&signature.fails);
         let written = self.result_type(&signature.result, fails, span)?;
         let call = format!("call {written} {name}({})", list.join(", "));
         if fails {
             let both = self.value(call);
-            return self.outcome_of(&both, &written, &signature.result, true, span);
+            return self.outcome_of(&both, &written, &signature.result, !signature.fails.is_empty(), span);
         }
         match signature.result {
             Ty::Void => self.line(call),
@@ -2451,8 +2587,9 @@ impl<'a> Writer<'a> {
                 }
                 self.guard_stack(span);
                 let result = attached.computed[place].ty.clone();
-                let call = format!("call {} @m{i}.{place}({} {})", self.known(&result, span)?, self.known(&value.ty, span)?, value.code);
-                return Ok(Val::new(result, self.value(call)));
+                let written = self.result_type(&result, self.has_tasks, span)?;
+                let both = self.value(format!("call {written} @m{i}.{place}({} {})", self.known(&value.ty, span)?, value.code));
+                return if self.has_tasks { self.outcome_of(&both, &written, &result, false, span) } else { Ok(Val::new(result, both)) };
             }
         }
         if let Some(Target::Attached(ty)) = self.program.targets.get(&span)
@@ -2496,6 +2633,13 @@ impl<'a> Writer<'a> {
                     return Ok(Some(Val::new(ty, self.value(format!("call ptr @invar_args(ptr {kind})")))));
                 }
                 None if first == "ui" => return self.ui(name, args, span).map(Some),
+                None if first == "hash" && name.text == "sha256" => {
+                    let slot = Slot { name: "data", ty: Some(Ty::Bytes), default: None };
+                    let Some(values) = self.args(args.unwrap_or(&[]), &[slot], None, span)? else { return Ok(Some(Val::never())) };
+                    let hash = self.value(format!("call ptr @invar_sha256(ptr {})", values[0].code));
+                    self.drop_value(&values[0]);
+                    return Ok(Some(Val::new(Ty::Bytes, hash)));
+                }
                 None if first == "json" => return self.json(name, args, span).map(Some),
                 None if first == "fs" => return self.files(name, args, span).map(Some),
                 None => return refuse(span, &format!("`{first}.{}`", name.text)),
@@ -2561,10 +2705,21 @@ impl<'a> Writer<'a> {
     }
 
     fn files(&mut self, name: &'a Name, args: Option<&'a [Arg]>, span: Span) -> Made {
-        let (Some(args), "read_text" | "write_text") = (args, name.text.as_str()) else { return refuse(span, &format!("`fs.{}`", name.text)) };
+        if let (Some(args), "walk") = (args, name.text.as_str()) {
+            let Some(values) = self.args(args, &[Slot { name: "folder", ty: Some(Ty::Str), default: None }], None, span)? else { return Ok(Val::never()) };
+            let ty = Ty::List(Box::new(Ty::Str));
+            let kind = self.shape_name(&ty);
+            let found = self.value(format!("call ptr @invar_walk(ptr {}, ptr {kind})", values[0].code));
+            self.drop_value(&values[0]);
+            self.hold(&Val::new(ty.clone(), found.clone()));
+            self.check_cancelled(span)?;
+            self.body.held.pop();
+            return Ok(Val::new(ty, found));
+        }
+        let (Some(args), "read_text" | "read_bytes" | "write_text") = (args, name.text.as_str()) else { return refuse(span, &format!("`fs.{}`", name.text)) };
         let Some(error) = self.program.type_names.get("IoError").copied().flatten() else { return refuse(span, "`IoError`") };
         let slots = ["path", "text"].map(|name| Slot { name, ty: Some(Ty::Str), default: None });
-        let reads = name.text == "read_text";
+        let reads = name.text != "write_text";
         let Some(values) = self.args(args, if reads { &slots[..1] } else { &slots }, None, span)? else { return Ok(Val::never()) };
         let out = self.place("ptr");
         let list = values.iter().map(|v| format!("ptr {}, ", v.code)).collect::<String>();
@@ -2579,7 +2734,7 @@ impl<'a> Writer<'a> {
         let error = self.object(error, 0, &[Val::new(Ty::Str, message)], span)?;
         self.raise(&error.code, span)?;
         self.label_after_jump(&fine);
-        Ok(if reads { Val::new(Ty::Str, self.value(format!("load ptr, ptr {out}"))) } else { Val::void() })
+        Ok(if reads { Val::new(if name.text == "read_text" { Ty::Str } else { Ty::Bytes }, self.value(format!("load ptr, ptr {out}"))) } else { Val::void() })
     }
 
     /// A property or function of a value, or of a type such as `Int`.
@@ -2600,6 +2755,9 @@ impl<'a> Writer<'a> {
             let present = self.is_present(&value, span)?;
             self.go_on_if(&present, &label, held)?;
             value = self.unwrap(&value, span)?;
+        }
+        if matches!(value.ty, Ty::Scope | Ty::Bytes | Ty::Atomic | Ty::Sender(_) | Ty::Receiver(_) | Ty::Mutex(_) | Ty::Task(..)) {
+            return self.shared_call(value, &name.text, args, span);
         }
         if name.text == "saved" && args.is_some() && self.entity(&value.ty).is_some_and(|e| e.is_store) {
             return self.wait_until_saved(&value, span);

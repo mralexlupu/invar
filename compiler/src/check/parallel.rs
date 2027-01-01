@@ -180,6 +180,7 @@ impl Checker<'_> {
                 let ty = self.separate(|c| c.closure(params, &[], body, None, value.span));
                 let border = self.body.borders.pop().expect("added above");
                 self.close_border(border, value.span);
+                self.values.insert(value.span, ty.clone());
                 ty
             }
             ExprKind::Name(function) if self.local(function).is_none() && self.names.functions.contains_key(function) => {

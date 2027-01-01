@@ -11,6 +11,9 @@ mod dates;
 #[path = "../src/decimal.rs"]
 mod decimal;
 mod entities;
+#[allow(dead_code)]
+#[path = "../src/hub.rs"]
+mod hub;
 mod json;
 #[allow(dead_code)]
 #[path = "../src/json_text.rs"]
@@ -19,11 +22,17 @@ mod numbers;
 #[allow(dead_code)]
 #[path = "../src/shapes.rs"]
 mod shapes;
+mod parcels;
+mod sha256;
 mod sqlite;
+mod stacks;
 #[allow(dead_code)]
 #[path = "../src/storage.rs"]
 mod storage;
 mod stores;
+mod tasks;
+#[path = "../src/walk.rs"]
+mod walk;
 
 // What only the version of the runtime for programs with windows has. In tests, the windows are somewhere else.
 #[cfg(any(feature = "window", feature = "remote"))]
@@ -45,26 +54,17 @@ mod remote;
 /// As the toolkit knows this crate when it is part of the compiler.
 #[cfg(feature = "window")]
 extern crate self as invar;
-/// What `ui` wakes when something has happened. The program only waits for the window, so nobody has to be told.
-#[cfg(any(feature = "window", feature = "remote"))]
-mod tasks {
-    pub struct Hub;
-    impl Hub {
-        pub fn new() -> std::sync::Arc<Hub> {
-            std::sync::Arc::new(Hub)
-        }
-        pub fn poke(&self) {}
-    }
-}
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::cell::Cell;
 use std::io::Write;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// As much as the interpreter allows, and some more for this runtime's own needs.
 const MAX_STACK: usize = 192 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024 * 1024;
+const TASK_STACK: usize = 64 * 1024 * 1024;
 
 /// A piece of text: this, and then its bytes.
 #[repr(C)]
@@ -81,6 +81,15 @@ fn layout(length: usize) -> Layout {
 }
 
 fn make(parts: &[&str]) -> *mut Text {
+    let mut parts = parts.iter().map(|p| p.as_bytes());
+    // Nearly all have only a few.
+    match parts.len() {
+        1 => make_bytes(&[parts.next().unwrap_or_default()]),
+        _ => make_bytes(&parts.collect::<Vec<_>>()),
+    }
+}
+
+fn make_bytes(parts: &[&[u8]]) -> *mut Text {
     let length = parts.iter().map(|p| p.len()).sum();
     let layout = layout(length);
     // SAFETY: the block has room for the header and all parts.
@@ -99,14 +108,15 @@ fn make(parts: &[&str]) -> *mut Text {
     }
 }
 
-/// SAFETY: compiled code passes only text that it holds a reference to, and that text is always UTF-8.
-unsafe fn read<'t>(text: *const Text) -> &'t str {
-    unsafe { str::from_utf8_unchecked(std::slice::from_raw_parts(text.cast::<u8>().add(HEADER), (*text).length)) }
+/// The bytes of a text, or of a value of `Bytes`, which looks the same.
+unsafe fn raw<'t>(text: *const Text) -> &'t [u8] {
+    unsafe { std::slice::from_raw_parts(text.cast::<u8>().add(HEADER), (*text).length) }
 }
 
-/// The lowest address that the program's stack may reach.
-#[unsafe(no_mangle)]
-pub static invar_stack_end: AtomicUsize = AtomicUsize::new(0);
+/// SAFETY: compiled code passes only text that it holds a reference to, and that text is always UTF-8.
+unsafe fn read<'t>(text: *const Text) -> &'t str {
+    unsafe { str::from_utf8_unchecked(raw(text)) }
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn invar_start(program: extern "C" fn()) -> i32 {
@@ -120,10 +130,14 @@ pub extern "C" fn invar_start(program: extern "C" fn()) -> i32 {
         // Writing to a closed pipe is an error that the program reports, and not a silent end.
         unsafe { signal(SIGPIPE, SIG_IGN) };
     }
+    let problem = Arc::new(Mutex::new(None));
+    let slot = problem.clone();
     let run = move || {
-        let here = 0u8;
-        invar_stack_end.store((&raw const here as usize).saturating_sub(MAX_STACK), Ordering::Relaxed);
+        tasks::begin_program();
         program();
+        let _ = std::io::stdout().flush();
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = stores::finish(None);
+        tasks::end_thread();
     };
     let thread = std::thread::Builder::new().stack_size(STACK_SIZE);
     #[cfg(any(feature = "window", feature = "remote"))]
@@ -134,14 +148,11 @@ pub extern "C" fn invar_start(program: extern "C" fn()) -> i32 {
         eprintln!("error: cannot start the program: {error}");
         return 1;
     }
-    let _ = std::io::stdout().flush();
-    match stores::finish(None) {
-        Some(problem) => {
-            eprintln!("{problem}");
-            1
-        }
-        None => 0,
+    let problem = problem.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(problem) = &problem {
+        eprintln!("{problem}");
     }
+    i32::from(problem.is_some())
 }
 
 /// Ends the program because of a bug in it.
@@ -150,7 +161,12 @@ pub unsafe extern "C" fn invar_crash(message: *const Text) -> ! {
     stop(unsafe { read(message) })
 }
 
+/// As `crash_now`, after the other tasks have cleaned up.
 fn stop(message: &str) -> ! {
+    tasks::crash(message)
+}
+
+fn crash_now(message: &str) -> ! {
     let _ = std::io::stdout().flush();
     // What was done before still counts.
     let message = stores::finish(Some(message.into())).unwrap_or_default();
@@ -217,6 +233,8 @@ pub struct Kind {
     /// For an error: where its `message` is, which is all that the user of a program sees. 0 if it has none.
     #[allow(dead_code)]
     message: usize,
+    /// How many places of texts follow those in `links`.
+    text_count: usize,
 }
 
 // The `id` of kinds that are not declared types.
@@ -224,6 +242,8 @@ pub struct Kind {
 const FUNCTION: i64 = -2;
 const LIST: i64 = -3;
 const MAP: i64 = -4;
+/// A task, or something that tasks share.
+const HANDLE: i64 = -5;
 
 /// Calls a function with every object that an object holds itself. Some may be null.
 unsafe fn for_each_held(object: *const Object, mut work: impl FnMut(*const Object)) {
@@ -232,6 +252,7 @@ unsafe fn for_each_held(object: *const Object, mut work: impl FnMut(*const Objec
         match kind.id {
             LIST => (*object.cast::<collections::List>()).for_each_held(&mut work),
             MAP => (*object.cast::<collections::Map>()).for_each_held(&mut work),
+            HANDLE => tasks::held_by_handle(object, &mut work),
             _ => {
                 for i in 0..kind.link_count {
                     work(*object.cast::<u8>().add(*kind.links.add(i)).cast::<*const Object>());
@@ -261,12 +282,14 @@ pub extern "C" fn invar_make_object(kind: &'static Kind) -> *mut Object {
     }
 }
 
-/// Objects without references, each of which leads to the next.
-static UNUSED: AtomicPtr<Object> = AtomicPtr::new(null_mut());
-static IS_FREEING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Objects without references, each of which leads to the next.
+    static UNUSED: Cell<*mut Object> = const { Cell::new(null_mut()) };
+    static IS_FREEING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Does nothing for `none`. Objects are freed one after another and not within each other, so a long chain of them needs
-/// no more stack than a short one. Compiled programs have only one thread so far.
+/// no more stack than a short one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_drop_object(object: *mut Object) {
     unsafe {
@@ -277,22 +300,21 @@ pub unsafe extern "C" fn invar_drop_object(object: *mut Object) {
         if (*object).counter > 0 {
             return;
         }
-        (*object).counter = UNUSED.load(Ordering::Relaxed) as i64;
-        UNUSED.store(object, Ordering::Relaxed);
-        if IS_FREEING.swap(true, Ordering::Relaxed) {
+        (*object).counter = UNUSED.replace(object) as i64;
+        if IS_FREEING.replace(true) {
             return;
         }
         loop {
-            let next = UNUSED.load(Ordering::Relaxed);
+            let next = UNUSED.get();
             if next.is_null() {
                 break;
             }
-            UNUSED.store((*next).counter as *mut Object, Ordering::Relaxed);
+            UNUSED.set((*next).counter as *mut Object);
             let kind = (*next).kind;
             (kind.drop_fields)(next);
             dealloc(next.cast(), object_layout(kind.size));
         }
-        IS_FREEING.store(false, Ordering::Relaxed);
+        IS_FREEING.set(false);
     }
 }
 
@@ -418,7 +440,8 @@ pub unsafe extern "C" fn invar_parse_float(text: *const Text, out: *mut f64) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_read_text(path: *const Text, out: *mut *mut Text) -> bool {
     let path = unsafe { read(path) };
-    let result = std::fs::read_to_string(path);
+    let from = path.to_string();
+    let result = tasks::blocking(move || std::fs::read_to_string(from));
     let text = match &result {
         Ok(text) => make(&[text]),
         Err(error) => make(&[&format!("cannot read {path}: {error}")]),
@@ -430,13 +453,50 @@ pub unsafe extern "C" fn invar_read_text(path: *const Text, out: *mut *mut Text)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_write_text(path: *const Text, text: *const Text, out: *mut *mut Text) -> bool {
     let (path, text) = unsafe { (read(path), read(text)) };
-    match std::fs::write(path, text) {
+    let (to, text) = (path.to_string(), text.to_string());
+    match tasks::blocking(move || std::fs::write(to, text)) {
         Ok(()) => true,
         Err(error) => {
             unsafe { *out = make(&[&format!("cannot write {path}: {error}")]) };
             false
         }
     }
+}
+
+/// As `invar_read_text`, for a value of `Bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_read_bytes(path: *const Text, out: *mut *mut Text) -> bool {
+    let path = unsafe { read(path) };
+    let from = path.to_string();
+    let result = tasks::blocking(move || std::fs::read(from));
+    let made = match &result {
+        Ok(bytes) => make_bytes(&[bytes]),
+        Err(error) => make(&[&format!("cannot read {path}: {error}")]),
+    };
+    unsafe { *out = made };
+    result.is_ok()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_byte_count(bytes: *const Text) -> i64 {
+    unsafe { raw(bytes) }.len() as i64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_sha256(bytes: *const Text) -> *mut Text {
+    make_bytes(&[&sha256::sha256(unsafe { raw(bytes) })])
+}
+/// Two digits for each byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_hex(bytes: *const Text) -> *mut Text {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let digits: Vec<u8> = unsafe { raw(bytes) }.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]).collect();
+    make_bytes(&[&digits])
+}
+/// Every file in a folder and the folders inside it. `kind` is that of `String[]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_walk(folder: *const Text, kind: &'static Kind) -> *mut collections::List {
+    let (folder, token) = (unsafe { read(folder) }.to_string(), tasks::token());
+    let found = tasks::blocking(move || walk::find_files(folder, &token));
+    collections::texts(kind, found.iter().map(String::as_str))
 }
 
 // ---------------------------------------------------------------- Text

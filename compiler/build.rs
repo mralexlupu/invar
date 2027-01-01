@@ -6,7 +6,7 @@ use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
 /// Its modules, some of which the interpreter uses too. Only those in `runtime` export functions.
-const MORE: [&str; 13] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "runtime/sqlite.rs", "runtime/stores.rs", "runtime/windows.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs", "src/shapes.rs", "src/storage.rs"];
+const MORE: [&str; 19] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "runtime/sqlite.rs", "runtime/stores.rs", "runtime/windows.rs", "runtime/tasks.rs", "runtime/parcels.rs", "runtime/stacks.rs", "runtime/sha256.rs", "src/hub.rs", "src/walk.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs", "src/shapes.rs", "src/storage.rs"];
 
 /// What only the version with windows has.
 const WINDOW: [&str; 6] = ["window/Cargo.toml", "window/Cargo.lock", "src/fields.rs", "src/ui.rs", "src/desktop.rs", "src/desktop/keyboard.rs"];
@@ -38,7 +38,7 @@ fn main() {
     let exported: Vec<&str> = source.split("extern \"C\" fn ").skip(1).filter_map(|rest| rest.split(['(', '<']).next()).filter(|name| name.starts_with("invar_")).collect();
     let shrink = |library: &Path, to: &str| {
         let mut ld = Command::new("ld");
-        ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_stack_end", "-u", "invar_reading"]);
+        ld.args(["-r", "--gc-sections", "-s", "--entry", "invar_start", "-u", "invar_cancels", "-u", "invar_cancelled"]);
         for name in &exported {
             ld.args(["-u", name]);
         }

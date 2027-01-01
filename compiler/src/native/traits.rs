@@ -121,7 +121,7 @@ impl<'a> Writer<'a> {
     fn dispatcher(&mut self, i: usize, function: &'a Function) -> Made<()> {
         let span = function.name.span;
         let Some(signature) = self.promise(function) else { return refuse(span, "this function of a trait") };
-        let fails = !signature.fails.is_empty();
+        let fails = self.can_fail(&signature.fails);
         self.body.result = Some(signature.result.clone());
         self.body.outcome = if fails { Outcome::Returned } else { Outcome::Never };
         let (mut head, mut args) = (vec!["ptr %self".to_string()], Vec::new());

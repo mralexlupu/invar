@@ -12,6 +12,7 @@ use super::entities::{all_entities, can_search};
 use super::{Kind, Object, for_each_held, invar_drop_object};
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 
 /// A search does not pay before there are this many entities and boxes.
 const FEW: usize = 1000;
@@ -31,14 +32,15 @@ struct State {
     search_at: usize,
 }
 
-/// Compiled programs have only one thread so far.
-struct Shared(UnsafeCell<State>);
-unsafe impl Sync for Shared {}
-static STATE: Shared = Shared(UnsafeCell::new(State { boxes: Vec::new(), entities: 0, search_at: FEW }));
+// Each thread has its own.
+thread_local! {
+    static STATE: UnsafeCell<ManuallyDrop<State>> = const { UnsafeCell::new(ManuallyDrop::new(EMPTY)) };
+}
+const EMPTY: State = State { boxes: Vec::new(), entities: 0, search_at: FEW };
 
 #[allow(clippy::mut_from_ref)]
 fn state() -> &'static mut State {
-    unsafe { &mut *STATE.0.get() }
+    STATE.with(|s| unsafe { &mut *s.get() })
 }
 
 #[unsafe(no_mangle)]
@@ -53,11 +55,20 @@ pub unsafe extern "C" fn invar_forget_box(holder: *mut Holder) {
     let s = state();
     unsafe {
         let place = (*holder).place;
+        if place == ALONE {
+            return;
+        }
         s.boxes.swap_remove(place);
         if let Some(moved) = s.boxes.get(place) {
             (**moved).place = place;
         }
     }
+}
+
+/// The place of a box that is in no list. Its variable never changes, so it is part of no circle.
+const ALONE: usize = usize::MAX;
+pub(super) unsafe fn leave_out(holder: *mut Holder) {
+    unsafe { (*holder).place = ALONE };
 }
 
 pub(super) fn entity_added() {
@@ -147,4 +158,8 @@ pub extern "C" fn invar_free_circles() {
     }
     let s = state();
     s.search_at = ((s.boxes.len() + s.entities) * 2).max(FEW);
+}
+
+pub(super) fn end_thread() {
+    *state() = EMPTY;
 }

@@ -21,7 +21,7 @@ pub struct Type {
     hash: unsafe extern "C" fn(*const u8) -> u64,
     /// Negative, zero or positive. `None` if elements have no order.
     compare: Option<unsafe extern "C" fn(*const u8, *const u8) -> i32>,
-    /// Not 0 if an element is an object or `none`.
+    /// 1 if an element is an object or `none`, 2 if it is a text or `none`, and otherwise 0.
     holds: i64,
 }
 
@@ -30,7 +30,10 @@ impl Type {
         self.size
     }
     pub(super) fn holds_objects(&self) -> bool {
-        self.holds != 0
+        self.holds == 1
+    }
+    pub(super) fn holds_text(&self) -> bool {
+        self.holds == 2
     }
     #[allow(dead_code)]
     pub(super) unsafe fn same(&self, a: *const u8, b: *const u8) -> bool {
@@ -126,6 +129,17 @@ impl Row {
             (0..self.length).for_each(|i| work(unsafe { *self.at(ty, i).cast::<*const Object>() }));
         }
     }
+    /// The same elements, without a reference for each. Notes the places of those that have to be copied too.
+    unsafe fn raw_copy(&self, ty: &Type, slots: &mut Vec<(*mut *mut Object, bool)>) -> Row {
+        let mut new = Row::new();
+        new.reserve(ty, self.length);
+        unsafe { new.data.copy_from_nonoverlapping(self.data, self.length * ty.size) };
+        new.length = self.length;
+        if ty.holds != 0 {
+            slots.extend((0..self.length).map(|i| (new.at(ty, i).cast(), ty.holds_text())));
+        }
+        new
+    }
     unsafe fn free(&mut self, ty: &Type) {
         unsafe {
             if ty.drop.is_some() {
@@ -173,6 +187,11 @@ impl List {
     }
     pub(super) fn element(&self, i: usize) -> *const u8 {
         self.row.at(elements(self), i)
+    }
+    pub(super) unsafe fn raw_copy(&self, slots: &mut Vec<(*mut *mut Object, bool)>) -> *mut List {
+        let list = invar_make_object(self.object.kind).cast::<List>();
+        unsafe { (&raw mut (*list).row).write(self.row.raw_copy(elements(self), slots)) };
+        list
     }
     /// Only for a list that nobody else holds.
     pub(super) unsafe fn insert(&mut self, i: usize, element: *const u8) {
@@ -330,7 +349,7 @@ pub unsafe extern "C" fn invar_list_hash(object: *const Object) -> u64 {
 
 // ---------------------------------------------------------------- Lists of text
 
-fn texts<'t>(kind: &'static Kind, parts: impl Iterator<Item = &'t str>) -> *mut List {
+pub(super) fn texts<'t>(kind: &'static Kind, parts: impl Iterator<Item = &'t str>) -> *mut List {
     let list = invar_make_list(kind, 0);
     for part in parts {
         let text = make(&[part]);
@@ -454,6 +473,18 @@ impl Map {
             if let Some(ty) = second(self.object.kind) {
                 inside(self).values.for_each_held(ty, work);
             }
+        }
+    }
+    pub(super) unsafe fn raw_copy(&self, slots: &mut Vec<(*mut *mut Object, bool)>) -> *mut Map {
+        let kind = self.object.kind;
+        unsafe {
+            let old = inside(self);
+            let keys = old.keys.raw_copy(first(kind), slots);
+            let values = second(kind).map_or_else(Row::new, |ty| old.values.raw_copy(ty, slots));
+            let map = invar_make_object(kind).cast::<Map>();
+            let inside = Inside { keys, values, hashes: old.hashes.clone(), places: old.places.clone() };
+            (&raw mut (*map).inside).write(Box::into_raw(Box::new(inside)));
+            map
         }
     }
     /// Drops a key that did not get into the map.

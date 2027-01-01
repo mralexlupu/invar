@@ -3,7 +3,7 @@
 use crate::ast::{Function, Passing, ResultType};
 use crate::check::{TypeInfo, TypeKindInfo, has_attribute};
 use crate::run::Machine;
-use crate::tasks::Hub;
+use crate::hub::Hub;
 use crate::types::Ty;
 use crate::value::Value;
 use libffi::low::ffi_cif;

@@ -3,32 +3,37 @@
 //! A view is a function that describes its widgets, one after another, to this module. That works out which widget is which,
 //! and remembers what each one does. The toolkit, which is the same as the interpreter's, runs on the first thread.
 //!
-//! The program does one thing after another: while a handler waits for a file or a dialog, no other handler runs.
+//! Each handler is a task, so the window goes on while one waits. The rules are those of `src/run/windows.rs`.
 
 use super::collections::Type;
 use super::entities::Entity;
 use super::fields::{Form, Typed, read_field};
 use super::numbers::Exact;
-use super::tasks::Hub;
-use super::ui::{Ask, Ends, Event, Frontend, Kind as Widget, Link, Message, Node, Reply, Screen, Shortcut, connect, serve};
-use super::{Object, Text, invar_drop, invar_drop_object, invar_show_object, make, read, stop};
+use super::parcels::Room;
+use super::hub::{Halt, STUCK};
+use super::tasks::{self, Scope, Start, Wait, wait};
+use super::ui::{Ask, Ends, Event, Kind as Widget, Link, Message, Node, Reply, Screen, Shortcut, connect};
+use super::{Object, Text, invar_drop, invar_drop_object, invar_keep, invar_show_object, make, read, stop};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Views can contain themselves, so there has to be an end to it.
 const MAX_DEPTH: usize = 100;
 const DEFAULT_SPACING: f32 = 8.0;
 const MAX_SIZE: i64 = 100_000;
+/// How long the window waits for a handler, so that quick ones show their result at once.
+const PATIENCE: Duration = Duration::from_millis(50);
+/// How often the window changes on its own, at most.
+const FRAME: Duration = Duration::from_millis(33);
 
 const WIDGETS: [Widget; 13] = [
     Widget::Column, Widget::Row, Widget::Scroll, Widget::Spacer, Widget::Text, Widget::Heading, Widget::Button, Widget::ListItem, Widget::Checkbox,
     Widget::TextField, Widget::TextArea, Widget::NumberField, Widget::DateField,
 ];
-
-/// Room for a value of any type.
-type Room = [u128; 8];
 
 /// A closure that this module holds.
 struct Function(*mut Object);
@@ -37,18 +42,28 @@ impl Drop for Function {
         unsafe { invar_drop_object(self.0) };
     }
 }
+impl Clone for Function {
+    fn clone(&self) -> Function {
+        unsafe { invar_keep(self.0.cast()) };
+        Function(self.0)
+    }
+}
 impl Function {
+    fn into_object(self) -> *mut Object {
+        std::mem::ManuallyDrop::new(self).0
+    }
     /// The address of its code, which comes right after the start of the object.
     fn code(&self) -> *const () {
         unsafe { *self.0.add(1).cast::<*const ()>() }
     }
-    /// Runs a handler. Gives its error, or null.
+    /// Runs an action. Gives its error, or null.
     fn run(&self) -> *mut Object {
         unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn(*mut Object) -> *mut Object>(self.code())(self.0) }
     }
 }
 
 /// What a field is bound to.
+#[derive(Clone)]
 struct Bound {
     /// Reads or writes the value.
     access: Function,
@@ -75,8 +90,11 @@ impl Bound {
     }
 }
 
+#[derive(Clone)]
 enum Wire {
     Call(Function),
+    /// An action, which never waits.
+    Act(Function),
     Field(Bound),
 }
 
@@ -118,6 +136,17 @@ struct Pending {
     enter: Option<Function>,
 }
 
+/// What the window has to deal with next.
+enum Next {
+    Event(Event),
+    Failed(String),
+    Closed,
+    /// A handler or task has crashed.
+    Crash,
+    /// A task may have changed something.
+    Draw,
+}
+
 #[derive(Default)]
 struct State {
     link: Option<Link>,
@@ -132,132 +161,305 @@ struct State {
     /// What Enter does in a field.
     enters: HashMap<u64, Function>,
     drafts: HashMap<u64, Draft>,
+    /// What the window shows on top, and what it shows after that.
+    error: Option<String>,
     errors: VecDeque<String>,
+    /// The handlers that run, and what `ui.start` started, while the window is open.
+    scopes: Option<(Arc<Scope>, Arc<Scope>)>,
+    /// What came from the other side and nobody has taken yet.
+    events: VecDeque<Event>,
+    failed: Option<String>,
+    answer: Option<Result<Option<String>, String>>,
+    /// The other side is gone.
+    is_cut: bool,
+    /// A dialog is open.
+    is_asking: bool,
+}
+impl State {
+    /// Sorts what has come from the other side.
+    fn receive(&mut self) {
+        while let Some(link) = &self.link {
+            match link.from.try_recv() {
+                Ok(Reply::Event(event)) => self.events.push_back(event),
+                Ok(Reply::Failed(problem)) => self.failed = Some(problem),
+                Ok(Reply::Answer(answer)) => self.answer = Some(answer),
+                Err(error) => {
+                    self.is_cut |= error == std::sync::mpsc::TryRecvError::Disconnected;
+                    return;
+                }
+            }
+        }
+    }
+    fn has_crashed(&self) -> bool {
+        self.scopes.as_ref().is_some_and(|(handlers, tasks)| handlers.has_trouble() || tasks.has_trouble())
+    }
 }
 
-/// Only the program's thread gets here.
-struct Shared(UnsafeCell<Option<State>>);
-unsafe impl Sync for Shared {}
-static STATE: Shared = Shared(UnsafeCell::new(None));
+// Only the program's own thread has a link.
+thread_local! {
+    static STATE: UnsafeCell<Option<Box<State>>> = const { UnsafeCell::new(None) };
+}
 
 #[allow(clippy::mut_from_ref)]
 fn state() -> &'static mut State {
-    unsafe { (*STATE.0.get()).get_or_insert_with(State::default) }
+    STATE.with(|s| unsafe { (*s.get()).get_or_insert_with(Box::default) })
 }
 
 // ---------------------------------------------------------------- Both threads
 
 /// Runs the program on a thread of its own, and its windows on this one.
 pub(super) fn start_with(run: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>, program: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    let (link, ends): (Link, Ends) = connect(Hub::new());
+    let (link, ends): (Link, Ends) = connect(tasks::hub().clone());
     let thread = run(Box::new(move || {
         state().link = Some(link);
         program();
         // This ends what the other thread does.
         state().link = None;
     }))?;
-    serve(ends, &mut *frontend());
+    show(ends);
     let _ = thread.join();
     Ok(())
 }
 
 #[cfg(not(feature = "remote"))]
-fn frontend() -> Box<dyn Frontend> {
-    Box::new(super::desktop::Desktop)
+fn show(ends: Ends) {
+    super::ui::serve(ends, &mut super::desktop::Desktop);
 }
 /// For tests: a socket, on the other side of which somebody looks at the windows.
 #[cfg(feature = "remote")]
-fn frontend() -> Box<dyn Frontend> {
+fn show(ends: Ends) {
     let path = std::env::var("INVAR_WINDOWS").expect("the path of a socket in INVAR_WINDOWS");
     let socket = std::os::unix::net::UnixStream::connect(path).expect("somebody at the socket");
-    let from = std::io::BufReader::new(socket.try_clone().expect("a second end"));
-    Box::new(super::remote::Remote { from, to: socket })
+    let end = || socket.try_clone().expect("another end");
+    let close = || drop(socket.shutdown(std::net::Shutdown::Write));
+    super::remote::relay(ends, std::io::BufReader::new(end()), end(), close);
 }
 
 fn link() -> &'static Link {
     state().link.as_ref().expect("the program runs")
 }
 
-/// Asks the user for a path, for saving if there is a name. Gives null if the user cancelled, and `why` gets a problem.
+/// Asks the user for a path, for saving if there is a name. Gives null if the user cancelled, `why` gets a problem, and
+/// `has_to_stop` whether the task was cancelled.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn invar_ask_path(name: *const Text, why: *mut *mut Text) -> *mut Text {
+pub unsafe extern "C" fn invar_ask_path(name: *const Text, why: *mut *mut Text, has_to_stop: *mut bool) -> *mut Text {
+    unsafe { *has_to_stop = false };
+    let fail = |problem: &str| {
+        unsafe { *why = make(&[problem]) };
+        null_mut()
+    };
+    if tasks::invar_is_task() {
+        return fail("a parallel task cannot open a dialog");
+    }
     let question = if name.is_null() { Ask::OpenPath } else { Ask::SavePath(unsafe { read(name) }.into()) };
+    match wait(Wait::User, || (!std::mem::replace(&mut state().is_asking, true)).then_some(())) {
+        Ok(()) => {}
+        Err(Halt::Cancelled) => {
+            unsafe { *has_to_stop = true };
+            return null_mut();
+        }
+        Err(Halt::Stuck) => stop(STUCK),
+    }
+    state().answer = None;
     link().send(Message::Ask(question));
-    loop {
-        let answer = match link().from.recv() {
-            Ok(Reply::Answer(answer)) => answer,
-            Ok(Reply::Event(_) | Reply::Failed(_)) => continue,
-            Err(_) => Err("the dialog closed unexpectedly".into()),
-        };
-        return match answer {
-            Ok(path) => path.map_or(null_mut(), |path| make(&[&path])),
-            Err(problem) => {
-                unsafe { *why = make(&[&problem]) };
-                null_mut()
-            }
-        };
+    let answer = wait(Wait::Outside, || {
+        state().receive();
+        state().answer.take().or_else(|| state().is_cut.then(|| Err("the dialog closed unexpectedly".into())))
+    });
+    state().is_asking = false;
+    match answer {
+        Ok(Ok(path)) => path.map_or(null_mut(), |path| make(&[&path])),
+        Ok(Err(problem)) => fail(&problem),
+        Err(_) => stop(STUCK),
     }
 }
 
-/// Shows a window until the user closes it. The result is null, or what went wrong.
+/// How a window ended.
+enum End {
+    Closed,
+    Failed(String),
+    Halted(Halt),
+}
+
+/// Shows a window until the user closes it. Gives null or what went wrong, or `invar_cancelled` if the task was cancelled.
+/// `stuck` is the message for when everything waits for something else.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn invar_run_window(title: *const Text, shown: *mut Entity, view: unsafe extern "C" fn(*mut Entity)) -> *mut Text {
+pub unsafe extern "C" fn invar_run_window(title: *const Text, shown: *mut Entity, view: unsafe extern "C" fn(*mut Entity), stuck: *const Text, has_to_stop: *mut bool) -> *mut Text {
+    unsafe { *has_to_stop = false };
+    if tasks::invar_is_task() {
+        return make(&["a parallel task cannot open a window"]);
+    }
     if std::mem::replace(&mut state().is_open, true) {
         return make(&["a window is already open"]);
     }
-    let problem = unsafe { run_window(read(title), shown, view) };
+    let stuck = unsafe { read(stuck) };
+    let handlers = tasks::open_scope(false);
+    let started = tasks::open_scope(false);
+    state().scopes = Some((handlers.clone(), started.clone()));
+    let end = unsafe { run_window(read(title), shown, view) };
+    // Handlers finish what they do, such as saving a file, unless the program itself is stopping.
+    started.cancel();
+    if !matches!(end, End::Closed) {
+        handlers.cancel();
+    }
+    let crashes = [tasks::close_scope(&started, stuck), tasks::close_scope(&handlers, stuck)];
     let s = state();
+    s.scopes = None;
     s.is_open = false;
     // Dropping a function can free much, but never runs the program's code.
     drop(std::mem::take(&mut s.wires));
     drop(std::mem::take(&mut s.enters));
     s.drafts.clear();
+    s.events.clear();
+    s.error = None;
     let unseen = std::mem::take(&mut s.errors).pop_front().map(|error| format!("after the window closed: {error}"));
-    problem.or(unseen).map_or(null_mut(), |problem| make(&[&problem]))
+    let [started, handlers] = crashes;
+    if let Some(crash) = handlers.or(started) {
+        stop(&crash);
+    }
+    match end {
+        End::Closed => unseen.map_or(null_mut(), |problem| make(&[&problem])),
+        End::Failed(problem) => make(&[&problem]),
+        End::Halted(Halt::Stuck) => stop(stuck),
+        End::Halted(Halt::Cancelled) => {
+            unsafe { *has_to_stop = true };
+            null_mut()
+        }
+    }
 }
 
-unsafe fn run_window(title: &str, shown: *mut Entity, view: unsafe extern "C" fn(*mut Entity)) -> Option<String> {
-    let root = unsafe { draw(shown, view) };
-    link().send(Message::Open(title.into(), Screen { root, error: None }));
+unsafe fn run_window(title: &str, shown: *mut Entity, view: unsafe extern "C" fn(*mut Entity)) -> End {
+    let mut screen = Screen { root: unsafe { draw(shown, view) }, error: None };
+    link().send(Message::Open(title.into(), screen.clone()));
+    let (mut drawn, mut drawn_at) = (tasks::done(), Instant::now());
     loop {
-        let event = match link().from.recv() {
-            Ok(Reply::Event(Event::Close)) | Err(_) => return None,
-            Ok(Reply::Event(event)) => event,
-            Ok(Reply::Failed(problem)) => return Some(problem),
-            Ok(Reply::Answer(_)) => continue,
+        let next = wait(Wait::User, || {
+            let s = state();
+            s.receive();
+            if s.has_crashed() {
+                return Some(Next::Crash);
+            }
+            if let Some(problem) = s.failed.take() {
+                return Some(Next::Failed(problem));
+            }
+            if let Some(event) = s.events.pop_front() {
+                return Some(Next::Event(event));
+            }
+            if s.is_cut {
+                return Some(Next::Closed);
+            }
+            if tasks::done() != drawn || (s.error.is_none() && !s.errors.is_empty()) {
+                let due = drawn_at + FRAME;
+                if Instant::now() >= due {
+                    return Some(Next::Draw);
+                }
+                tasks::look_again_at(due);
+            }
+            None
+        });
+        let is_event = match next {
+            Ok(Next::Crash | Next::Closed | Next::Event(Event::Close)) => return End::Closed,
+            Ok(Next::Failed(problem)) => return End::Failed(problem),
+            Ok(Next::Event(event)) => {
+                state().error = None;
+                if let Some(task) = handle(event) {
+                    wait_for_handler(task);
+                }
+                if state().has_crashed() {
+                    return End::Closed;
+                }
+                true
+            }
+            Ok(Next::Draw) => false,
+            Err(halt) => {
+                close_window();
+                return End::Halted(halt);
+            }
         };
-        handle(event);
-        let error = state().errors.pop_front().or_else(super::stores::save_problem);
-        let root = unsafe { draw(shown, view) };
-        link().send(Message::Show(Screen { root, error }, true));
+        if state().error.is_none() {
+            state().error = state().errors.pop_front().or_else(super::stores::save_problem);
+        }
+        let new = Screen { root: unsafe { draw(shown, view) }, error: state().error.clone() };
+        (drawn, drawn_at) = (tasks::done(), Instant::now());
+        if is_event || new != screen {
+            screen = new;
+            link().send(Message::Show(screen.clone(), is_event));
+        }
     }
+}
+
+/// Gives a handler a moment, or as long as it takes if it asks the user something. Takes the task over.
+fn wait_for_handler(task: *mut Object) {
+    let until = Instant::now() + PATIENCE;
+    // If this is cancelled, the window finds out next.
+    let _ = wait(Wait::User, || {
+        let s = state();
+        s.receive();
+        if unsafe { tasks::has_ended(task) } || s.has_crashed() || s.is_cut {
+            return Some(());
+        }
+        if !s.is_asking {
+            if Instant::now() >= until {
+                return Some(());
+            }
+            tasks::look_again_at(until);
+        }
+        None
+    });
+    unsafe { invar_drop_object(task) };
+}
+
+/// Closes the window for a program that goes on without it.
+fn close_window() {
+    link().send(Message::End);
+    let _ = wait(Wait::Outside, || {
+        let s = state();
+        s.receive();
+        let is_closed = s.events.contains(&Event::Close) || s.failed.take().is_some() || s.is_cut;
+        is_closed.then_some(())
+    });
+}
+
+/// Whether the tasks of this scope belong to the window, which shows their errors.
+pub(super) fn is_window_scope(scope: &Arc<Scope>) -> bool {
+    state().scopes.as_ref().is_some_and(|(handlers, tasks)| Arc::ptr_eq(handlers, scope) || Arc::ptr_eq(tasks, scope))
+}
+
+/// `ui.start(function)`. `closed` is the message for when no window is open. See `invar_start_task`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_ui_start(function: *mut Object, runner: tasks::Runner, ty: Option<&'static Type>, problem: *const Text, closed: *const Text) -> *mut Object {
+    let scope = state().scopes.as_ref().map(|(_, tasks)| tasks.clone());
+    let task = scope.and_then(|scope| unsafe { tasks::start_local(&scope, function, runner, ty, Start::new(problem)) });
+    task.unwrap_or_else(|| stop(unsafe { read(closed) }))
 }
 
 // ---------------------------------------------------------------- Events
 
-fn handle(event: Event) {
+/// Gives the task that runs the handler, if there is one.
+fn handle(event: Event) -> Option<*mut Object> {
     let s = state();
     let (id, wire) = match &event {
         Event::Enter(id) => {
             // Text that is not valid has not been written, so a handler would use an old value.
             if s.drafts.get(id).is_some_and(|d| d.invalid) {
-                return;
+                return None;
             }
-            if let Some(function) = s.enters.remove(id) {
-                run(&function);
-            }
-            return;
+            return s.enters.get(id).cloned().and_then(start_handler);
         }
-        Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _) => match s.wires.remove(id) {
-            Some(wire) => (*id, wire),
-            // The widget may be gone, if an earlier event in the same moment removed it.
-            None => return,
-        },
-        Event::Refresh | Event::Close => return,
+        // The widget may be gone, if an earlier event in the same moment removed it.
+        Event::Click(id) | Event::Write(id, _) | Event::Tick(id, _) => (*id, s.wires.get(id).cloned()?),
+        Event::Refresh | Event::Close => return None,
     };
     let mut room: Room = [0; 8];
     match (event, wire) {
-        (Event::Click(_), Wire::Call(function)) => run(&function),
+        (Event::Click(_), Wire::Call(function)) => return start_handler(function),
+        (Event::Click(_), Wire::Act(function)) => {
+            let error = function.run();
+            if !error.is_null() {
+                report(error);
+                unsafe { invar_drop_object(error) };
+            }
+        }
         (Event::Tick(_, on), Wire::Field(bound)) => {
             unsafe { room.as_mut_ptr().cast::<bool>().write(on) };
             bound.write(room);
@@ -273,10 +475,20 @@ fn handle(event: Event) {
             if !invalid {
                 bound.write(value);
             }
-            s.drafts.insert(id, Draft { text, value, invalid });
+            state().drafts.insert(id, Draft { text, value, invalid });
         }
         _ => {}
     }
+    None
+}
+
+fn start_handler(function: Function) -> Option<*mut Object> {
+    unsafe extern "C" fn run(function: *mut Object, _: *mut u8) -> *mut Object {
+        let code = unsafe { *function.add(1).cast::<*const ()>() };
+        unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn(*mut Object) -> *mut Object>(code)(function) }
+    }
+    let (handlers, _) = state().scopes.clone()?;
+    unsafe { tasks::start_local(&handlers, function.into_object(), run, None, Start::new(null())) }
 }
 
 /// A number or date as compiled code has it.
@@ -295,12 +507,8 @@ fn place(typed: Typed, ty: &Type) -> Room {
     room
 }
 
-fn run(function: &Function) {
-    let error = function.run();
-    if error.is_null() {
-        return;
-    }
-    // An error as the user of the program should see it.
+/// Shows an error in the window, after those that wait already, as the user of the program should see it.
+pub(super) fn report(error: *mut Object) {
     let text = unsafe {
         let message = match (*error).kind.message {
             0 => null_mut(),
@@ -315,7 +523,6 @@ fn run(function: &Function) {
             read(message).to_string()
         }
     };
-    unsafe { invar_drop_object(error) };
     state().errors.push_back(text);
 }
 
@@ -326,7 +533,10 @@ unsafe fn draw(shown: *mut Entity, view: unsafe extern "C" fn(*mut Entity)) -> N
     drop(std::mem::take(&mut s.wires));
     drop(std::mem::take(&mut s.enters));
     s.levels = vec![Level::new(0, 0)];
+    // A view never waits, so it is not worth stopping.
+    let was_cleaning = tasks::invar_cleaning(true);
     unsafe { view(shown) };
+    tasks::invar_cleaning(was_cleaning);
     let s = state();
     let mut nodes = s.levels.pop().map(|level| level.nodes).unwrap_or_default();
     s.drafts.retain(|id, _| s.wires.contains_key(id));
@@ -410,16 +620,20 @@ pub extern "C" fn invar_widget_selected(on: bool) {
 pub extern "C" fn invar_widget_key(hash: u64) {
     pending().key = Some(hash);
 }
-/// What a click does, or Enter. Takes the function over. For an action that is not allowed now it is null.
+/// What happens on a click for 0, on Enter for 1, and for the action of a click for 2. Takes the function over. For an action that
+/// is not allowed now it is null.
 #[unsafe(no_mangle)]
-pub extern "C" fn invar_widget_call(function: *mut Object, on_enter: bool) {
+pub extern "C" fn invar_widget_call(function: *mut Object, how: i32) {
     let pending = pending();
     if function.is_null() {
         pending.node.enabled = false;
-    } else if on_enter {
-        pending.enter = Some(Function(function));
-    } else {
-        pending.wire = Some(Wire::Call(Function(function)));
+        return;
+    }
+    let function = Function(function);
+    match how {
+        0 => pending.wire = Some(Wire::Call(function)),
+        1 => pending.enter = Some(function),
+        _ => pending.wire = Some(Wire::Act(function)),
     }
 }
 /// What a field is bound to. `form` is 0 for text, 1 for `Bool`, 2 for whole numbers from `low` to `high`, 3 for `Float`, 4 for

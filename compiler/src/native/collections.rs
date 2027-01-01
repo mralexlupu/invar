@@ -115,7 +115,11 @@ impl<'a> Writer<'a> {
             }
         });
         let size = self.size_of(&written);
-        let _ = writeln!(self.globals, "{name} = internal constant {{ i64, ptr, ptr, ptr, ptr, ptr, ptr, i64 }} {{ i64 {size}, {}, i64 {} }}", functions.join(", "), i32::from(self.dropper(ty) == Some("invar_drop_object")));
+        let _ = writeln!(self.globals, "{name} = internal constant {{ i64, ptr, ptr, ptr, ptr, ptr, ptr, i64 }} {{ i64 {size}, {}, i64 {} }}", functions.join(", "), match self.dropper(ty) {
+            Some("invar_drop_object") => 1,
+            Some(_) => 2,
+            None => 0,
+        });
         Ok(())
     }
 
@@ -444,6 +448,10 @@ impl<'a> Writer<'a> {
                 list = Val::new(list_of(element.clone()), keys);
                 element
             }
+            Ty::Receiver(element) => {
+                let element = (**element).clone();
+                return self.for_received(list, &element, pattern, body, span);
+            }
             _ => return refuse(span, "a loop over this"),
         };
         self.hold(&list);
@@ -475,6 +483,7 @@ impl<'a> Writer<'a> {
         };
         self.scoped(|w| {
             let (held, names) = (w.body.held.len(), w.body.locals.len());
+            w.check_cancelled(span)?;
             let bound = w.body.bound.len();
             // In a view, only a widget that is bound to a name changes its element.
             let outer = std::mem::replace(&mut w.variable, variable && !w.body.in_view);
@@ -488,7 +497,7 @@ impl<'a> Writer<'a> {
             } else if let Some(place) = place {
                 // It is the newest, so the names still have their values when it runs.
                 let names = w.body.locals[names..].to_vec();
-                w.body.held.push(Held { code: String::new(), in_place: false, drop: "", back: Some(w.body.returns.len()) });
+                w.body.held.push(Held { code: String::new(), in_place: false, drop: "", back: Some(w.body.returns.len()), late: 0 });
                 w.body.returns.push(Return { pattern, names, item, list: place, index, span });
             }
             w.loop_body(body, &test, &end, held)?;
@@ -502,6 +511,31 @@ impl<'a> Writer<'a> {
         self.label_after_jump(&end);
         self.leave(start)?;
         self.body.held.truncate(start);
+        Ok(())
+    }
+
+    /// `for x in receiver`
+    fn for_received(&mut self, end: Val, ty: &Ty, pattern: &'a Pattern, body: &'a Block, span: Span) -> Made<()> {
+        let (test, run, done, never) = (self.fresh("test"), self.fresh("run"), self.fresh("end"), self.fresh("never"));
+        self.hold(&end);
+        self.label(&test);
+        let (found, place) = self.receive(&end, ty, span)?;
+        let good = self.value(format!("icmp eq i32 {found}, 0"));
+        self.split(&good, &run, &done);
+        self.label_after_jump(&run);
+        let item = Val::new(ty.clone(), self.value(format!("load {}, ptr {place}", self.known(ty, span)?)));
+        self.scoped(|w| {
+            let held = w.body.held.len();
+            w.hold(&item);
+            w.pattern(pattern, &item, &never, held)?;
+            w.loop_body(body, &test, &done, held)
+        })?;
+        self.jump(&test);
+        self.label_after_jump(&never);
+        self.end_with("unreachable");
+        self.label_after_jump(&done);
+        self.let_go(&end);
+        self.drop_value(&end);
         Ok(())
     }
 

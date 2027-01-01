@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::foreign::{Attendance, Call, News, Relay};
-use crate::tasks::{Halt, Outcome, Task};
+use crate::hub::Halt;
+use crate::tasks::{Outcome, Task};
 use corosensei::{Coroutine, CoroutineResult, Yielder, stack::DefaultStack};
 use crate::watch::Watched;
 use std::time::{Duration, Instant};

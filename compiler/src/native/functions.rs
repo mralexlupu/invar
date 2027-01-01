@@ -121,6 +121,7 @@ impl<'a> Writer<'a> {
             head.push(format!("{} %a{i}", self.known(ty, param.span)?));
             self.bind(&param.text, &Val::new(ty.clone(), format!("%a{i}")), param.span)?;
         }
+        self.check_cancelled(span)?;
         match body {
             Body::Expr(value) => {
                 let at = value.span;
@@ -300,14 +301,9 @@ impl<'a> Writer<'a> {
     /// Takes apart what a function that can fail returned. An error goes to the `try` or `catch` around it.
     pub(super) fn outcome_of(&mut self, both: &str, written: &str, result: &Ty, fails: bool, span: Span) -> Made {
         let nothing = matches!(result, Ty::Void | Ty::Never);
-        if fails {
+        if self.has_tasks || fails {
             let error = if nothing { both.to_string() } else { self.value(format!("extractvalue {written} {both}, 0")) };
-            let (failed, fine) = (self.fresh("failed"), self.fresh("fine"));
-            let bad = self.value(format!("icmp ne ptr {error}, null"));
-            self.split(&bad, &failed, &fine);
-            self.label_after_jump(&failed);
-            self.raise(&error, span)?;
-            self.label_after_jump(&fine);
+            self.check_error(&error, fails, span)?;
         }
         if *result == Ty::Never {
             self.end_with("unreachable");

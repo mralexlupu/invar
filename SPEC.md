@@ -573,12 +573,12 @@ A single file outside a package needs no declaration.
   sign it after building.
 - `invar build --native app.invar` makes machine code instead, with LLVM. It works on Linux and needs `clang` and `gzip`. The executable
   has no interpreter, and of the source only the lines that its messages show.
-  - So far it covers all kinds of values except `Bytes`, entities, actions, rules, stores, windows, functions, generic
-    functions, closures, traits, errors, conditions, loops, `print`, `json`, `env.args`, `fs.read_text` and `fs.write_text`.
+  - So far it covers all kinds of values except `Buffer` and `File`, entities, actions, rules, stores, windows, functions,
+    generic functions, closures, traits, errors, conditions, loops, `defer`, `use`, scopes, tasks, channels, `Mutex`, `Atomic`,
+    `print`, `json`, `hash`, `env.args`, `fs.walk`, and reading and writing whole files with `fs`.
   - Files of stores are the same as those of the interpreter.
-  - Still missing are upgrade steps of stores, tasks with `ui.start`, `Buffer`, `Mutex` and `Atomic`, the rest of `fs`, `hash`, `use`, `defer`,
-    `assert` and C functions.
-  - Without tasks, a window does one thing after another: while a handler waits for a file, the window does not respond.
+  - Still missing are upgrade steps of stores, `Buffer`, files that stay open, `assert` and C functions.
+  - In a program with tasks or windows, each loop and call looks whether its task was cancelled, which costs some speed.
   - Its circle collector does not work in small steps yet. It looks at everything in one go, each time the number of entities
     and of variables shared with closures has doubled.
 - macOS is not supported yet, because every change to an executable there needs a new signature.

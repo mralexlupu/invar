@@ -800,5 +800,6 @@ fn a_cancelled_task_closes_its_window() {
     }
     let (out, problem) = run(source, &mut Two(&mut script, &mut count));
     assert_eq!((out.as_str(), problem), ("after\n", None));
-    assert!((1..=2).contains(&count));
+    // A compiled program opens them too.
+    assert!((1..=4).contains(&count));
 }

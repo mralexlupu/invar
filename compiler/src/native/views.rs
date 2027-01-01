@@ -29,13 +29,14 @@ impl<'a> Writer<'a> {
             ("ask_save_path" | "ask_open_path", Some(args)) => {
                 let slots = if name.text == "ask_save_path" { vec![text("name")] } else { Vec::new() };
                 let Some(values) = self.args(args, &slots, None, span)? else { return Ok(Val::never()) };
-                let why = self.place("ptr");
+                let (why, has_to_stop) = (self.place("ptr"), self.place("i8"));
                 self.line(format!("store ptr null, ptr {why}"));
                 let question = values.first().map_or("null", |v| v.code.as_str());
-                let path = self.value(format!("call ptr @invar_ask_path(ptr {question}, ptr {why})"));
+                let path = self.value(format!("call ptr @invar_ask_path(ptr {question}, ptr {why}, ptr {has_to_stop})"));
                 if let Some(name) = values.first() {
                     self.drop_value(name);
                 }
+                self.stop_if(&has_to_stop, span)?;
                 let problem = self.value(format!("load ptr, ptr {why}"));
                 let good = self.value(format!("icmp eq ptr {problem}, null"));
                 self.raise_unless(&good, "UiError", |_| problem, span)?;
@@ -48,16 +49,31 @@ impl<'a> Writer<'a> {
                 let Some(view) = self.program.views.iter().position(|v| v.owner == Some(id) && v.name().is_empty()) else { return refuse(span, "this window") };
                 let view = self.view_name(view);
                 // Nobody calls the first view, so its calls are not nested too deeply yet.
-                let problem = self.value(format!("call ptr @invar_run_window(ptr {}, ptr {}, ptr {view})", values[0].code, values[1].code));
+                let (stuck, has_to_stop) = (self.message(span, STUCK), self.place("i8"));
+                let problem = self.value(format!("call ptr @invar_run_window(ptr {}, ptr {}, ptr {view}, ptr {stuck}, ptr {has_to_stop})", values[0].code, values[1].code));
                 for value in &values {
                     self.drop_value(value);
                 }
+                self.stop_if(&has_to_stop, span)?;
                 let good = self.value(format!("icmp eq ptr {problem}, null"));
                 self.raise_unless(&good, "UiError", |_| problem, span)?;
                 Ok(Val::void())
             }
+            ("start", Some(args)) => self.start_task(None, "start", args, span),
             _ => refuse(span, &format!("`ui.{}`", name.text)),
         }
+    }
+
+    /// Leaves here if the runtime says so, because the task was cancelled.
+    fn stop_if(&mut self, place: &str, span: Span) -> Made<()> {
+        let flag = self.value(format!("load i8, ptr {place}"));
+        let has_to_stop = self.value(format!("icmp ne i8 {flag}, 0"));
+        let (stop, go) = (self.fresh("stop"), self.fresh("go"));
+        self.split(&has_to_stop, &stop, &go);
+        self.label_after_jump(&stop);
+        self.leave_cancelled(span)?;
+        self.label_after_jump(&go);
+        Ok(())
     }
 
     // ------------------------------------------------------------ Views
@@ -159,7 +175,7 @@ impl<'a> Writer<'a> {
                 let function = self.expr(value)?;
                 let wanted = Ty::Func { sendable: false, params: Vec::new(), result: Box::new(Ty::Void), fails: Vec::new() };
                 let function = self.convert(function, &wanted, span)?;
-                self.line(format!("call void @invar_widget_call(ptr {}, i1 zeroext {})", function.code, param == "on_enter"));
+                self.line(format!("call void @invar_widget_call(ptr {}, i32 {})", function.code, i32::from(param == "on_enter")));
             }
             Wants::Action => self.describe(value)?,
             _ => {
@@ -321,10 +337,10 @@ impl<'a> Writer<'a> {
         self.give_back(result, span)?;
         self.leave_closure(&code, &Ty::Void, &["ptr %env".into()], span)?;
         let run = self.closure_object(&code, Ty::Errors(Vec::new()), all, "function", span)?;
-        self.line(format!("call void @invar_widget_call(ptr {}, i1 zeroext false)", run.code));
+        self.line(format!("call void @invar_widget_call(ptr {}, i32 2)", run.code));
         self.jump(&done);
         self.label_after_jump(&off);
-        self.line("call void @invar_widget_call(ptr null, i1 zeroext false)");
+        self.line("call void @invar_widget_call(ptr null, i32 2)");
         self.label(&done);
         Ok(())
     }

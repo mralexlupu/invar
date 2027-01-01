@@ -1285,9 +1285,8 @@ fn a_closed_output_is_reported() {
 fn what_cannot_be_compiled_is_refused() {
     let folder = Folder::new("refused");
     for (source, expected) in [
-        ("Bytes? a\nprint(\"{a == none}\")", "a value of this type cannot be compiled"),
-        ("var! a = Mutex(0)\nprint(\"{a.get()}\")", "`Mutex` cannot be compiled"),
-        ("defer print(\"a\")", "`defer` cannot be compiled"),
+        ("File? a\nprint(\"{a == none}\")", "a value of this type cannot be compiled"),
+        ("assert 1 == 1", "`assert` cannot be compiled"),
         ("data A(() => Int f)\nprint(json.encode(A(() => 1)))", "JSON for a value of this type cannot be compiled"),
         ("var! a = Buffer<Int>()\nprint(\"{a.length}\")", "`Buffer` cannot be compiled"),
     ] {

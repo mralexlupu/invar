@@ -4,7 +4,8 @@ use super::*;
 use crate::watch::Watched;
 use std::sync::atomic::AtomicI64;
 use super::turns::Wait;
-use crate::tasks::{Halt, Lock, Outcome, Parcel, ReceiverEnd, STUCK, channel};
+use crate::hub::{Halt, STUCK, channel};
+use crate::tasks::{Lock, Outcome, Parcel, ReceiverEnd};
 
 /// The most values that can wait in a channel.
 const MAX_CAPACITY: i64 = 1_000_000;
@@ -74,11 +75,11 @@ impl<'a, 'o> Machine<'a, 'o> {
         };
         let (sources, program, args, out, hub, quiet) = (self.sources, self.program, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
         let ids = self.next_id.clone();
-        let run = move |token: &Arc<crate::tasks::Token>| {
+        let run = move |task: &Arc<crate::tasks::Task>| {
             // Its windows would be nobody's, so the other end of the link is dropped at once.
             let (link, _) = crate::ui::connect(hub);
             let mut machine = Machine::new(sources, program, args, out, link);
-            machine.token = token.clone();
+            machine.token = task.token.clone();
             machine.next_id = ids;
             machine.is_task = true;
             machine.max_stack = MAX_TASK_STACK;
@@ -220,7 +221,7 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     pub fn walk(&mut self, folder: &str) -> Eval<'a> {
         let (folder, token) = (folder.to_string(), self.token.clone());
-        let found = self.blocking(move || find_files(folder, &token));
+        let found = self.blocking(move || crate::walk::find_files(folder, &token));
         self.go_on()?;
         Ok(Value::list(found.into_iter().map(Value::text).collect()))
     }
@@ -246,29 +247,4 @@ pub(crate) fn call_atomic<'a>(number: &AtomicI64, name: &str, first: &Value<'a>,
         ("replace", Value::Int(old), Value::Int(new)) => Value::Bool(number.compare_exchange(*old, *new, SeqCst, SeqCst).is_ok()),
         _ => return unsupported(span, "this"),
     })
-}
-
-/// Every file in a folder and the folders inside it, in the order of their names.
-fn find_files(folder: String, token: &Token) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut folders = vec![std::path::PathBuf::from(folder)];
-    while let Some(folder) = folders.pop()
-        && !token.is_cancelled()
-    {
-        // One that cannot be read counts as empty.
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        let mut inside = Vec::new();
-        for entry in entries {
-            // A link to a folder could lead back here, so links are not followed.
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => inside.push(entry.path()),
-                Ok(kind) if kind.is_file() => found.extend(entry.path().to_str().map(String::from)),
-                _ => {}
-            }
-        }
-        folders.extend(inside.into_iter().rev());
-    }
-    found
 }

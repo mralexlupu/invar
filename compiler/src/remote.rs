@@ -1,10 +1,11 @@
-//! Shows the windows of a program that runs elsewhere. The two sides send each other lines of JSON.
+//! Shows the windows of a program that runs elsewhere. The two sides send each other lines of JSON, each whenever it has something
+//! to say.
 //!
-//! The program's side is a `Frontend`, and `view` is the side that shows the windows. The runtime of compiled programs uses
-//! this file too, in the version for tests.
+//! `relay` is the program's side, and `view` the one that shows the windows. The runtime of compiled programs uses this file too,
+//! in the version for tests.
 
 use crate::json_text::{Json, parse_stored, quote};
-use crate::ui::{Ask, Event, Frontend, Kind, Link, Message, Node, Reply, Screen, Session, Shortcut};
+use crate::ui::{Ask, Ends, Event, Frontend, Kind, Message, Node, Reply, Screen, Shortcut};
 use std::io::{BufRead, Write};
 
 const KINDS: [Kind; 13] = [
@@ -42,16 +43,21 @@ fn write_event(event: &Event) -> String {
         Event::Close => "[\"close\"]".into(),
     }
 }
-fn write_ask(ask: &Ask) -> String {
-    match ask {
-        Ask::SavePath(name) => format!("[\"save\",{}]", quote(name)),
-        Ask::OpenPath => "[\"open path\"]".into(),
+fn write_message(message: &Message) -> String {
+    match message {
+        Message::Open(title, screen) => format!("[\"open\",{},{}]", quote(title), write_screen(screen)),
+        Message::Show(screen, is_answer) => format!("[\"show\",{},{is_answer}]", write_screen(screen)),
+        Message::Ask(Ask::SavePath(name)) => format!("[\"save\",{}]", quote(name)),
+        Message::Ask(Ask::OpenPath) => "[\"open path\"]".into(),
+        Message::End => "[\"end\"]".into(),
     }
 }
-fn write_answer(answer: &Result<Option<String>, String>) -> String {
-    match answer {
-        Ok(path) => format!("[\"answer\",{}]", maybe(path, |p| quote(p))),
-        Err(problem) => format!("[\"problem\",{}]", quote(problem)),
+fn write_reply(reply: &Reply) -> String {
+    match reply {
+        Reply::Event(event) => write_event(event),
+        Reply::Failed(problem) => format!("[\"failed\",{}]", quote(problem)),
+        Reply::Answer(Ok(path)) => format!("[\"answer\",{}]", maybe(path, |p| quote(p))),
+        Reply::Answer(Err(problem)) => format!("[\"problem\",{}]", quote(problem)),
     }
 }
 
@@ -102,89 +108,64 @@ fn read_event(line: &Json) -> Option<Event> {
     })
 }
 
-/// The next line, or `None` if the other side is gone.
-fn read_line(from: &mut dyn BufRead) -> Option<Json> {
-    let mut line = String::new();
-    from.read_line(&mut line).ok().filter(|n| *n > 0)?;
-    parse_stored(&line).ok()
+fn read_message(line: &Json) -> Option<Message> {
+    let [name, rest @ ..] = parts(line) else { return None };
+    Some(match (text(name)?.as_str(), rest) {
+        ("open", [title, screen]) => Message::Open(text(title)?, read_screen(screen)?),
+        ("show", [screen, is_answer]) => Message::Show(read_screen(screen)?, matches!(is_answer, Json::Bool(true))),
+        ("save", [name]) => Message::Ask(Ask::SavePath(text(name)?)),
+        ("open path", []) => Message::Ask(Ask::OpenPath),
+        ("end", []) => Message::End,
+        _ => return None,
+    })
+}
+fn read_reply(line: &Json) -> Option<Reply> {
+    Some(match parts(line) {
+        [name, problem] if text(name)? == "failed" => Reply::Failed(text(problem)?),
+        [name, path] if text(name)? == "answer" => Reply::Answer(Ok(text(path))),
+        [name, problem] if text(name)? == "problem" => Reply::Answer(Err(text(problem)?)),
+        _ => Reply::Event(read_event(line)?),
+    })
 }
 
-// ---------------------------------------------------------------- The program's side
-
-/// Sends windows and questions to whoever calls `view`.
-pub struct Remote<R, W> {
-    pub from: R,
-    pub to: W,
+/// Reads lines until the other side is gone or writes something else.
+fn each_line<T>(from: impl BufRead, read: impl Fn(&Json) -> Option<T>) -> impl Iterator<Item = T> {
+    from.lines().map_while(move |line| read(&parse_stored(&line.ok()?).ok()?))
 }
 
-impl<R: BufRead, W: Write> Remote<R, W> {
-    fn question(&mut self, ask: &Ask) -> Result<Option<String>, String> {
-        let gone = || "the window is gone".to_string();
-        writeln!(self.to, "{}", write_ask(ask)).map_err(|_| gone())?;
-        let line = read_line(&mut self.from).ok_or_else(gone)?;
-        match parts(&line) {
-            [name, path] if text(name).as_deref() == Some("answer") => Ok(text(path)),
-            [_, problem] => Err(text(problem).unwrap_or_default()),
-            _ => Err(gone()),
-        }
-    }
-}
+// ---------------------------------------------------------------- Both sides
 
-impl<R: BufRead, W: Write> Frontend for Remote<R, W> {
-    fn window(&mut self, title: &str, session: &mut Session) -> Result<(), String> {
-        let _ = writeln!(self.to, "[\"open\",{},{}]", quote(title), write_screen(&session.screen));
-        loop {
-            let line = read_line(&mut self.from);
-            if let Some([name, problem]) = line.as_ref().map(parts)
-                && text(name).as_deref() == Some("failed")
-            {
-                return Err(text(problem).unwrap_or_default());
+/// Passes on what a program says until it ends. `close` tells the other side that nothing more will come.
+pub(crate) fn relay(Ends { to, from, .. }: Ends, lines: impl BufRead + Send + 'static, mut out: impl Write, close: impl FnOnce()) {
+    std::thread::spawn(move || {
+        for reply in each_line(lines, read_reply) {
+            if !to.send(reply) {
+                return;
             }
-            let event = line.as_ref().and_then(read_event).unwrap_or(Event::Close);
-            if !session.send(event, &mut |ask| self.question(&ask)) {
-                let _ = writeln!(self.to, "[\"end\"]");
-                return Ok(());
-            }
-            let _ = writeln!(self.to, "[\"show\",{}]", write_screen(&session.screen));
         }
+    });
+    for message in from {
+        // If nobody listens, the thread above ends too, and the program hears that.
+        let _ = writeln!(out, "{}", write_message(&message));
     }
-    fn ask(&mut self, ask: Ask) -> Result<Option<String>, String> {
-        self.question(&ask)
-    }
+    close();
 }
-
-// ---------------------------------------------------------------- The other side
 
 /// Shows what a program on the other side asks for, until it ends.
-pub fn view(mut from: impl BufRead + Send, mut to: impl Write + Send, frontend: &mut dyn Frontend) {
-    let (link, ends) = crate::ui::connect(crate::tasks::Hub::new());
+pub fn view(lines: impl BufRead + Send, mut out: impl Write + Send, frontend: &mut dyn Frontend) {
+    let (mut link, ends) = crate::ui::connect(crate::hub::Hub::new());
+    let replies = std::mem::replace(&mut link.from, std::sync::mpsc::channel().1);
     std::thread::scope(|scope| {
-        scope.spawn(move || pass_on(&link, &mut from, &mut to));
+        scope.spawn(move || {
+            for message in each_line(lines, read_message) {
+                link.send(message);
+            }
+        });
+        scope.spawn(move || {
+            for reply in replies {
+                let _ = writeln!(out, "{}", write_reply(&reply));
+            }
+        });
         crate::ui::serve(ends, frontend);
     });
-}
-
-/// The program sends something and then waits, so there is always one answer to pass back.
-fn pass_on(link: &Link, from: &mut dyn BufRead, to: &mut dyn Write) -> Option<()> {
-    while let Some(line) = read_line(from) {
-        let [name, rest @ ..] = parts(&line) else { return None };
-        link.send(match (text(name)?.as_str(), rest) {
-            ("open", [title, screen]) => Message::Open(text(title)?, read_screen(screen)?),
-            ("show", [screen]) => Message::Show(read_screen(screen)?, true),
-            ("save", [name]) => Message::Ask(Ask::SavePath(text(name)?)),
-            ("open path", []) => Message::Ask(Ask::OpenPath),
-            ("end", []) => {
-                // The one who closed the window does not wait for anything.
-                continue;
-            }
-            _ => return None,
-        });
-        let answer = match link.from.recv().ok()? {
-            Reply::Event(event) => write_event(&event),
-            Reply::Failed(problem) => format!("[\"failed\",{}]", quote(&problem)),
-            Reply::Answer(answer) => write_answer(&answer),
-        };
-        writeln!(to, "{answer}").ok()?;
-    }
-    Some(())
 }

@@ -24,7 +24,7 @@ while its code waits and can be used without a mouse. Text can be written with i
 screen readers are still to come. The
 interpreter saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
 and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains the interpreter and
-the source. On Linux, `invar build --native` makes real machine code with LLVM, so far only from programs without tasks.
+the source. On Linux, `invar build --native` makes real machine code with LLVM, for most programs but not yet for those that call C.
 Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in circles of references
 is freed in small steps.
 

@@ -1,4 +1,4 @@
-//! Scopes, parallel tasks and channels.
+//! Scopes, parallel tasks and channels. On Linux, each program also runs compiled, and has to do the same.
 
 use invar::ui::NoWindows;
 use std::time::{Duration, Instant};
@@ -7,7 +7,39 @@ fn run(source: &str) -> (String, Option<String>) {
     let mut out = Vec::new();
     let result = invar::run(source, vec!["test".into()], &mut out, &mut NoWindows);
     let problem = result.unwrap_or_else(|r| panic!("{source}\n{:?} {:?}", r.errors, r.skipped));
-    (String::from_utf8(out).unwrap(), problem.map(|p| p.message))
+    let result = (String::from_utf8(out).unwrap(), problem.map(|p| p.message));
+    #[cfg(target_os = "linux")]
+    compiled::check(source, &result);
+    result
+}
+
+#[cfg(target_os = "linux")]
+mod compiled {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Runs a program as machine code, unless that is not possible yet.
+    pub fn check(source: &str, (wanted, problem): &(String, Option<String>)) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let folder = std::env::temp_dir().join(format!("invar_parallel_{}_{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("test.invar"), source).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_invar")).args(["build", "--native", "test.invar"]).current_dir(&folder).output().unwrap();
+        let why = String::from_utf8(built.stderr).unwrap();
+        if !built.status.success() {
+            assert!(why.contains("cannot be compiled to machine code yet"), "{source}\n{why}");
+            println!("not compiled: {}", why.lines().next().unwrap_or_default());
+        } else {
+            let done = Command::new("timeout").args(["20", "./test"]).current_dir(&folder).output().unwrap();
+            let (out, error) = (String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+            assert_eq!(out, *wanted, "compiled, in\n{source}\n{error}");
+            assert_eq!(done.status.code(), Some(i32::from(problem.is_some())), "compiled, in\n{source}\n{error}");
+            // The place has to be the same too, but `run` gives only the message.
+            let message = problem.as_deref().unwrap_or_default();
+            assert!(error.contains(message) && error.is_empty() == problem.is_none(), "compiled, in\n{source}\n{error}\nand not {message}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 fn prints(source: &str, expected: &str) {

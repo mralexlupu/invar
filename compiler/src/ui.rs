@@ -4,7 +4,7 @@
 //! sends back what the user does. The program answers each event with a new screen, and sends more of them when its tasks
 //! change something in between.
 
-use crate::tasks::Hub;
+use crate::hub::Hub;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
@@ -229,7 +229,7 @@ pub(crate) struct ToProgram {
 }
 
 impl ToProgram {
-    fn send(&self, reply: Reply) -> bool {
+    pub fn send(&self, reply: Reply) -> bool {
         let sent = self.to.as_ref().is_some_and(|to| to.send(reply).is_ok());
         self.hub.poke();
         sent
@@ -343,8 +343,8 @@ impl Session {
 
 /// What the side that draws needs for a conversation.
 pub(crate) struct Ends {
-    to: ToProgram,
-    from: Receiver<Message>,
+    pub to: ToProgram,
+    pub from: Receiver<Message>,
     waker: Waker,
 }
 

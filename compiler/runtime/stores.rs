@@ -89,14 +89,14 @@ struct State {
     depth: usize,
 }
 
-/// Compiled programs have only one thread so far. Savers have their own, which do not get here.
-struct Shared(UnsafeCell<Option<State>>);
-unsafe impl Sync for Shared {}
-static STATE: Shared = Shared(UnsafeCell::new(None));
+// Each thread has its own.
+thread_local! {
+    static STATE: UnsafeCell<Option<Box<State>>> = const { UnsafeCell::new(None) };
+}
 
 #[allow(clippy::mut_from_ref)]
 fn state() -> &'static mut State {
-    unsafe { (*STATE.0.get()).get_or_insert_with(State::default) }
+    STATE.with(|s| unsafe { (*s.get()).get_or_insert_with(Box::default) })
 }
 
 // ---------------------------------------------------------------- Opening
@@ -432,7 +432,7 @@ pub(super) fn save_changes() -> Result<(), String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_wait_until_saved(store: *const Entity) -> *mut Text {
     let Some(saved) = state().saved.iter().find(|s| std::ptr::eq(s.store, store)) else { return null_mut() };
-    match saved.saver.waiter()() {
+    match super::tasks::blocking(saved.saver.waiter()) {
         Ok(()) => null_mut(),
         Err(problem) => make(&["cannot save ", &saved.path, ": ", &problem]),
     }
@@ -453,7 +453,12 @@ pub(super) fn save_problem() -> Option<String> {
 /// message for the end.
 pub(super) fn finish(mut problem: Option<String>) -> Option<String> {
     for mut saved in std::mem::take(&mut state().saved) {
-        let Err(lost) = saved.saver.close() else { continue };
+        let closed = saved.saver.close();
+        if super::tasks::invar_is_task() {
+            // The program goes on without this thread.
+            unsafe { super::invar_drop_object(saved.store.cast()) };
+        }
+        let Err(lost) = closed else { continue };
         problem = Some(match problem {
             None => saved.lost.replacen('\u{1}', &saved.path, 1).replacen('\u{1}', &lost, 1),
             Some(first) => {

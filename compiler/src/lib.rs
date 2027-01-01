@@ -8,6 +8,7 @@ pub mod diag;
 mod fields;
 mod files;
 mod foreign;
+mod hub;
 mod json;
 mod json_text;
 pub mod lexer;
@@ -15,6 +16,8 @@ mod library;
 mod native;
 pub mod parser;
 mod patterns;
+// The program's side of it is only for the runtime of compiled programs.
+#[allow(dead_code)]
 pub mod remote;
 mod run;
 mod shapes;
@@ -29,6 +32,7 @@ mod testing;
 mod types;
 pub mod ui;
 mod value;
+mod walk;
 mod watch;
 
 pub use testing::TestResult;
@@ -140,7 +144,7 @@ fn start<T: Send>(
     if !sources.errors.is_empty() {
         return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
     }
-    let (link, ends) = ui::connect(tasks::Hub::new());
+    let (link, ends) = ui::connect(hub::Hub::new());
     with_stack(
         || {
             let (report, program) = check::check(sources);
