@@ -116,7 +116,7 @@ impl Names {
 /// Something that a file declares outside types.
 struct Export {
     name: String,
-    public: bool,
+    visibility: Visibility,
     global: Global,
 }
 
@@ -199,7 +199,7 @@ pub(crate) struct FunctionInfo<'a> {
     pub decl: &'a Function,
     /// The file that declares it.
     module: usize,
-    pub public: bool,
+    pub visibility: Visibility,
     pub owner: Option<Ty>,
     /// The type parameters of the type it belongs to.
     outer: Generics,
@@ -278,7 +278,7 @@ pub(crate) struct TypeInfo<'a> {
     /// Its type parameters.
     pub generics: Generics,
     module: usize,
-    public: bool,
+    visibility: Visibility,
     pub kind: TypeKindInfo<'a>,
     /// For `data` with the layout of C.
     pub foreign: Option<&'a TypeDecl>,
@@ -520,7 +520,7 @@ impl<'a> Checker<'a> {
         };
         for name in ERRORS {
             let message = ParamInfo { name: "message".into(), ty: Ty::Str, has_default: false };
-            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics: Vec::new(), module: 0, public: true, kind: TypeKindInfo::Data(vec![message]), foreign: None });
+            checker.types.push(TypeInfo { name: (*name).into(), version: None, generics: Vec::new(), module: 0, visibility: Visibility::External, kind: TypeKindInfo::Data(vec![message]), foreign: None });
             checker.names.types.insert((*name).into(), Some(checker.types.len() - 1));
         }
         let variants = ["Less", "Equal", "Greater"].map(|n| (n.to_string(), Vec::new())).to_vec();
@@ -537,7 +537,7 @@ impl<'a> Checker<'a> {
             ("Result", ["T", "E"].map(|n| (n.to_string(), Vec::new())).to_vec(), TypeKindInfo::Enum(results)),
             ("Iterate", vec![("T".to_string(), Vec::new())], TypeKindInfo::Trait(next.expect("in the prelude"))),
         ] {
-            checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, public: true, kind, foreign: None });
+            checker.types.push(TypeInfo { name: name.into(), version: None, generics, module: 0, visibility: Visibility::External, kind, foreign: None });
         }
         checker.names.types.extend(COMMON_NAMES.map(|(name, id)| (name.to_string(), Some(id))));
         checker
@@ -638,9 +638,9 @@ impl<'a> Checker<'a> {
     }
 
     /// Notes something that this file declares.
-    fn export(&mut self, name: &Name, public: bool, global: Global) {
+    fn export(&mut self, name: &Name, visibility: Visibility, global: Global) {
         self.globals.insert(name.span, global);
-        self.exports[self.module].push(Export { name: name.text.clone(), public, global });
+        self.exports[self.module].push(Export { name: name.text.clone(), visibility, global });
     }
 
     /// Gives each file the names from the modules it imports: either its types, or everything else.
@@ -650,13 +650,13 @@ impl<'a> Checker<'a> {
             for (alias, from) in &source.imports {
                 let explain = (format!("`{alias}` is a module, not a value"), format!("use something from it, as in `{alias}.name`"));
                 self.names.hidden.insert(alias.clone(), explain);
-                for Export { name, public, global } in &self.exports[*from] {
+                for Export { name, visibility, global } in &self.exports[*from] {
                     if matches!(global, Global::Type(_)) != types {
                         continue;
                     }
                     let full = format!("{alias}.{name}");
-                    if !public {
-                        let explain = (format!("`{name}` is private to `{}`", source_name(sources, *from)), "write `pub` before its declaration to use it here".to_string());
+                    if *visibility == Visibility::Private {
+                        let explain = (format!("`{name}` is private to `{}`", source_name(sources, *from)), "remove `private` from its declaration to use it here".to_string());
                         self.names.hidden.entry(name.clone()).or_insert_with(|| explain.clone());
                         self.names.hidden.insert(full, explain);
                         continue;
@@ -701,9 +701,9 @@ impl<'a> Checker<'a> {
         true
     }
 
-    /// What is `pub` can only mention types that are.
+    /// An item can only mention types that can be used wherever it can.
     fn check_exposed(&mut self, item: &'a Item) {
-        if !item.public {
+        if item.visibility == Visibility::Private {
             return;
         }
         let mut found: Vec<&'a Type> = Vec::new();
@@ -757,20 +757,25 @@ impl<'a> Checker<'a> {
             _ => return,
         };
         for written in found {
-            let mut private = None;
+            let mut hidden = None;
             if let Some(ty) = self.notes.get(&written.span) {
                 ty.any(&mut |t| {
                     if let Ty::Named(id) | Ty::Generic(id, _) | Ty::Id(id, _) = t
-                        && !self.types[*id].public
+                        && self.types[*id].visibility < item.visibility
                     {
-                        private = Some(self.types[*id].name.clone());
+                        hidden = Some((self.types[*id].name.clone(), self.types[*id].visibility));
                     }
-                    private.is_some()
+                    hidden.is_some()
                 });
             }
-            if let Some(private) = private {
-                let message = format!("`{}` is `pub`, but `{private}` in it is not", name.text);
-                self.error_help(written.span, message, format!("write `pub` before the declaration of `{private}` too"));
+            if let Some((hidden, visibility)) = hidden {
+                let name = &name.text;
+                let (message, help) = match (item.visibility, visibility) {
+                    (Visibility::External, Visibility::Private) => (format!("`{name}` is `pub ext`, but `{hidden}` in it is private"), format!("write `pub ext` instead of `private` before the declaration of `{hidden}`")),
+                    (Visibility::External, _) => (format!("`{name}` is `pub ext`, but `{hidden}` in it is not"), format!("write `pub ext` before the declaration of `{hidden}` too")),
+                    _ => (format!("other files can use `{name}`, but `{hidden}` in it is private"), format!("make `{name}` private too, or remove `private` from `{hidden}`")),
+                };
+                self.error_help(written.span, message, help);
             }
         }
     }
@@ -796,11 +801,11 @@ impl<'a> Checker<'a> {
                 ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Entity(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } | ItemKind::Trait { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
                 _ => Vec::new(),
             };
-            self.types.push(TypeInfo { name: name.text.clone(), version: None, generics, module: self.module, public: item.public, kind, foreign });
+            self.types.push(TypeInfo { name: name.text.clone(), version: None, generics, module: self.module, visibility: item.visibility, kind, foreign });
             self.types.len() - 1
         });
         if let Some(id) = id {
-            self.export(name, item.public, Global::Type(id));
+            self.export(name, item.visibility, Global::Type(id));
         }
         // `Order` is a common name for other things, so a program can have its own.
         if self.names.types.insert(name.text.clone(), id).is_some_and(|old| !is_common(old)) {
@@ -1219,7 +1224,7 @@ impl<'a> Checker<'a> {
                     name
                 }
                 MemberKind::Function(function) => {
-                    let id = self.add_function(function, false, Some(attached.ty.clone()), None);
+                    let id = self.add_function(function, Visibility::Internal, Some(attached.ty.clone()), None);
                     self.functions[id].in_trait = !traits.is_empty();
                     let is_law = (function.name.text == "compare" && attached.ord.is_some()) || (function.name.text == "combine" && attached.traits.iter().any(|(t, _)| t.id() == Some(COMBINE)));
                     if is_law {
@@ -1230,7 +1235,7 @@ impl<'a> Checker<'a> {
                     &function.name
                 }
                 MemberKind::Action { function, when } if is_entity => {
-                    let id = self.add_function(function, false, Some(attached.ty.clone()), None);
+                    let id = self.add_function(function, Visibility::Internal, Some(attached.ty.clone()), None);
                     self.functions[id].outer = generics.clone();
                     let when_node = self.node();
                     self.functions[id].outer = generics.clone();
@@ -1267,7 +1272,7 @@ impl<'a> Checker<'a> {
         self.attached.push(attached);
     }
 
-    fn add_function(&mut self, decl: &'a Function, public: bool, owner: Option<Ty>, foreign: Option<Foreign<'a>>) -> usize {
+    fn add_function(&mut self, decl: &'a Function, visibility: Visibility, owner: Option<Ty>, foreign: Option<Foreign<'a>>) -> usize {
         let node = self.node();
         if foreign.is_some() {
             self.effects[node].outside = Some((decl.name.span, "calls foreign code".into()));
@@ -1276,7 +1281,7 @@ impl<'a> Checker<'a> {
             self.must_be_pure.push((node, decl.name.span, format!("`{}`", decl.name.text)));
         }
         let state = State::Waiting;
-        self.functions.push(FunctionInfo { decl, module: self.module, public, owner, outer: Vec::new(), foreign, in_trait: false, action: None, signature: None, params: Vec::new(), state, node });
+        self.functions.push(FunctionInfo { decl, module: self.module, visibility, owner, outer: Vec::new(), foreign, in_trait: false, action: None, signature: None, params: Vec::new(), state, node });
         self.functions.len() - 1
     }
 
@@ -1296,13 +1301,13 @@ impl<'a> Checker<'a> {
                 self.constants.push(value);
                 self.constant_types.push(ty.clone());
                 self.names.constants.insert(name.text.clone(), (ty, id));
-                self.export(name, item.public, Global::Constant(id));
+                self.export(name, item.visibility, Global::Constant(id));
             }
             ItemKind::Function(function) => {
                 taken(self, &function.name);
-                let id = self.add_function(function, item.public, None, None);
+                let id = self.add_function(function, item.visibility, None, None);
                 self.names.functions.insert(function.name.text.clone(), id);
-                self.export(&function.name, item.public, Global::Function(id));
+                self.export(&function.name, item.visibility, Global::Function(id));
             }
             ItemKind::Extern { abi, library, functions } => {
                 if abi.text != "C" {
@@ -1317,9 +1322,9 @@ impl<'a> Checker<'a> {
                 let foreign = Foreign { library: library.as_ref().map(|l| l.text.as_str()) };
                 for function in functions {
                     taken(self, &function.name);
-                    let id = self.add_function(function, item.public, None, Some(foreign));
+                    let id = self.add_function(function, item.visibility, None, Some(foreign));
                     self.names.functions.insert(function.name.text.clone(), id);
-                    self.export(&function.name, item.public, Global::Function(id));
+                    self.export(&function.name, item.visibility, Global::Function(id));
                 }
             }
             ItemKind::View(view) => {
@@ -1330,7 +1335,7 @@ impl<'a> Checker<'a> {
                 if let Some(name) = &view.name
                     && let Some(&id) = self.names.views.get(&name.text)
                 {
-                    self.export(name, item.public, Global::View(id));
+                    self.export(name, item.visibility, Global::View(id));
                 }
             }
             ItemKind::Entity(TypeDecl { name, members, .. }) | ItemKind::Store { name, members, .. } => {
@@ -1906,12 +1911,12 @@ impl<'a> Checker<'a> {
             return;
         }
         self.functions[id].state = State::Checking;
-        let (decl, owner, public) = (self.functions[id].decl, self.functions[id].owner.clone(), self.functions[id].public);
+        let (decl, owner, visibility) = (self.functions[id].decl, self.functions[id].owner.clone(), self.functions[id].visibility);
         let node = self.functions[id].node;
         let declared_in = self.functions[id].module;
         let module = self.enter(declared_in);
-        if public && decl.result == ResultType::Inferred {
-            self.error_help(decl.name.span, "a `pub` function states its result", "replace `func` with the type, or `void`");
+        if visibility == Visibility::External && decl.result == ResultType::Inferred {
+            self.error_help(decl.name.span, "a `pub ext` function states its result", "replace `func` with the type, or `void`");
         }
         let outer = std::mem::replace(&mut self.body, Body { this: owner, node, ..Body::default() });
         self.body.generics = self.functions[id].outer.clone();

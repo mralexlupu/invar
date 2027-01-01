@@ -50,20 +50,20 @@ fn rejects(cases: &[(&[(&str, &str)], &str)]) {
 }
 
 const SHAPES: &str = "
-pub const Int LIMIT = helper(4)
-pub enum Shape {
+pub ext const Int LIMIT = helper(4)
+pub ext enum Shape {
     Circle(Int size), Dot
     Int area => match self { .Circle(r) => scale(r), .Dot => 0 }
 }
-pub data Box(Shape shape, Int count = LIMIT) { Bool full() => count >= LIMIT }
-pub type Code = distinct String
-pub Int area(Shape shape, Int more = helper(1)) => shape.area + more
-pub Int sides(Shape shape) => match shape { .Circle(_) => 1, .Dot => 0 }
-pub T first<T>(T[] all, T other) { for a in all { return a }
+pub ext data Box(Shape shape, Int count = LIMIT) { Bool full() => count >= LIMIT }
+pub ext type Code = distinct String
+pub ext Int area(Shape shape, Int more = helper(1)) => shape.area + more
+pub ext Int sides(Shape shape) => match shape { .Circle(_) => 1, .Dot => 0 }
+pub ext T first<T>(T[] all, T other) { for a in all { return a }
     return other
 }
-Int helper(Int n) => n + 1
-Int scale(Int n) => n * helper(9)
+private Int helper(Int n) => n + 1
+private Int scale(Int n) => n * helper(9)
 ";
 
 #[test]
@@ -88,7 +88,7 @@ fn names_work_with_and_without_the_module() {
 #[test]
 fn each_file_has_its_own_names() {
     // The same private names mean different things, also where a function is worked out from another file.
-    let part = |n: &str| format!("const Int SIZE = {n}\ndata Item(Int n)\nfunc inner() {{ return Item(SIZE).n }}\npub Int get{n}() => inner() * SIZE\n");
+    let part = |n: &str| format!("private const Int SIZE = {n}\nprivate data Item(Int n)\nprivate func inner() {{ return Item(SIZE).n }}\npub ext Int get{n}() => inner() * SIZE\n");
     let (two, three) = (part("2"), part("3"));
     prints(
         &[
@@ -102,7 +102,7 @@ fn each_file_has_its_own_names() {
     prints(
         &[
             ("app.invar", "import m\nInt size() => 1\nInt total = 5\nprint(\"{size()} {m.size()} {total} {m.total()}\")"),
-            ("m.invar", "pub Int size() => 2\npub Int total() => 3"),
+            ("m.invar", "pub ext Int size() => 2\npub ext Int total() => 3"),
         ],
         "1 2 5 3",
     );
@@ -113,7 +113,7 @@ fn a_name_of_your_own_hides_the_module() {
     prints(
         &[
             ("app.invar", "import orders\nprint(\"{Desk([Order(1)]).count()} {orders.Order.max}\")\ndata Desk(Order[] orders) { Int count() => orders.length }".replace("{orders.Order.max}", "{orders.Order(7).n} {limit()}").as_str()),
-            ("orders.invar", "pub data Order(Int n)\npub Int limit() => 9"),
+            ("orders.invar", "pub ext data Order(Int n)\npub ext Int limit() => 9"),
         ],
         "1 7 9",
     );
@@ -121,14 +121,14 @@ fn a_name_of_your_own_hides_the_module() {
 
 const PEOPLE: &str = "
 import data.orders
-pub entity Person(String name) {
+pub ext entity Person(String name) {
     many Order orders by person
     rule \"has a name\": is_good(name)
     Int total => orders.map(o => o.amount).sum()
     view { Text(name) }
 }
 Bool is_good(String name) => name != \"\"
-pub store Shop {
+pub ext store Shop {
     table Person people
     table Order orders
     action add(String name) { return people.add(Person(name)) }
@@ -137,7 +137,7 @@ pub store Shop {
 ";
 const ORDERS: &str = "
 import data.people
-pub entity Order(Person person, Int amount) {
+pub ext entity Order(Person person, Int amount) {
     rule \"positive\": amount > 0
 }
 ";
@@ -160,11 +160,11 @@ fn stores_in_modules_are_saved_and_upgraded() {
     let (versions, added) = invar::release(&load(&old, "")).ok().unwrap();
     assert_eq!(added, [("Shop".to_string(), 1)]);
     assert!(versions.contains("\n  rule Order: amount > 0\n") && versions.contains("\n  rule Person: is_good(name)\n"), "{versions}");
-    let people = PEOPLE.replace("pub store Shop {", "Size grade(Int n) => if n > 3 { .Big } else { .Small }\npub store Shop version 2 {\n    upgrade 2 { Order.size = old => grade(old.amount) }").replace("Order(person, amount)", "Order(person, amount, .Small)");
+    let people = PEOPLE.replace("pub ext store Shop {", "Size grade(Int n) => if n > 3 { .Big } else { .Small }\npub ext store Shop version 2 {\n    upgrade 2 { Order.size = old => grade(old.amount) }").replace("Order(person, amount)", "Order(person, amount, .Small)");
     let people = people.replace("import data.orders", "import data.orders\nimport data.sizes");
     let orders = ORDERS.replace("Int amount)", "Int amount, Size size)").replace("import data.people", "import data.people\nimport data.sizes");
     let second = format!("import data.people\nShop! shop = try Shop.open(\"{file}\")\nprint(\"{{shop.orders[0].size}} {{shop.orders[0].person.name}}\")");
-    let new = [("app.invar", second.as_str()), ("data/people.invar", &people), ("data/orders.invar", &orders), ("data/sizes.invar", "pub enum Size { Small, Big }")];
+    let new = [("app.invar", second.as_str()), ("data/people.invar", &people), ("data/orders.invar", &orders), ("data/sizes.invar", "pub ext enum Size { Small, Big }")];
     for _ in 0..2 {
         assert_eq!(run(&new, &versions), ("Big Ana\n".into(), None));
     }
@@ -173,7 +173,7 @@ fn stores_in_modules_are_saved_and_upgraded() {
 
 #[test]
 fn traits_extensions_and_tests_work_across_files() {
-    let named = "pub trait Named { String name() }\npub String greet<T: Named>(T a) => \"hi {a.name()}\"\nextend Int { Int twice() => self * 2 }\ntest \"twice\" { assert 2.twice() == 4 }\ntest \"wrong\" { assert 2.twice() == 5 }";
+    let named = "pub ext trait Named { String name() }\npub ext String greet<T: Named>(T a) => \"hi {a.name()}\"\nextend Int { Int twice() => self * 2 }\ntest \"twice\" { assert 2.twice() == 4 }\ntest \"wrong\" { assert 2.twice() == 5 }";
     let app = "import named\ndata Dog(String s): Named { String name() => s }\nprint(\"{greet(Dog(\"Rex\"))} {4.twice()}\")\ntest \"own\" { assert greet(Dog(\"a\")) == \"hi a\" }";
     let files = [("app.invar", app), ("named.invar", named)];
     prints(&files, "hi Rex 8");
@@ -186,22 +186,22 @@ fn traits_extensions_and_tests_work_across_files() {
 
 #[test]
 fn problems_name_the_right_file() {
-    let (_, problem) = run(&[("src/app.invar", "import m\nprint(\"é\")\nprint(\"{m.half(0)}\")"), ("m.invar", "\n// ș\npub Int half(Int n) => 10 / n")], "");
+    let (_, problem) = run(&[("src/app.invar", "import m\nprint(\"é\")\nprint(\"{m.half(0)}\")"), ("m.invar", "\n// ș\npub ext Int half(Int n) => 10 / n")], "");
     assert!(problem.as_ref().is_some_and(|p| p.starts_with("src/m.invar:3: ") && p.contains("zero")), "{problem:?}");
-    let sources = load(&[("app.invar", "import m\nprint(\"{f()}\")"), ("m.invar", "// a\npub Int f() => \"x\"")], "");
+    let sources = load(&[("app.invar", "import m\nprint(\"{f()}\")"), ("m.invar", "// a\npub ext Int f() => \"x\"")], "");
     let shown = sources.render(&invar::check_all(&sources).errors[0]);
-    assert!(shown.contains("--> m.invar:2:16\n") && shown.contains("2 | pub Int f() => \"x\"\n"), "{shown}");
+    assert!(shown.contains("--> m.invar:2:20\n") && shown.contains("2 | pub ext Int f() => \"x\"\n"), "{shown}");
 }
 
 #[test]
 fn mistakes_with_imports_are_explained() {
-    let m = ("m.invar", "Int secret() => 1\ndata Hidden(Int n)\npub Int open() => secret() + Hidden(1).n\npub enum Kind { A }\npub view card(Int n) { Text(\"{n}\") }");
-    let n = ("n.invar", "pub Int open() => 2\npub enum Kind { B }");
+    let m = ("m.invar", "private Int secret() => 1\nprivate data Hidden(Int n)\npub ext Int open() => secret() + Hidden(1).n\npub ext enum Kind { A }\npub ext view card(Int n) { Text(\"{n}\") }");
+    let n = ("n.invar", "pub ext Int open() => 2\npub ext enum Kind { B }");
     rejects(&[
         (&[("app.invar", "import notes.storage")], "app.invar:1: cannot read notes/storage.invar: it does not exist | imports start from the folder"),
-        (&[("app.invar", "import m\nprint(\"{secret()}\")"), m], "app.invar:2: `secret` is private to `m` | write `pub`"),
+        (&[("app.invar", "import m\nprint(\"{secret()}\")"), m], "app.invar:2: `secret` is private to `m` | remove `private`"),
         (&[("app.invar", "import m\nprint(\"{m.secret()}\")"), m], "`secret` is private to `m`"),
-        (&[("app.invar", "import m\nHidden _h = m.f()"), ("m.invar", "data Hidden(Int n)\npub Int f() => Hidden(1).n")], "`Hidden` is private to `m`"),
+        (&[("app.invar", "import m\nHidden _h = m.f()"), ("m.invar", "private data Hidden(Int n)\npub ext Int f() => Hidden(1).n")], "`Hidden` is private to `m`"),
         (&[("app.invar", "import m\nprint(\"{m.zip()}\")"), m], "there is nothing named `m.zip` here"),
         (&[("app.invar", "import m\nm.Zip? z\nprint(\"{z}\")"), m], "there is no type named `m.Zip`"),
         (&[("app.invar", "import m\nprint(\"{m}\")"), m], "`m` is a module, not a value"),
@@ -210,7 +210,7 @@ fn mistakes_with_imports_are_explained() {
         (&[("app.invar", "import m\nimport n\nm.Kind k = n.Kind.B\nprint(\"{k}\")"), m, n], "expected `m.Kind`, found `n.Kind`"),
         (&[("app.invar", "print(\"{open()}\")"), m], "there is nothing named `open` here"),
         (&[("app.invar", "import m"), ("m.invar", "print(\"x\")")], "m.invar:1: only the program's first file has statements"),
-        (&[("app.invar", "import m\nInt x = 1\nprint(\"{x}\")"), ("m.invar", "pub Int f() => x")], "m.invar:1: there is nothing named `x` here"),
+        (&[("app.invar", "import m\nInt x = 1\nprint(\"{x}\")"), ("m.invar", "pub ext Int f() => x")], "m.invar:1: there is nothing named `x` here"),
         (&[("app.invar", "import m"), ("m.invar", "import app")], "m.invar:1: `app` is the program's first file"),
         (&[("app.invar", "import m"), ("m.invar", "import m")], "a module cannot import itself"),
         (&[("app.invar", "import m\nimport m"), m], "app.invar:2: `m` is already imported"),
@@ -218,39 +218,39 @@ fn mistakes_with_imports_are_explained() {
         (&[("app.invar", "import fs")], "`fs` needs no import"),
         (&[("app.invar", "import tools.json")], "already the name of a standard module"),
         (&[("app.invar", "print(\"x\")\nimport m"), m], "imports come first"),
-        (&[("app.invar", "import m"), ("m.invar", "data Hidden(Int n)\npub Int f(Hidden h) => h.n")], "`f` is `pub`, but `Hidden` in it is not"),
-        (&[("app.invar", "import m"), ("m.invar", "data Hidden(Int n)\npub entity E(Hidden? h) { }")], "`E` is `pub`, but `Hidden` in it is not"),
-        (&[("app.invar", "data D(Int n) {\n    pub Int m() => n\n}\nprint(\"{D(1).m()}\")")], "members can be used wherever their type can"),
+        (&[("app.invar", "import m"), ("m.invar", "data Hidden(Int n)\npub ext Int f(Hidden h) => h.n")], "`f` is `pub ext`, but `Hidden` in it is not"),
+        (&[("app.invar", "import m"), ("m.invar", "data Hidden(Int n)\npub ext entity E(Hidden? h) { }")], "`E` is `pub ext`, but `Hidden` in it is not"),
+        (&[("app.invar", "data D(Int n) {\n    pub ext Int m() => n\n}\nprint(\"{D(1).m()}\")")], "members can be used wherever their type can"),
         (&[("app.invar", "import m\nextend Int { Int one() => 1 }\nprint(\"{1.one()}\")"), ("m.invar", "extend Int { Int one() => 2 }")], "`Int` already has `one`"),
-        (&[("app.invar", "import m"), ("m.invar", "pub Int f( => 1")], "m.invar:1: "),
-        (&[("app.invar", "import m\nstore S {\n    table A as\n    table m.B bs\n}\nentity A(Kind k)\nenum Kind { X }\nS! s = try S.open(\"x\")\nprint(\"{s.as.length}\")"), ("m.invar", "pub enum Kind { Y }\npub entity B(Kind k)")], "two types named `Kind` cannot be saved together"),
-        (&[("app.invar", "import m\nstore S { Int n }\nprint(\"{S.in_memory().n}\")"), ("m.invar", "pub store S { Int n }")], "another module already has a store named `S`"),
+        (&[("app.invar", "import m"), ("m.invar", "pub ext Int f( => 1")], "m.invar:1: "),
+        (&[("app.invar", "import m\nstore S {\n    table A as\n    table m.B bs\n}\nentity A(Kind k)\nenum Kind { X }\nS! s = try S.open(\"x\")\nprint(\"{s.as.length}\")"), ("m.invar", "pub ext enum Kind { Y }\npub ext entity B(Kind k)")], "two types named `Kind` cannot be saved together"),
+        (&[("app.invar", "import m\nstore S { Int n }\nprint(\"{S.in_memory().n}\")"), ("m.invar", "pub ext store S { Int n }")], "another module already has a store named `S`"),
     ]);
 }
 
 #[test]
-fn a_pub_block_makes_everything_in_it_pub() {
-    let m = "pub { }\npub {\n    const Int LIMIT = helper(4)\n    enum Shape { Dot, Line(Int n) }\n\n    data Box(Shape shape) {\n        Int size() => LIMIT\n    }\n    Int twice(Int n) {\n        return helper(n)\n    }\n    extern \"C\" {\n        data Pair(Int32 a, Int32 b)\n        Int32 abs(Int32 n)\n    }\n}\nInt helper(Int n) => n * 2\npub Int old(Box b) => b.size() + twice(1)";
+fn a_pub_ext_block_makes_everything_in_it_pub_ext() {
+    let m = "pub ext { }\npub ext {\n    const Int LIMIT = helper(4)\n    enum Shape { Dot, Line(Int n) }\n\n    data Box(Shape shape) {\n        Int size() => LIMIT\n    }\n    Int twice(Int n) {\n        return helper(n)\n    }\n    extern \"C\" {\n        data Pair(Int32 a, Int32 b)\n        Int32 abs(Int32 n)\n    }\n}\nInt helper(Int n) => n * 2\npub ext Int old(Box b) => b.size() + twice(1)";
     let app = "import m\nBox b = Box(.Dot)\nPair p = Pair(1, 2)\nprint(\"{b.size()} {twice(3)} {m.old(b)} {LIMIT} {p.b} {unsafe { abs(-5) }}\")";
     prints(&[("app.invar", app), ("m.invar", m)], "8 6 10 8 2 5");
     let import = "import m\nprint(\"{f()}\")";
     rejects(&[
-        (&[("app.invar", "import m\nprint(\"{g()}\")"), ("m.invar", "pub {\n    Int f() => 1\n}\nInt g() => 2")], "`g` is private to `m`"),
-        (&[("app.invar", import), ("m.invar", "pub {\n    pub Int f() => 1\n}")], "m.invar:2: everything in this block is already `pub` | remove"),
-        (&[("app.invar", "import m"), ("m.invar", "pub {\n    pub {\n        Int f() => 1\n    }\n}")], "m.invar:2: everything in this block is already `pub`"),
-        (&[("app.invar", "import m"), ("m.invar", "pub {\n    import n\n}"), ("n.invar", "")], "m.invar:2: an import cannot be `pub`"),
-        (&[("app.invar", "pub {\n    print(\"x\")\n}")], "app.invar:2: expected a declaration after `pub`"),
-        (&[("app.invar", "import m"), ("m.invar", "pub {\n    Int f() => 1")], "m.invar:1: this `{` is never closed"),
-        (&[("app.invar", import), ("m.invar", "pub {\n    Int f() => 1\n} Int g() => 2")], "m.invar:3: expected a new line"),
-        (&[("app.invar", import), ("m.invar", "pub {\n    Int g( => 1\n    Int f() => 1\n}")], "m.invar:2: "),
-        (&[("app.invar", import), ("m.invar", "data Hidden(Int n)\npub {\n    Int f(Int n = 1) => n\n    Int g(Hidden h) => h.n\n}")], "m.invar:4: `g` is `pub`, but `Hidden` in it is not"),
+        (&[("app.invar", "import m\nprint(\"{g()}\")"), ("m.invar", "pub ext {\n    Int f() => 1\n}\nprivate Int g() => 2")], "`g` is private to `m`"),
+        (&[("app.invar", import), ("m.invar", "pub ext {\n    pub ext Int f() => 1\n}")], "m.invar:2: everything in this block is already `pub ext` | remove"),
+        (&[("app.invar", "import m"), ("m.invar", "pub ext {\n    pub ext {\n        Int f() => 1\n    }\n}")], "m.invar:2: everything in this block is already `pub ext`"),
+        (&[("app.invar", "import m"), ("m.invar", "pub ext {\n    import n\n}"), ("n.invar", "")], "m.invar:2: an import cannot be `pub ext`"),
+        (&[("app.invar", "pub ext {\n    print(\"x\")\n}")], "app.invar:2: expected a declaration after `pub ext`"),
+        (&[("app.invar", "import m"), ("m.invar", "pub ext {\n    Int f() => 1")], "m.invar:1: this `{` is never closed"),
+        (&[("app.invar", import), ("m.invar", "pub ext {\n    Int f() => 1\n} Int g() => 2")], "m.invar:3: expected a new line"),
+        (&[("app.invar", import), ("m.invar", "pub ext {\n    Int g( => 1\n    Int f() => 1\n}")], "m.invar:2: "),
+        (&[("app.invar", import), ("m.invar", "data Hidden(Int n)\npub ext {\n    Int f(Int n = 1) => n\n    Int g(Hidden h) => h.n\n}")], "m.invar:4: `g` is `pub ext`, but `Hidden` in it is not"),
     ]);
 }
 
 #[test]
 fn views_work_across_files() {
     let app = "import m\nentity Screen(Int n) {\n    view { Column {\n        m.card(n)\n        card(2)\n    } }\n}\nvar! s = Screen(1)\nui.run(\"t\", s) catch _e { print(\"no window\") }";
-    let files = [("app.invar", app), ("m.invar", "pub view card(Int n) {\n    Text(double(n))\n    inner()\n}\nview inner() { Text(\"in\") }\nString double(Int n) => \"{n * 2}\"")];
+    let files = [("app.invar", app), ("m.invar", "pub ext view card(Int n) {\n    Text(double(n))\n    inner()\n}\nview inner() { Text(\"in\") }\nString double(Int n) => \"{n * 2}\"")];
     let sources = load(&files, "");
     struct Look(Vec<String>);
     fn texts(node: &invar::ui::Node, out: &mut Vec<String>) {
@@ -307,7 +307,7 @@ fn the_command_reads_modules_from_disk() {
     let folder = std::env::temp_dir().join(format!("invar_modules_{}", std::process::id()));
     std::fs::create_dir_all(folder.join("tools")).unwrap();
     std::fs::write(folder.join("app.invar"), "import tools.text\nprint(shout(\"a\"))").unwrap();
-    std::fs::write(folder.join("tools/text.invar"), "pub String shout(String s) => \"{s}!\"").unwrap();
+    std::fs::write(folder.join("tools/text.invar"), "pub ext String shout(String s) => \"{s}!\"").unwrap();
     std::fs::write(folder.join("missing.invar"), "import tools.texts").unwrap();
     let invar = |command: &str, file: &str, within: &std::path::Path| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_invar")).args([command, file]).current_dir(within).output().unwrap();
@@ -320,4 +320,24 @@ fn the_command_reads_modules_from_disk() {
     std::fs::rename(folder.join("tools/text.invar"), folder.join("tools/Text.invar")).unwrap();
     assert!(invar("check", "app.invar", &folder).1.contains("its name is written `Text.invar`"));
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn files_share_what_is_not_private() {
+    let m = "data Box(Int n)\nconst Int SIZE = 4\nenum Kind { A, B }\nview card(Box b) { Text(\"{b.n}\") }\nfunc boxed() { return Box(hidden()) }\nprivate Int hidden() => SIZE * 2\nprivate (Int, Int) pair() => (1, 2)\nInt sum() {\n    var (a, b) = pair()\n    return a + b\n}";
+    prints(&[("app.invar", "import m\nKind k = .B\nprint(\"{boxed().n} {m.SIZE} {k} {sum()}\")"), ("m.invar", m)], "8 4 B 3");
+    // Names that nobody uses do not clash, and a private one leaves the name to the other module.
+    prints(&[("app.invar", "import a\nimport b\nprint(\"{one()} {two()} {same()}\")"), ("a.invar", "Int one() => help()\nInt help() => 1\nprivate Int same() => 5"), ("b.invar", "Int two() => help()\nInt help() => 2\nInt same() => 6")], "1 2 6");
+    let import = "import m\nprint(\"{f()}\")";
+    rejects(&[
+        (&[("app.invar", import), ("m.invar", "private Int f() => 1")], "`f` is private to `m` | remove `private`"),
+        (&[("app.invar", import), ("m.invar", "pub Int f() => 1")], "m.invar:1: `pub` needs `ext` after it | other files can use this without `pub`"),
+        (&[("app.invar", import), ("m.invar", "pub {\n    Int f() => 1\n}")], "m.invar:1: `pub` needs `ext` after it"),
+        (&[("app.invar", "import m"), ("m.invar", "private data Hidden(Int n)\nInt f(Hidden h) => h.n")], "other files can use `f`, but `Hidden` in it is private | make `f` private too"),
+        (&[("app.invar", "import m"), ("m.invar", "private data Hidden(Int n)\npub ext Int f(Hidden h) => h.n")], "`f` is `pub ext`, but `Hidden` in it is private | write `pub ext` instead"),
+        (&[("app.invar", "import m"), ("m.invar", "pub ext {\n    private Int f() => 1\n}")], "m.invar:2: everything in this block is `pub ext` | move this out"),
+        (&[("app.invar", "import m"), ("m.invar", "private extend Int { Int one() => 1 }")], "`extend` applies to the whole program"),
+        (&[("app.invar", "pub ext import m"), ("m.invar", "")], "an import has no visibility of its own"),
+        (&[("app.invar", "private print(\"x\")")], "expected a declaration after `private`"),
+    ]);
 }

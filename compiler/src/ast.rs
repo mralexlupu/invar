@@ -13,9 +13,20 @@ pub struct File {
     pub items: Vec<Item>,
 }
 
+/// Who can use an item. Later ones include the earlier ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Visibility {
+    /// Only its own file: `private`.
+    Private,
+    /// Every file of the program or package. This is the default.
+    Internal,
+    /// Other packages too: `pub ext`.
+    External,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
-    pub public: bool,
+    pub visibility: Visibility,
     pub kind: ItemKind,
     pub span: Span,
 }
