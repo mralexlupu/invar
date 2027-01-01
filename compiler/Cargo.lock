@@ -1464,6 +1464,7 @@ dependencies = [
  "eframe",
  "libffi",
  "libloading 0.9.1",
+ "libsqlite3-sys",
  "rfd",
  "rusqlite",
  "sha2",

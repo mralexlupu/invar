@@ -5,6 +5,7 @@
 //! so that code in a step can use a type that the source no longer has.
 
 use super::*;
+use crate::shapes::{rename_money, rename_words, words};
 
 const VERSIONS_START: &str =
     "# The released versions of each store. `invar release` adds to this file.\n# Commit it with the source, and do not edit it.\n";
@@ -191,25 +192,6 @@ impl Model {
     }
 }
 
-/// The names in a written type.
-fn words(ty: &str) -> impl Iterator<Item = &str> {
-    ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
-}
-
-fn rename_words(ty: &str, names: &HashMap<String, String>) -> String {
-    let mut out = String::new();
-    let mut rest = ty;
-    while !rest.is_empty() {
-        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        let (word, after) = rest.split_at(end);
-        out.push_str(names.get(word).map_or(word, String::as_str));
-        let gap = after.find(|c: char| c.is_alphanumeric() || c == '_').unwrap_or(after.len());
-        out.push_str(&after[..gap]);
-        rest = &after[gap..];
-    }
-    out
-}
-
 /// Reads a type as `show_type` writes it.
 struct TypeReader<'t> {
     rest: &'t str,
@@ -311,19 +293,6 @@ fn read_versions(text: &str) -> Result<Vec<Record>, usize> {
     }
     out.iter_mut().for_each(|record| rename_money(&mut record.lines));
     Ok(out)
-}
-
-/// `Decimal` was called `Money` at first. This changes older descriptions, unless they have their own `Money`.
-pub(crate) fn rename_money(lines: &mut [String]) {
-    if lines.iter().any(|l| ["entity Money", "data Money", "enum Money"].contains(&l.as_str()) || l.starts_with("distinct Money: ")) {
-        return;
-    }
-    let names = HashMap::from([("Money".to_string(), "Decimal".to_string())]);
-    for line in lines.iter_mut().filter(|l| !l.starts_with("rule ")) {
-        if let Some((path, ty)) = line.split_once(": ") {
-            *line = format!("{path}: {}", rename_words(ty, &names));
-        }
-    }
 }
 
 /// Adds the current versions to the text of the versions file.

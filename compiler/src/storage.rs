@@ -1,14 +1,15 @@
 //! Stores on disk. Each is a SQLite file with one table per entity type, and one for the store itself.
 //!
-//! This file knows nothing about running programs. It moves plain rows in and out, and saves on its own thread.
+//! This file knows nothing about running programs. It moves plain rows in and out, and saves on its own thread. The runtime of
+//! compiled programs uses it too.
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params_from_iter};
+use crate::sqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension, Result as Done, params_from_iter};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub(crate) use rusqlite::types::Value as Cell;
+pub(crate) use crate::sqlite::types::Value as Cell;
 
 /// Names with a space cannot clash with those of an Invar program.
 const INFO: &str = "\"invar store\"";
@@ -60,7 +61,7 @@ pub(crate) struct File {
     db: Connection,
 }
 
-fn explain(error: rusqlite::Error) -> String {
+fn explain(error: Error) -> String {
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "it is already open, here or in another program".into(),
         Some(ErrorCode::NotADatabase) => "it is not a store".into(),
@@ -107,7 +108,7 @@ impl File {
             return Err("it was made by a newer version of Invar".into());
         }
         let mut shape: Vec<String> = info("shape")?.lines().map(String::from).collect();
-        crate::check::rename_money(&mut shape);
+        crate::shapes::rename_money(&mut shape);
         Ok(Some(Header {
             store: info("store")?,
             // Early files do not say.
@@ -135,7 +136,7 @@ impl File {
                 let cells = places.iter().map(|p| p.map(|p| row.get(p)).transpose()).collect::<Result<_, _>>()?;
                 Ok((row.get::<_, i64>(id)? as u64, cells))
             })?;
-            rows.collect::<rusqlite::Result<Vec<Row>>>()
+            rows.collect::<Done<Vec<Row>>>()
         };
         read().map_err(explain)
     }
@@ -180,7 +181,7 @@ impl File {
     }
 }
 
-fn apply(db: &Connection, tables: &[Table], batch: &Batch) -> rusqlite::Result<()> {
+fn apply(db: &Connection, tables: &[Table], batch: &Batch) -> Done<()> {
     for op in &batch.ops {
         match op {
             Op::Put(table, id, cells) => {
@@ -422,7 +423,7 @@ mod tests {
         assert_eq!(File::open(&temp.0).unwrap().rows(&table()).unwrap().len(), 2);
     }
 
-    fn apply_once(db: &mut Connection, tables: &[Table], batch: &Batch) -> rusqlite::Result<()> {
+    fn apply_once(db: &mut Connection, tables: &[Table], batch: &Batch) -> Done<()> {
         let change = db.transaction()?;
         apply(&change, tables, batch)?;
         change.commit()

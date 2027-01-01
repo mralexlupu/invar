@@ -15,7 +15,12 @@ mod native;
 pub mod parser;
 mod patterns;
 mod run;
+mod shapes;
 pub mod sources;
+/// The runtime of compiled programs has another one, with only what `storage` needs.
+mod sqlite {
+    pub use rusqlite::*;
+}
 mod storage;
 mod tasks;
 mod testing;

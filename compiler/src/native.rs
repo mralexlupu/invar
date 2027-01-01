@@ -1,6 +1,6 @@
 //! Turns a checked program into LLVM's text format, which `clang` makes into machine code.
 //!
-//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores in memory, optionals, errors, lists, maps, sets, closures, constants, functions,
+//! It covers numbers, dates, text, `data`, enums, traits, entities, actions, stores, optionals, errors, lists, maps, sets, closures, constants, functions,
 //! conditions, loops and a part of the library. Anything else is refused with a message, and never compiled into something that behaves differently from the
 //! interpreter. Only what the program uses is compiled.
 //!
@@ -22,6 +22,7 @@ mod entities;
 mod functions;
 mod json;
 mod numbers;
+mod stores;
 mod traits;
 
 use crate::ast::*;
@@ -124,6 +125,17 @@ declare i64 @invar_date_part(i64, i32)
 declare zeroext i1 @invar_plus_days(i64, i64, ptr)
 declare zeroext i1 @invar_date_parse(ptr, ptr)
 declare ptr @invar_show_date(i64)
+declare ptr @invar_open_store(ptr, ptr, ptr, ptr, ptr)
+declare ptr @invar_wait_until_saved(ptr)
+declare void @invar_cell_int(ptr, i64)
+declare void @invar_cell_float(ptr, double)
+declare void @invar_cell_text(ptr, ptr)
+declare zeroext i1 @invar_json_enter()
+declare void @invar_json_leave()
+declare void @invar_json_any_float(ptr, double)
+declare ptr @invar_json_read_any_float(ptr, ptr)
+declare ptr @invar_json_read_link(ptr, i64, ptr, ptr)
+declare ptr @invar_json_read_id(ptr, ptr)
 declare ptr @invar_json_start()
 declare ptr @invar_json_finish(ptr)
 declare void @invar_json_add(ptr, ptr)
@@ -304,7 +316,9 @@ enum Job {
     Wrapper(usize),
     /// The kind of a value of a trait that holds a value of this type.
     Wrapped(Ty, String),
-    /// What writes and reads values of a type as JSON.
+    /// What a store that is opened looks like in its file.
+    Plan(usize),
+    /// What writes and reads values of a type as JSON. In a store's file, that can have links to entities.
     Write(Ty, String),
     Read(Ty, String),
     /// The kind of a box or closure: what it holds, and the text of a closure.
@@ -353,6 +367,9 @@ struct Writer<'a> {
     dispatchers: HashMap<usize, String>,
     /// The number of each type in the names of its `Type` and its kind.
     numbers: HashMap<Ty, usize>,
+    /// The kind of function that writes the parts of a value as JSON, and that which reads them.
+    json_writes: &'static str,
+    json_reads: &'static str,
     /// What the type parameters of a function that is called stand for. Its defaults can mention them.
     defaults: Known,
     /// Names that are being declared can change.
@@ -395,6 +412,8 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         promises: Vec::new(),
         dispatchers: HashMap::new(),
         numbers: HashMap::new(),
+        json_writes: "write",
+        json_reads: "read",
         defaults: Known::new(),
         variable: false,
         body: Body_::default(),
@@ -431,6 +450,7 @@ pub(crate) fn write(sources: &Sources, program: &Program) -> Result<String, Diag
         match job {
             Job::Function(id, name, types) => writer.function(id, &name, types)?,
             Job::Wrapped(ty, name) => writer.write_kind(&name, std::slice::from_ref(&ty), &[String::new()], "", -1)?,
+            Job::Plan(id) => writer.plan(id)?,
             Job::Write(ty, name) => writer.json_writer(&ty, &name)?,
             Job::Read(ty, name) => writer.json_reader(&ty, &name)?,
             Job::Constant(id) => writer.constant(id)?,
@@ -2413,6 +2433,9 @@ impl<'a> Writer<'a> {
             if let (Some(_), "in_memory") = (self.entity(&Ty::Named(*id)), name.text.as_str()) {
                 return self.new_entity(*id, Vec::new(), span).map(Some);
             }
+            if let (Some(_), "open", Some([path])) = (self.entity(&Ty::Named(*id)), name.text.as_str(), args) {
+                return self.open_store(*id, &path.value, span).map(Some);
+            }
             let TypeKindInfo::Enum(all) = &self.program.types[*id].kind else { return refuse(span, &format!("`{first}.{}`", name.text)) };
             let Some(variant) = all.iter().position(|(n, _)| *n == name.text) else { return refuse(span, "this variant") };
             return self.make(*id, variant, args.unwrap_or(&[]), span).map(Some);
@@ -2535,6 +2558,9 @@ impl<'a> Writer<'a> {
             let present = self.is_present(&value, span)?;
             self.go_on_if(&present, &label, held)?;
             value = self.unwrap(&value, span)?;
+        }
+        if name.text == "saved" && args.is_some() && self.entity(&value.ty).is_some_and(|e| e.is_store) {
+            return self.wait_until_saved(&value, span);
         }
         if let (Some(args), true) = (args, self.program.targets.contains_key(&name.span)) {
             return self.call_attached(value, &name.text, name.span, args, span);

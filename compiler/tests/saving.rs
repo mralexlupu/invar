@@ -1,4 +1,4 @@
-//! Stores that are kept in files.
+//! Stores that are kept in files. On Linux, each program is also compiled and does the same with a copy of the file.
 
 use invar::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
 use std::process::{Command, Stdio};
@@ -23,7 +23,63 @@ impl Drop for Temp {
 
 /// Runs a program in which `FILE` stands for the path. Returns what it printed and why it stopped early.
 fn run(source: &str, file: &Temp) -> (String, Option<String>) {
-    run_with(source, file, &mut NoWindows)
+    #[cfg(target_os = "linux")]
+    let compiled = compiled::start(source, file);
+    let result = run_with(source, file, &mut NoWindows);
+    #[cfg(target_os = "linux")]
+    compiled::compare(compiled, &result, source, file);
+    result
+}
+
+#[cfg(target_os = "linux")]
+mod compiled {
+    use super::*;
+    use rusqlite::types::Value;
+
+    /// Runs a compiled program with a copy of the file. Returns what it printed, the lines of its error and the copy.
+    pub fn start(source: &str, file: &Temp) -> (String, String, Temp) {
+        let copy = Temp(format!("{}.compiled", file.0));
+        let _ = std::fs::remove_file(&copy.0);
+        // A killed program leaves a journal, without which its file may be damaged.
+        for end in ["", "-journal"] {
+            let from = format!("{}{end}", file.0);
+            if std::path::Path::new(&from).exists() {
+                std::fs::copy(from, format!("{}{end}", copy.0)).unwrap();
+            }
+        }
+        let (code, program) = (Temp(format!("{}.invar", file.0)), Temp(format!("{}.program", file.0)));
+        std::fs::write(&code.0, source.replace("FILE", &copy.0)).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_invar")).args(["build", "--native", &code.0, "-o", &program.0]).output().unwrap();
+        assert!(built.status.success(), "{}\nin\n{source}", String::from_utf8_lossy(&built.stderr));
+        let done = Command::new(&program.0).output().unwrap();
+        assert!(done.status.code().is_some_and(|c| c < 2), "{done:?}\nin\n{source}");
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().replace(&copy.0, "FILE");
+        (text(done.stdout), text(done.stderr), copy)
+    }
+
+    pub fn compare((out, error, copy): (String, String, Temp), result: &(String, Option<String>), source: &str, file: &Temp) {
+        assert_eq!(out, result.0, "compiled, in\n{source}");
+        let (message, help) = result.1.as_deref().and_then(|p| p.split_once(" | ")).unwrap_or_default();
+        assert_eq!(error.is_empty(), result.1.is_none(), "{error}");
+        if result.1.is_some() {
+            assert_eq!(error.lines().next(), format!("error: {message}").lines().next(), "compiled, in\n{source}");
+            assert!(error.contains(help), "{error}");
+        }
+        assert_eq!(contents(&copy.0), contents(&file.0), "the files differ after\n{source}");
+    }
+
+    /// Everything in a database, or nothing if it is none.
+    pub fn contents(path: &str) -> Vec<(String, Vec<Vec<Value>>)> {
+        let Ok(db) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Vec::new() };
+        let Ok(mut names) = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name") else { return Vec::new() };
+        let tables: Vec<(String, Option<String>)> = names.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let rows = |name: &str| {
+            let mut all = db.prepare(&format!("SELECT * FROM \"{name}\" ORDER BY 1")).unwrap();
+            let count = all.column_count();
+            all.query_map([], |r| (0..count).map(|i| r.get(i)).collect()).unwrap().map(Result::unwrap).collect()
+        };
+        tables.into_iter().map(|(name, sql)| (format!("{name} {sql:?}"), if sql.as_ref().is_some_and(|s| s.starts_with("CREATE TABLE")) { rows(&name) } else { Vec::new() })).collect()
+    }
 }
 
 fn run_with(source: &str, file: &Temp, frontend: &mut dyn Frontend) -> (String, Option<String>) {
@@ -109,6 +165,12 @@ print("visit {s.visits}")
     let (second, problem) = run(source, &file);
     assert_eq!(problem, None);
     assert_eq!(second, first.replace("visit 1", "visit 2"));
+    #[cfg(target_os = "linux")]
+    {
+        // The comparison of files sees what is in them.
+        let all = compiled::contents(&file.0);
+        assert!(all.iter().any(|(name, rows)| name.starts_with("Thing ") && rows.len() == 1 && rows[0].len() > 30), "{all:?}");
+    }
 }
 
 const NOTES: &str = r#"
@@ -300,9 +362,20 @@ fn a_killed_program_loses_only_the_end() {
                    pairs.add(Pair(count, 1))\n        pairs.add(Pair(count, 2))\n    }\n}\nS! s = try S.open(\"FILE\")\n";
     let source = Temp::new("killed_source");
     std::fs::write(&source.0, format!("{program}print(\"{{s.count}}\")\nwhile true {{ try s.more() }}").replace("FILE", &file.0)).unwrap();
+    let compiled = Temp::new("killed_compiled");
+    if cfg!(target_os = "linux") {
+        assert!(Command::new(env!("CARGO_BIN_EXE_invar")).args(["build", "--native", &source.0, "-o", &compiled.0]).status().unwrap().success());
+    }
     let mut before = 0;
     for round in 1..=4 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_invar")).args(["run", &source.0]).stdout(Stdio::null()).spawn().unwrap();
+        let mut command = if cfg!(target_os = "linux") && round % 2 == 0 {
+            Command::new(&compiled.0)
+        } else {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_invar"));
+            command.args(["run", &source.0]);
+            command
+        };
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(150 + 90 * round));
         child.kill().unwrap();
         child.wait().unwrap();

@@ -573,9 +573,10 @@ A single file outside a package needs no declaration.
   sign it after building.
 - `invar build --native app.invar` makes machine code instead, with LLVM. It works on Linux and needs `clang`. The executable
   has no interpreter, and of the source only the lines that its messages show.
-  - So far it covers all kinds of values except `Bytes`, entities, actions, rules and stores in memory, functions, generic
-    functions, closures, traits, errors, conditions, loops, `print`, `json`, `env.args`, `fs.read_text` and `fs.write_text`.
-  - Still missing are saved stores, windows, tasks, `Buffer`, `Mutex` and `Atomic`, the rest of `fs`, `hash`, `use`, `defer`,
+  - So far it covers all kinds of values except `Bytes`, entities, actions, rules and stores, functions, generic functions,
+    closures, traits, errors, conditions, loops, `print`, `json`, `env.args`, `fs.read_text` and `fs.write_text`.
+  - Files of stores are the same as those of the interpreter.
+  - Still missing are upgrade steps of stores, windows, tasks, `Buffer`, `Mutex` and `Atomic`, the rest of `fs`, `hash`, `use`, `defer`,
     `assert` and C functions.
   - Its circle collector does not work in small steps yet. It looks at everything in one go, each time the number of entities
     and of variables shared with closures has doubled.

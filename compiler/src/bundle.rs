@@ -143,16 +143,22 @@ pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), S
 #[cfg(target_os = "linux")]
 pub fn build_native(code: &str, output: &Path) -> Result<(), String> {
     const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.o"));
+    const SQLITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sqlite.o"));
     check_output(output)?;
     let folder = std::env::temp_dir().join(format!("invar_native_{}", std::process::id()));
     std::fs::create_dir(&folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
     let result = (|| {
-        let [source, runtime, made] = ["program.ll", "runtime.o", "program"].map(|name| folder.join(name));
-        for (path, bytes) in [(&source, code.as_bytes()), (&runtime, RUNTIME)] {
+        let [source, runtime, sqlite, made] = ["program.ll", "runtime.o", "sqlite.o", "program"].map(|name| folder.join(name));
+        let mut parts = vec![(&source, code.as_bytes()), (&runtime, RUNTIME)];
+        // Only programs that keep stores in files need it.
+        if code.contains("call ptr @invar_open_store(") {
+            parts.push((&sqlite, SQLITE));
+        }
+        for (path, bytes) in &parts {
             std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
         let mut clang = std::process::Command::new("clang");
-        clang.args(["-O2", "-s", "-Wl,--gc-sections", "-Wno-override-module"]).args([&source, &runtime]).args(["-lm", "-lpthread", "-ldl", "-o"]).arg(&made);
+        clang.args(["-O2", "-s", "-Wl,--gc-sections", "-Wno-override-module"]).args(parts.iter().map(|(path, _)| path)).args(["-lm", "-lpthread", "-ldl", "-o"]).arg(&made);
         let done = clang.output().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "`--native` needs `clang`, version 15 or newer; install it, for example with `apt install clang`".to_string(),
             _ => format!("cannot start clang: {e}"),

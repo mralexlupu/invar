@@ -9,7 +9,7 @@ mod upgrades;
 mod views;
 
 pub(crate) use saving::{describe_types, saved_types};
-pub(crate) use upgrades::{release, rename_money};
+pub(crate) use upgrades::release;
 pub(crate) use upgrades::{EntityStep, Source, Step, StepExpr, Upgrades, ValueStep, VariantStep};
 pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
 

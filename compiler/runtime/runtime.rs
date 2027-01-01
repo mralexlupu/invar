@@ -16,6 +16,14 @@ mod json;
 #[path = "../src/json_text.rs"]
 mod json_text;
 mod numbers;
+#[allow(dead_code)]
+#[path = "../src/shapes.rs"]
+mod shapes;
+mod sqlite;
+#[allow(dead_code)]
+#[path = "../src/storage.rs"]
+mod storage;
+mod stores;
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::io::Write;
@@ -89,7 +97,13 @@ pub extern "C" fn invar_start(program: extern "C" fn()) -> i32 {
         Ok(thread) => {
             let _ = thread.join();
             let _ = std::io::stdout().flush();
-            0
+            match stores::finish(None) {
+                Some(problem) => {
+                    eprintln!("{problem}");
+                    1
+                }
+                None => 0,
+            }
         }
         Err(error) => {
             eprintln!("error: cannot start the program: {error}");
@@ -106,6 +120,8 @@ pub unsafe extern "C" fn invar_crash(message: *const Text) -> ! {
 
 fn stop(message: &str) -> ! {
     let _ = std::io::stdout().flush();
+    // What was done before still counts.
+    let message = stores::finish(Some(message.into())).unwrap_or_default();
     let _ = writeln!(std::io::stderr(), "{message}");
     std::process::exit(1)
 }

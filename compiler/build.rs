@@ -6,7 +6,7 @@ use std::process::Command;
 
 const SOURCE: &str = "runtime/runtime.rs";
 /// Its modules, some of which the interpreter uses too. Only those in `runtime` export functions.
-const MORE: [&str; 8] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs"];
+const MORE: [&str; 12] = ["runtime/circles.rs", "runtime/collections.rs", "runtime/entities.rs", "runtime/json.rs", "runtime/numbers.rs", "runtime/sqlite.rs", "runtime/stores.rs", "src/dates.rs", "src/decimal.rs", "src/json_text.rs", "src/shapes.rs", "src/storage.rs"];
 
 fn run(command: &mut Command) {
     let status = command.status().unwrap_or_else(|e| panic!("cannot start {command:?}: {e}"));
@@ -39,4 +39,8 @@ fn main() {
         ld.args(["-u", name]);
     }
     run(ld.arg(&library).arg("-o").arg(out.join("runtime.o")));
+
+    // For programs that keep stores in files. `libsqlite3-sys` has built it already.
+    let sqlite = Path::new(&var("DEP_SQLITE3_LIB_DIR").expect("the folder of SQLite")).join("libsqlite3.a");
+    run(Command::new("ld").args(["-r", "-S", "--whole-archive"]).arg(sqlite).arg("-o").arg(out.join("sqlite.o")));
 }

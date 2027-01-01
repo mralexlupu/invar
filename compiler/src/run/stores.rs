@@ -4,6 +4,7 @@ use super::upgrades::Rows;
 use super::*;
 use crate::check::{describe_types, saved_types};
 use crate::json::{self, Json, Links};
+use crate::shapes::compare;
 use crate::storage::{Batch, Cell, File, Header, Op, Row, Saver, Table};
 
 /// A store that is kept in a file.
@@ -276,38 +277,6 @@ pub(super) fn table_of(program: &Program, ty: usize) -> Table {
     let info = &program.types[ty];
     let columns = if let TypeKindInfo::Entity(e) = &info.kind { e.fields.iter().map(|f| f.name.clone()).collect() } else { Vec::new() };
     Table { name: info.name.clone(), columns }
-}
-
-/// Checks that nothing in a file saved with the types `old` is lost or missing with the types `new`.
-/// `empty` lists the entity types of which the file has none.
-fn compare(old: &[String], new: &[(String, bool)], empty: &[&str]) -> Result<(), String> {
-    let split = |line: &str| line.split_once(": ").map_or((line.to_string(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
-    let is_empty = |part: &str| {
-        let part = part.strip_prefix("entity ").unwrap_or(part);
-        empty.contains(&part.split('.').next().unwrap_or(part))
-    };
-    let plain = |part: &str| part.rsplit(' ').next().unwrap_or(part).to_string();
-    for line in old {
-        let (part, was) = split(line);
-        if is_empty(&part) || new.iter().any(|(l, _)| l == line) {
-            continue;
-        }
-        return Err(match new.iter().map(|(l, _)| split(l)).find(|(p, _)| *p == part) {
-            Some((_, is)) => format!("`{}` was `{was}` when it was saved, and is `{is}` now", plain(&part)),
-            None => format!("it has `{}`, which this program does not have", plain(&part)),
-        });
-    }
-    for (line, can_be_missing) in new {
-        let (part, _) = split(line);
-        if *can_be_missing || is_empty(&part) || old.contains(line) {
-            continue;
-        }
-        let Some((owner, _)) = part.rsplit_once('.') else { continue };
-        if old.iter().any(|l| l == owner || l.split_once(' ').is_some_and(|(_, name)| name == owner)) {
-            return Err(format!("it was saved without `{part}`, which has no default"));
-        }
-    }
-    Ok(())
 }
 
 /// Simple values are easy to read with other programs. The rest is JSON.

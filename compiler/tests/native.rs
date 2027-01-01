@@ -1288,7 +1288,6 @@ fn what_cannot_be_compiled_is_refused() {
         ("Bytes? a\nprint(\"{a == none}\")", "a value of this type cannot be compiled"),
         ("var! a = Mutex(0)\nprint(\"{a.get()}\")", "`Mutex` cannot be compiled"),
         ("defer print(\"a\")", "`defer` cannot be compiled"),
-        ("store S {\n    Int n\n}\nS! s = try S.open(\"a\")\nprint(\"{s.n}\")", "`S.open` cannot be compiled"),
         ("data A(() => Int f)\nprint(json.encode(A(() => 1)))", "JSON for a value of this type cannot be compiled"),
         ("var! a = Buffer<Int>()\nprint(\"{a.length}\")", "`Buffer` cannot be compiled"),
     ] {
@@ -1298,6 +1297,20 @@ fn what_cannot_be_compiled_is_refused() {
         assert!(error.contains(expected), "{source}\n{error}");
         assert!(!folder.0.join("app").exists());
     }
+}
+
+/// An older file needs its upgrade steps, so nothing is built that would refuse it.
+#[test]
+fn stores_with_upgrade_steps_are_refused() {
+    let folder = Folder::new("upgrades");
+    let source = |version: &str, field: &str| format!("entity A({field}) {{ }}\nstore S{version}\nS! s = try S.open(\"s.db\")\nprint(\"{{s.as.length}}\")");
+    folder.write("app.invar", &source(" {\n    table A as\n}", "Int n"));
+    assert_eq!(folder.invar(&["release", "app.invar"]).0, Some(0));
+    assert_eq!(folder.invar(&["build", "--native", "app.invar"]).0, Some(0));
+    assert_eq!(folder.start("./app", &[]), (Some(0), "0\n".into(), String::new()));
+    folder.write("app.invar", &source(" version 2 {\n    table A as\n    upgrade 2 { rename A.n to m }\n}", "Int m"));
+    let (code, _, error) = folder.invar(&["build", "--native", "app.invar"]);
+    assert!(code == Some(1) && error.contains("a store with upgrade steps cannot be compiled"), "{error}");
 }
 
 #[test]

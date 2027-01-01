@@ -5,7 +5,7 @@
 
 use super::collections::{List, Map, Type, invar_list_push, invar_make_list, invar_map_remove, invar_remove_at, invar_unique_list, invar_unique_map};
 use super::circles::{entity_added, entity_gone};
-use super::{Kind, Object, Text, invar_drop_object, invar_keep, make, read, stop};
+use super::{Kind, Object, Text, invar_drop_object, invar_keep, invar_make_object, make, read, stop};
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::ptr::{null, null_mut};
@@ -104,6 +104,8 @@ struct State {
     wide: Vec<*mut Entity>,
     /// The rule that is being checked has read something else than its own entity.
     reads_others: bool,
+    /// Entities of a file are being made.
+    is_opening: bool,
 }
 
 /// Compiled programs have only one thread so far.
@@ -118,6 +120,7 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     marks: Vec::new(),
     wide: Vec::new(),
     reads_others: false,
+    is_opening: false,
 }));
 
 /// Nobody may hold this while code runs that can get here again: rules, and dropping references.
@@ -138,7 +141,7 @@ pub unsafe extern "C" fn invar_reads(entity: *const Entity) {
 
 /// Whether no action is running and no rule is being checked.
 pub(super) fn can_search() -> bool {
-    unsafe { state().marks.is_empty() && invar_reading.is_null() }
+    unsafe { state().marks.is_empty() && invar_reading.is_null() && !state().is_opening }
 }
 pub(super) fn all_entities() -> impl Iterator<Item = *mut Object> {
     let some = |entity: *mut Entity| (!entity.is_null()).then_some(entity);
@@ -154,14 +157,11 @@ unsafe fn release(entity: *mut Entity) {
 
 // ---------------------------------------------------------------- Making
 
-/// Takes a new entity into account, whose fields have their values. `unadded` is the message for when an action leaves it out of
-/// its table, and `broken` that for when it breaks its own rule at once, with `\u{1}` where the rule goes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const Text, broken: *const Text) {
+/// Puts an entity at the end of the list of all entities.
+unsafe fn link(entity: *mut Entity, id: i64) {
     let s = state();
     unsafe {
-        (*entity).id = s.next_id;
-        s.next_id += 1;
+        (*entity).id = id;
         (*entity).state = 0;
         (*entity).owner = null();
         (*entity).wide = 0;
@@ -177,6 +177,17 @@ pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const T
             (*entity).owner = entity;
             s.stores.push(entity);
         }
+    }
+}
+
+/// Takes a new entity into account, whose fields have their values. `unadded` is the message for when an action leaves it out of
+/// its table, and `broken` that for when it breaks its own rule at once, with `\u{1}` where the rule goes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const Text, broken: *const Text) {
+    let s = state();
+    unsafe {
+        link(entity, s.next_id);
+        s.next_id += 1;
         if !s.marks.is_empty() {
             keep(entity);
             s.log.push(Change::Created(entity, unadded));
@@ -193,7 +204,7 @@ pub unsafe extern "C" fn invar_add_entity(entity: *mut Entity, unadded: *const T
     entity_added();
 }
 
-fn note_wide(entity: *mut Entity) {
+pub(super) fn note_wide(entity: *mut Entity) {
     let wide = &mut state().wide;
     wide.push(entity);
     unsafe { (*entity).wide = wide.len() };
@@ -251,11 +262,15 @@ pub unsafe extern "C" fn invar_save_field(entity: *mut Entity, offset: usize, ty
 /// `NotAllowed` and 2 for `RuleBroken`, and then `message` gets the message and the action has to be undone.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_end_action(message: *mut *const Text) -> i32 {
-    if state().marks.len() == 1
-        && let Err((error, text)) = unsafe { check_rules() }
-    {
-        unsafe { *message = text };
-        return error;
+    if state().marks.len() == 1 {
+        if let Err((error, text)) = unsafe { check_rules() } {
+            unsafe { *message = text };
+            return error;
+        }
+        if let Err(problem) = super::stores::save_changes() {
+            unsafe { *message = make(&[&problem]) };
+            return NOT_ALLOWED;
+        }
     }
     unsafe { leave_action() };
     0
@@ -391,7 +406,7 @@ unsafe fn check_rules() -> Result<(), (i32, *const Text)> {
 }
 
 /// The text of the first rule that an entity breaks, and whether its rules read other entities.
-unsafe fn broken_rule(entity: *mut Entity) -> (*const Text, bool) {
+pub(super) unsafe fn broken_rule(entity: *mut Entity) -> (*const Text, bool) {
     let Some(rules) = info(entity).rules else { return (null(), false) };
     unsafe {
         state().reads_others = false;
@@ -564,4 +579,60 @@ pub unsafe extern "C" fn invar_entity_equal(a: *const Object, b: *const Object) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn invar_entity_hash(entity: *const Object) -> u64 {
     unsafe { (*entity.cast::<Entity>()).id as u64 }
+}
+
+// ---------------------------------------------------------------- For stores in files
+
+impl Entity {
+    pub(super) fn id(&self) -> u64 {
+        self.id as u64
+    }
+    pub(super) fn owner(&self) -> *const Entity {
+        self.owner
+    }
+    pub(super) fn set_owner(&mut self, store: *const Entity) {
+        self.owner = store;
+    }
+    pub(super) fn kind(&self) -> &'static Kind {
+        self.object.kind
+    }
+}
+
+/// Makes an entity that a file has. All of its fields are empty.
+pub(super) unsafe fn plant(kind: &'static Kind, id: u64) -> *mut Entity {
+    let object = invar_make_object(kind);
+    let entity = object.cast::<Entity>();
+    unsafe {
+        object.cast::<u8>().add(kind.start).write_bytes(0, kind.size - kind.start);
+        link(entity, id as i64);
+        (*entity).state = STORED;
+    }
+    entity_added();
+    entity
+}
+/// Nothing may be freed by a search while entities are made that nobody holds yet.
+pub(super) fn set_opening(is_opening: bool) {
+    state().is_opening = is_opening;
+}
+pub(super) fn next_id() -> u64 {
+    state().next_id as u64
+}
+/// An `id` of a file is never used again.
+pub(super) fn take_next_id(next: u64) {
+    state().next_id = state().next_id.max(next as i64);
+}
+
+pub(super) struct Changed {
+    pub entity: *mut Entity,
+    pub was_removed: bool,
+}
+/// What the running actions changed. Those that were added come first, in that order, because rows are made in the order in
+/// which a table got them.
+pub(super) fn changes() -> Vec<Changed> {
+    let log = &state().log;
+    let added = log.iter().filter_map(|c| if let Change::Added(_, _, item) = c { Some(*item) } else { None });
+    let others = log.iter().map(|c| match c {
+        Change::Field(entity, ..) | Change::Created(entity, _) | Change::Added(_, _, entity) | Change::Removed(.., entity) => *entity,
+    });
+    added.chain(others).map(|entity| Changed { entity, was_removed: has(entity, REMOVED) }).collect()
 }

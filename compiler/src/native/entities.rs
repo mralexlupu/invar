@@ -18,7 +18,7 @@ pub(super) struct Shape<'a> {
 }
 
 /// What every entity starts with: its `id`, its state, its store, two neighbours and a number.
-const START: [Ty; 6] = [Ty::Int, Ty::Int, Ty::Pointer, Ty::Pointer, Ty::Pointer, Ty::Int];
+pub(super) const START: [Ty; 6] = [Ty::Int, Ty::Int, Ty::Pointer, Ty::Pointer, Ty::Pointer, Ty::Int];
 
 impl<'a> Writer<'a> {
     pub(super) fn note_body(&mut self, name: &Name, members: &'a [Member]) {
@@ -77,19 +77,8 @@ impl<'a> Writer<'a> {
         // These see none of the names here.
         let count = self.bodies.get(&id).map_or(0, |b| b.fields.len());
         for i in 0..count {
-            let (written, start) = self.bodies[&id].fields[i];
             let ty = info.fields[values.len()].ty.clone();
-            let value = match start {
-                Some(start) => {
-                    let locals = std::mem::take(&mut self.body.locals);
-                    let types = std::mem::take(&mut self.body.types);
-                    let value = self.expr(start);
-                    self.body.types = types;
-                    self.body.locals = locals;
-                    self.convert(value?, &ty, start.span)?
-                }
-                None => self.default_of(&ty, written.span)?,
-            };
+            let value = self.starting_value(id, i, &ty)?;
             self.hold(&value);
             values.push(value);
         }
@@ -114,6 +103,24 @@ impl<'a> Writer<'a> {
         let broken = self.message(span, format!("a new `{name}` breaks its own rule \"{REASON}\""));
         self.line(format!("call void @invar_add_entity(ptr {object}, ptr {unadded}, ptr {broken})"));
         Ok(Val::new(ty, object))
+    }
+
+    /// What a field of the body starts with.
+    pub(super) fn starting_value(&mut self, id: usize, i: usize, ty: &Ty) -> Made {
+        let (written, start) = self.bodies[&id].fields[i];
+        match start {
+            Some(start) => self.apart(start, ty),
+            None => self.default_of(ty, written.span),
+        }
+    }
+
+    /// Works out a value that sees none of the names here.
+    pub(super) fn apart(&mut self, value: &'a Expr, ty: &Ty) -> Made {
+        let (locals, types) = (std::mem::take(&mut self.body.locals), std::mem::take(&mut self.body.types));
+        let made = self.expr(value);
+        self.body.types = types;
+        self.body.locals = locals;
+        self.convert(made?, ty, value.span)
     }
 
     /// Writes what the runtime has to know about a type of entity.
@@ -310,7 +317,7 @@ impl<'a> Writer<'a> {
     }
 
     /// One of the errors of the language, with a message that it takes over.
-    fn problem(&mut self, name: &str, message: &str, span: Span) -> Made {
+    pub(super) fn problem(&mut self, name: &str, message: &str, span: Span) -> Made {
         let Some(id) = self.program.type_names.get(name).copied().flatten() else { return refuse(span, &format!("`{name}`")) };
         self.object(id, 0, &[Val::new(Ty::Str, message)], span)
     }

@@ -1,5 +1,8 @@
 //! `json.encode` and `json.decode`. For each type there is a function that writes its values and one that reads them. The
 //! runtime has the parts.
+//!
+//! Values in a store's file have functions of their own, called `put` and `take`. There, an entity is its `id`, and values can be
+//! nested deeper.
 
 use super::*;
 
@@ -42,11 +45,11 @@ impl<'a> Writer<'a> {
     }
 
     /// The name of the function that writes or reads values of a type.
-    fn json_name(&mut self, what: &str, ty: &Ty, span: Span) -> Made<String> {
+    pub(super) fn json_name(&mut self, what: &str, ty: &Ty, span: Span) -> Made<String> {
         self.known(ty, span)?;
         let name = format!("@j{}.{what}", self.type_number(ty));
         if self.wanted.insert(name.clone()) {
-            self.jobs.push(if what == "write" { Job::Write(ty.clone(), name.clone()) } else { Job::Read(ty.clone(), name.clone()) });
+            self.jobs.push(if matches!(what, "write" | "put") { Job::Write(ty.clone(), name.clone()) } else { Job::Read(ty.clone(), name.clone()) });
         }
         Ok(name)
     }
@@ -61,7 +64,7 @@ impl<'a> Writer<'a> {
     /// Writes a value, or returns that this failed.
     fn json_put(&mut self, value: &Val) -> Made<()> {
         let span = Span::default();
-        let (write, at) = (self.json_name("write", &value.ty, span)?, self.spill(value, span)?);
+        let (write, at) = (self.json_name(self.json_writes, &value.ty, span)?, self.spill(value, span)?);
         self.json_done(&format!("call zeroext i1 {write}(ptr {at}, ptr %out)"));
         Ok(())
     }
@@ -89,6 +92,13 @@ impl<'a> Writer<'a> {
     pub(super) fn json_writer(&mut self, ty: &Ty, name: &str) -> Made<()> {
         let span = Span::default();
         let written = self.known(ty, span)?;
+        let stored = name.ends_with(".put");
+        self.json_writes = if stored { "put" } else { "write" };
+        // An optional value is not a level of its own.
+        let counts = stored && !ty.is_optional();
+        if counts {
+            self.json_done("call zeroext i1 @invar_json_enter()");
+        }
         let value = Val::new(ty.clone(), self.value(format!("load {written}, ptr %at")));
         let code = &value.code;
         match ty {
@@ -101,6 +111,18 @@ impl<'a> Writer<'a> {
             Ty::Char => self.line(format!("call void @invar_json_char(ptr %out, i32 {code})")),
             Ty::Date => self.line(format!("call void @invar_json_date(ptr %out, i64 {code})")),
             Ty::Decimal => self.line("call void @invar_json_decimal(ptr %out, ptr %at)"),
+            Ty::Float if stored => self.line(format!("call void @invar_json_any_float(ptr %out, double {code})")),
+            Ty::Id(_) if stored => {
+                let text = self.show(value, false, span)?;
+                self.line(format!("call void @invar_json_add(ptr %out, ptr {})", text.code));
+                self.drop_value(&text);
+            }
+            Ty::Named(_) if stored && self.entity(ty).is_some() => {
+                let id = self.field(code, &entities::START, 0, span)?;
+                let text = self.show(id, false, span)?;
+                self.line(format!("call void @invar_json_add(ptr %out, ptr {})", text.code));
+                self.drop_value(&text);
+            }
             Ty::Float => self.json_done(&format!("call zeroext i1 @invar_json_float(ptr %out, double {code})")),
             Ty::Optional(_) => {
                 let (some, none, done) = (self.fresh("some"), self.fresh("none"), self.fresh("done"));
@@ -115,12 +137,12 @@ impl<'a> Writer<'a> {
                 self.label(&done);
             }
             Ty::List(element) | Ty::Set(element) => {
-                let write = self.json_name("write", element, span)?;
+                let write = self.json_name(self.json_writes, element, span)?;
                 let what = if matches!(ty, Ty::List(_)) { "list" } else { "set" };
                 self.json_done(&format!("call zeroext i1 @invar_json_{what}(ptr %out, ptr {code}, ptr {write})"));
             }
             Ty::Map(key, held) => {
-                let (first, second) = (self.json_name("write", key, span)?, self.json_name("write", held, span)?);
+                let (first, second) = (self.json_name(self.json_writes, key, span)?, self.json_name(self.json_writes, held, span)?);
                 self.json_done(&format!("call zeroext i1 @invar_json_map(ptr %out, ptr {code}, ptr {first}, ptr {second}, i1 zeroext {})", **key == Ty::Str));
             }
             Ty::Tuple(_) | Ty::Entry(..) => {
@@ -164,6 +186,9 @@ impl<'a> Writer<'a> {
             },
             _ => return refuse(span, "JSON for a value of this type"),
         }
+        if counts {
+            self.line("call void @invar_json_leave()");
+        }
         self.end_with("ret i1 true");
         self.finish(&format!("zeroext i1 {name}(ptr %at, ptr %out)"));
         Ok(())
@@ -193,7 +218,7 @@ impl<'a> Writer<'a> {
     /// Reads a value, which is held until the function returns.
     fn json_get(&mut self, json: &str, ty: &Ty, inside: Option<&str>) -> Made {
         let span = Span::default();
-        let (read, written) = (self.json_name("read", ty, span)?, self.known(ty, span)?);
+        let (read, written) = (self.json_name(self.json_reads, ty, span)?, self.known(ty, span)?);
         let out = self.place(&written);
         let problem = self.value(format!("call ptr {read}(ptr {json}, ptr {out})"));
         self.json_check(&problem, inside)?;
@@ -257,6 +282,8 @@ impl<'a> Writer<'a> {
     pub(super) fn json_reader(&mut self, ty: &Ty, name: &str) -> Made<()> {
         let span = Span::default();
         let written = self.known(ty, span)?;
+        let stored = name.ends_with(".take");
+        self.json_reads = if stored { "take" } else { "read" };
         let give = |w: &mut Self, value: &Val| {
             w.line(format!("store {written} {}, ptr %out", value.code));
             w.end_with("ret ptr null");
@@ -275,6 +302,12 @@ impl<'a> Writer<'a> {
                 let number = self.value(format!("load i64, ptr {wide}"));
                 let number = self.narrow(number, ty, span)?;
                 give(self, &Val::new(ty.clone(), number));
+            }
+            Ty::Float if stored => pass(self, "call ptr @invar_json_read_any_float(ptr %json, ptr %out)".into()),
+            Ty::Id(_) if stored => pass(self, "call ptr @invar_json_read_id(ptr %json, ptr %out)".into()),
+            Ty::Named(id) if stored && self.entity(ty).is_some() => {
+                let title = self.text(&self.program.types[*id].name);
+                pass(self, format!("call ptr @invar_json_read_link(ptr %json, i64 {id}, ptr {title}, ptr %out)"));
             }
             Ty::Float | Ty::Bool | Ty::Decimal | Ty::Date | Ty::Str | Ty::Char => {
                 let what = match ty {
@@ -300,13 +333,13 @@ impl<'a> Writer<'a> {
                 give(self, &value);
             }
             Ty::List(element) | Ty::Set(element) => {
-                let (kind, read) = (self.shape_name(ty), self.json_name("read", element, span)?);
+                let (kind, read) = (self.shape_name(ty), self.json_name(self.json_reads, element, span)?);
                 let what = if matches!(ty, Ty::List(_)) { "list" } else { "set" };
                 pass(self, format!("call ptr @invar_json_read_{what}(ptr %json, ptr {kind}, ptr {read}, ptr %out)"));
             }
             Ty::Map(key, held) => {
                 let kind = self.shape_name(ty);
-                let (first, second) = (self.json_name("read", key, span)?, self.json_name("read", held, span)?);
+                let (first, second) = (self.json_name(self.json_reads, key, span)?, self.json_name(self.json_reads, held, span)?);
                 pass(self, format!("call ptr @invar_json_read_map(ptr %json, ptr {kind}, ptr {first}, ptr {second}, i1 zeroext {}, ptr %out)", **key == Ty::Str));
             }
             Ty::Tuple(types) => {
@@ -330,7 +363,7 @@ impl<'a> Writer<'a> {
                 let info = &self.program.types[*id];
                 match &info.kind {
                     TypeKindInfo::Distinct(inner) => {
-                        let read = self.json_name("read", inner, span)?;
+                        let read = self.json_name(self.json_reads, inner, span)?;
                         pass(self, format!("call ptr {read}(ptr %json, ptr %out)"));
                     }
                     TypeKindInfo::Data(_) => {
