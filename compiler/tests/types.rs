@@ -693,7 +693,7 @@ fn collections_of_the_library() {
         ("Map<Int, Int> f(SortedMap<Int, Int> m) => m", "expected `Map<Int, Int>`, found `SortedMap<Int, Int>`"),
         ("void f(SortedMap<Int, Int> m) { for x in m { print(\"{x}\") } }", "use `.entries()`"),
         ("void f() {\n Deque<Int> d\n for var x in d { x = x + 1 }\n}", "cannot be changed in place"),
-        ("Deque<Int> f(Deque<Int> a) => a + a", "`+` does not work with"),
+        ("Deque<Int> f(Deque<Int> a) => a - a", "`-` does not work with"),
         ("void f(Deque _d) {}", "`Deque` needs 1 type"),
         ("trait A {\n Int a()\n}\nextend<K: Hash, V> HashMap<K, V>: A {\n Int a() => 1\n}", "give the trait to `Map`"),
         ("var! d = Deque()\nprint(\"{d}\")", "type `T` of `Deque` is not clear"),

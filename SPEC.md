@@ -262,6 +262,9 @@ Percent chosen = try Percent(input)
     change one give a new one: `queue = queue.add(task)`. `Map` and `Set` stay the usual choice.
   - A literal makes the type that is expected: `SortedSet<Int> primes = [5, 2, 3]`. `SortedMap(map)`, `Deque(list)` and the like
     convert. `counts[word] = 1` works for both other kinds of map, and `+` and `-` for both other kinds of set.
+    `+=` also adds elements to a `Deque`, at the end, and to a `PriorityQueue` and a `Bag`. `-=` takes elements out of a `Bag`, each once.
+  - `queue = queue.add(task)` and the like change the collection in place if only `queue` holds it, so they stay fast for large
+    ones.
   - Sorted and hashed kinds have the functions of `Map` and `Set` too, except that `map` on a `SortedSet` needs `iterate()` first.
   - In a `MultiMap` literal, a key can come more than once: `["a": 1, "a": 2]`. The `length` of a `MultiMap` counts the values,
     and that of a `Bag` every copy.

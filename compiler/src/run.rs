@@ -350,6 +350,27 @@ impl<'a, 'o> Machine<'a, 'o> {
             // Only looked at here: a list that something else still holds would be copied below.
             let old = self.read(root, steps)?;
             if matches!(old, Value::Ordered(..) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..)) {
+                if let (Value::Ordered(kind, items), Value::Ordered(_, others)) = (&old, &new) {
+                    let (kind, others) = (*kind, in_order(*kind, others));
+                    if let [item] = &others[..]
+                        && let Some(change) = self.planned(kind, items, if op == BinaryOp::Add { "add" } else { "remove" }, &others, span)?
+                    {
+                        // One more element is the usual case. This does not copy the collection.
+                        drop(old);
+                        return self.update(root, steps, &mut |current| {
+                            change.apply(current, Some(item));
+                            Ok(())
+                        });
+                    }
+                    if matches!(kind, DEQUE | crate::check::BAG | crate::check::BIT_SET) {
+                        drop(old);
+                        // None of this runs code of the program.
+                        return self.update(root, steps, &mut |current| {
+                            crate::run::collections::join_plain(kind, op, current, &others);
+                            Ok(())
+                        });
+                    }
+                }
                 let mut joined = if let Value::Ordered(..) = old { self.join_sets(op, old, &new, span)? } else { self.own_operator(op, old, new, span)? };
                 return self.update(root, steps, &mut |current| {
                     *current = std::mem::replace(&mut joined, Value::Void);
@@ -364,9 +385,29 @@ impl<'a, 'o> Machine<'a, 'o> {
         })
     }
 
-    /// Does `m = m.remove(key)` without copying `m`, by taking it out of the variable first. That cannot fail or run other
-    /// code, so nothing sees that the variable holds nothing meanwhile.
-    fn remove_in_place(&mut self, place: &Place<'a>, name: &str, args: Vec<Value<'a>>, span: Span) -> Eval<'a, ()> {
+    /// Does `m = m.remove(key)` and the like without copying `m`, by taking it out of the variable first. What could fail or run
+    /// the program's own code, such as its `compare`, happens before, so nothing sees that the variable holds nothing.
+    fn change_in_place(&mut self, place: &Place<'a>, name: &str, args: Vec<Value<'a>>, span: Span) -> Eval<'a, ()> {
+        match self.read(&place.root, &place.steps)? {
+            Value::Ordered(kind, items) => {
+                if let Some(change) = self.planned(kind, &items, name, &args, span)? {
+                    // Otherwise the change would copy them.
+                    drop(items);
+                    return self.update(&place.root, &place.steps, &mut |current| {
+                        change.apply(current, args.first());
+                        Ok(())
+                    });
+                }
+                if crate::run::collections::can_fail(kind, &items, name, &args) {
+                    let mut new = self.call_library(group_of(&Value::Ordered(kind, Arc::default())), name, Value::Ordered(kind, items), args, None, span)?;
+                    return self.update(&place.root, &place.steps, &mut |current| {
+                        *current = std::mem::replace(&mut new, Value::Void);
+                        Ok(())
+                    });
+                }
+            }
+            _ => {}
+        }
         let mut held = Value::Void;
         self.update(&place.root, &place.steps, &mut |current| {
             held = std::mem::replace(current, Value::Void);
