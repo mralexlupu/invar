@@ -4,19 +4,19 @@
 
 use super::stores::to_cell;
 use super::*;
-use crate::check::{EntityStep, Source, Step as UpgradeStep, StepExpr, Upgrades, ValueStep, VariantStep};
+use crate::image::{EntityStep, Source, Step as UpgradeStep, StepCode, Upgrades, ValueStep, VariantStep};
 use crate::json::Links;
 use crate::storage::{Cell, File, Header, Row, Table};
 
 /// The rows of each table, by the name of its entity type.
 pub(super) type Rows = HashMap<String, Vec<Row>>;
 
-/// A step's code, ready to run.
-type Ready<'a> = HashMap<*const Expr, Value<'a>>;
+/// What the code of each step gave, which can be a function of the old value.
+type Ready<'a> = HashMap<CodeId, Value<'a>>;
 
 impl<'a> Machine<'a, '_> {
-    pub(super) fn upgrade(&mut self, upgrades: &'a Upgrades<'a>, header: &Header, file: &File, path: &str, span: Span) -> Eval<'a, Rows> {
-        let program: &'a Program<'a> = self.program;
+    pub(super) fn upgrade(&mut self, upgrades: &'a Upgrades, header: &Header, file: &File, path: &str, span: Span) -> Eval<'a, Rows> {
+        let program = self.program;
         let done = header.version as usize - 1;
         let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().all(|line| b.contains(line));
         if !same(&header.shape, &upgrades.shapes[done]) {
@@ -34,10 +34,10 @@ impl<'a> Machine<'a, '_> {
         Ok(rows)
     }
 
-    fn upgrade_once(&mut self, step: &'a UpgradeStep<'a>, mut rows: Rows, path: &str, span: Span) -> Eval<'a, Rows> {
-        let program: &'a Program<'a> = self.program;
+    fn upgrade_once(&mut self, step: &'a UpgradeStep, mut rows: Rows, path: &str, span: Span) -> Eval<'a, Rows> {
+        let program = self.program;
         let mut links = Links::new();
-        let mut all: Vec<(&'a EntityStep<'a>, Vec<(Rc<Entity<'a>>, Vec<Option<Cell>>)>)> = Vec::new();
+        let mut all: Vec<(&'a EntityStep, Vec<(Rc<Entity<'a>>, Vec<Option<Cell>>)>)> = Vec::new();
         for entity_step in &step.entities {
             let mut entities = Vec::new();
             for (id, cells) in rows.remove(&program.types[entity_step.ty].name).unwrap_or_default() {
@@ -89,30 +89,30 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// The inner result says why the value does not fit, if it does not.
-    fn upgraded(&mut self, source: &'a Source<'a>, old: &[Value<'a>], this: &Value<'a>, step: &'a UpgradeStep<'a>, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Value<'a>, String>> {
+    fn upgraded(&mut self, source: &'a Source, old: &[Value<'a>], this: &Value<'a>, step: &'a UpgradeStep, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Value<'a>, String>> {
         Ok(Ok(match source {
             Source::Old(i) => return self.convert(&old[*i], step, ready, span),
-            Source::Expr(expr) => self.step_value(*expr, this, ready)?,
+            Source::Code(expr) => self.step_value(*expr, this, ready)?,
             Source::Default(ty, None, field) => self.field_default(*ty, *field)?,
             Source::Default(ty, variant, field) => self.header_default(*ty, *variant, *field)?,
             Source::Nothing => Value::None,
         }))
     }
 
-    fn step_value(&mut self, expr: StepExpr<'a>, old: &Value<'a>, ready: &mut Ready<'a>) -> Eval<'a> {
-        let value = match ready.get(&(expr.value as *const Expr)) {
+    fn step_value(&mut self, step: StepCode, old: &Value<'a>, ready: &mut Ready<'a>) -> Eval<'a> {
+        let value = match ready.get(&step.code) {
             Some(value) => value.clone(),
             None => {
-                let value = self.expr(expr.value, &mut Env::default())?;
-                ready.insert(expr.value, value.clone());
+                let value = self.run_code(step.code)?;
+                ready.insert(step.code, value.clone());
                 value
             }
         };
-        if expr.takes_old { self.call_value(&value, vec![old.clone()], expr.value.span) } else { Ok(value) }
+        if step.takes_old { self.call_value(&value, vec![old.clone()], step.span) } else { Ok(value) }
     }
 
     /// Gives a value of the old version, and everything in it, the types of the new one.
-    fn convert(&mut self, value: &Value<'a>, step: &'a UpgradeStep<'a>, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Value<'a>, String>> {
+    fn convert(&mut self, value: &Value<'a>, step: &'a UpgradeStep, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Value<'a>, String>> {
         // Most values are plain, and most steps change no value types at all.
         let mut all = |m: &mut Self, values: &[Value<'a>]| -> Eval<'a, Result<Vec<Value<'a>>, String>> {
             let mut out = Vec::with_capacity(values.len());
@@ -183,7 +183,7 @@ impl<'a> Machine<'a, '_> {
         })
     }
 
-    fn upgraded_all(&mut self, sources: &'a [Source<'a>], old: &[Value<'a>], this: &Value<'a>, step: &'a UpgradeStep<'a>, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
+    fn upgraded_all(&mut self, sources: &'a [Source], old: &[Value<'a>], this: &Value<'a>, step: &'a UpgradeStep, ready: &mut Ready<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
         let mut out = Vec::with_capacity(sources.len());
         for source in sources {
             match self.upgraded(source, old, this, step, ready, span)? {

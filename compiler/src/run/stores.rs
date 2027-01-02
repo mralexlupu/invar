@@ -20,7 +20,7 @@ pub(super) struct SavedStore<'a> {
 impl<'a> Machine<'a, '_> {
     /// `Books.open(path)`
     pub(super) fn open_store(&mut self, id: usize, path: &str, span: Span) -> Eval<'a> {
-        let program: &'a Program<'a> = self.program;
+        let program = self.program;
         let io = |m: &Self, problem: String| m.open_problem(path, &problem);
         let TypeKindInfo::Entity(info) = &program.types[id].kind else { return unsupported(span, "this store") };
         let saved = saved_types(&program.types, id).map_err(|p| io(self, p))?;
@@ -151,7 +151,7 @@ impl<'a> Machine<'a, '_> {
     }
 
     pub(super) fn read_row(&mut self, entity: &Entity<'a>, ty: &Ty, cells: Vec<Option<Cell>>, links: &Links<'a>, span: Span) -> Eval<'a, Result<Vec<Value<'a>>, String>> {
-        let program: &'a Program<'a> = self.program;
+        let program = self.program;
         let info = &program.types[entity.ty];
         let TypeKindInfo::Entity(details) = &info.kind else { return Ok(Ok(Vec::new())) };
         let mut fields = Vec::with_capacity(cells.len());
@@ -189,7 +189,7 @@ impl<'a> Machine<'a, '_> {
 
     /// The outer result is for code that runs on the way: a default value is Invar code.
     pub fn read_json(&mut self, json: &Json, ty: &Ty, links: Option<&Links<'a>>) -> Eval<'a, Result<Value<'a>, String>> {
-        let program: &'a Program<'a> = self.program;
+        let program = self.program;
         let mut stopped: Option<Stop<'a>> = None;
         let result = json::build(program, json, ty, links, &mut |id, variant, field| {
             self.header_default(id, variant, field).map_err(|stop| stopped = Some(stop)).ok()
@@ -289,7 +289,7 @@ impl<'a> Machine<'a, '_> {
     }
 }
 
-pub(super) fn table_of(program: &Program, ty: &Ty) -> Table {
+pub(super) fn table_of(program: &Image, ty: &Ty) -> Table {
     let columns = ty.id().map_or(Vec::new(), |id| program.types[id].entity_fields(ty.args()).into_iter().map(|f| f.name).collect());
     Table { name: show_type(&program.types, ty), columns }
 }
@@ -328,7 +328,7 @@ fn compare(old: &[String], new: &[(String, bool)], empty: &[&str]) -> Result<(),
 }
 
 /// Simple values are easy to read with other programs. The rest is JSON.
-pub(super) fn to_cell(program: &Program, value: &Value) -> Result<Cell, String> {
+pub(super) fn to_cell(program: &Image, value: &Value) -> Result<Cell, String> {
     Ok(match value {
         Value::None => Cell::Null,
         Value::Bool(b) => Cell::Integer((*b).into()),
@@ -346,7 +346,7 @@ pub(super) fn to_cell(program: &Program, value: &Value) -> Result<Cell, String> 
     })
 }
 
-fn from_cell(program: &Program, cell: Cell, ty: &Ty) -> Result<Json, String> {
+fn from_cell(program: &Image, cell: Cell, ty: &Ty) -> Result<Json, String> {
     let mut base = ty.present();
     while let Ty::Named(id) = base
         && let TypeKindInfo::Distinct(inner) = &program.types[*id].kind

@@ -19,17 +19,12 @@ pub(crate) struct ActorEnd<'a> {
 
 impl<'a> Machine<'a, '_> {
     /// `s.actor(make)`
-    pub(super) fn start_actor(&mut self, scope: &Arc<Scope<'a>>, args: &'a [Arg], span: Span, env: &mut Env<'a>) -> Eval<'a> {
-        let (mut make, mut waiting) = (Value::Void, WAITING);
-        for arg in args {
-            let value = self.expr(&arg.value, env)?;
-            match value {
-                Value::Int(n) if (1..=1_000_000).contains(&n) => waiting = n,
-                Value::Int(n) => return crash(arg.value.span, format!("`waiting` is from 1 to 1000000, and this is {n}")),
-                value => make = value,
-            }
+    pub(super) fn start_actor(&mut self, scope: &Arc<Scope<'a>>, make: &Value<'a>, waiting: Option<i64>, waiting_span: Span, span: Span) -> Eval<'a> {
+        let waiting = waiting.unwrap_or(WAITING);
+        if !(1..=1_000_000).contains(&waiting) {
+            return crash(waiting_span, format!("`waiting` is from 1 to 1000000, and this is {waiting}"));
         }
-        let Some(make) = Parcel::pack(&make) else { return crash(span, "this uses a value that belongs to one task; this is a bug in Invar") };
+        let Some(make) = Parcel::pack(make) else { return crash(span, "this uses a value that belongs to one task; this is a bug in Invar") };
         let (calls, inbox) = channel(self.hub.clone(), waiting as usize);
         match self.start_work(scope, span, move |machine| machine.act(&make, &inbox, span)) {
             Some(task) => Ok(Value::Actor(Arc::new(ActorEnd { calls, task }))),

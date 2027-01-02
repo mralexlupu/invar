@@ -1,17 +1,20 @@
-//! The Invar compiler. So far it checks source code and runs it with an interpreter.
+//! The Invar compiler. It checks source code and turns it into machine code, which it can run or put in a file.
 
 // Values use `Arc` so that threads can share them, but one that holds an entity stays on its thread. `value::Plain` checks it.
 #![allow(clippy::arc_with_non_send_sync)]
 
 pub mod ast;
 pub mod check;
+mod compile;
 mod decimal;
 pub mod diag;
 mod files;
 mod foreign;
+mod image;
 mod json;
 pub mod lexer;
 mod library;
+mod native;
 pub mod parser;
 mod patterns;
 mod run;
@@ -28,7 +31,7 @@ mod watch;
 pub use testing::TestResult;
 
 use check::Report;
-use diag::Diag;
+use diag::{Diag, Span};
 pub use sources::Sources;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -71,11 +74,6 @@ pub fn release(sources: &Sources) -> Result<(String, Vec<(String, u32)>), Report
     checked(sources, |program| check::release(program, &sources.versions))
 }
 
-/// Whether a program opens a window. Fails with a report if it cannot run.
-pub fn has_window(sources: &Sources) -> Result<bool, Report> {
-    checked(sources, |program| program.has_window)
-}
-
 /// Does something with a program that has no mistakes and uses nothing that is not supported yet.
 fn checked<T: Send>(sources: &Sources, work: impl FnOnce(&check::Program) -> T + Send) -> Result<T, Report> {
     if !sources.errors.is_empty() {
@@ -84,7 +82,7 @@ fn checked<T: Send>(sources: &Sources, work: impl FnOnce(&check::Program) -> T +
     with_stack(
         || {
             let (report, program) = check::check(sources);
-            let (report, _) = with_constants(sources, &program, report);
+            let report = with_constants(sources, &program, report);
             if report.errors.is_empty() && report.skipped.is_empty() { Ok(work(&program)) } else { Err(report) }
         },
         || {},
@@ -92,21 +90,117 @@ fn checked<T: Send>(sources: &Sources, work: impl FnOnce(&check::Program) -> T +
 }
 
 /// Runs what can be computed while compiling, if the program has no other mistakes, and adds what goes wrong there.
-fn with_constants<'a>(sources: &'a Sources, program: &'a check::Program<'a>, mut report: Report) -> (Report, run::Computed<'a>) {
-    let has_any = !program.certain.is_empty() || !program.asserts.is_empty() || !program.constants.is_empty();
-    if !has_any || !report.errors.is_empty() || !report.skipped.is_empty() {
-        return (report, run::Computed::default());
+fn with_constants(sources: &Sources, program: &check::Program, mut report: Report) -> Report {
+    if report.errors.is_empty() && report.skipped.is_empty() && (!program.certain.is_empty() || !program.asserts.is_empty() || !program.constants.is_empty()) {
+        report.errors = match compile::compile(sources, program) {
+            Ok(image) => certain_problems(image, sources),
+            Err(problem) => vec![problem],
+        };
     }
+    report
+}
+
+fn certain_problems(image: image::Image, sources: &Sources) -> Vec<Diag> {
+    let loaded = match native::Loaded::new(image, sources.folder.clone()) {
+        Ok(loaded) => loaded,
+        Err(problem) => return vec![Diag::new(Span::default(), problem)],
+    };
+    compute(&loaded).0
+}
+
+/// Runs the code that the compiler itself needs. Gives what went wrong, and the values of the constants.
+fn compute(loaded: &native::Loaded) -> (Vec<Diag>, Vec<Option<value::Frozen>>) {
     let (link, _ends) = ui::connect(tasks::Hub::new());
     let mut nowhere = std::io::sink();
     let out: &mut (dyn Write + Send) = &mut nowhere;
-    let (mut errors, computed) = run::Machine::new(sources, program, Vec::new(), Arc::new(Mutex::new(out)), link).compute();
+    let (mut errors, values) = run::Machine::new(loaded, Vec::new(), Arc::new(Mutex::new(out)), link).compute();
     // One mistake can stop several constants.
     let mut seen = std::collections::HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    report.errors = errors;
-    (report, computed)
+    (errors, values)
+}
+
+/// Checks a program and compiles it, on a thread with enough stack.
+fn prepared(sources: &Sources) -> Result<native::Loaded, Report> {
+    let one = |problem: Diag| Report { errors: vec![problem], skipped: Vec::new() };
+    let image = with_stack(
+        || {
+            let (report, program) = check::check(sources);
+            if !report.errors.is_empty() || !report.skipped.is_empty() {
+                return Err(report);
+            }
+            compile::compile(sources, &program).map_err(one)
+        },
+        || {},
+    )?;
+    let mut loaded = native::Loaded::new(image, sources.folder.clone()).map_err(|problem| one(Diag::new(Span::default(), problem)))?;
+    let (errors, values) = with_stack(|| compute(&loaded), || {});
+    if !errors.is_empty() {
+        return Err(Report { errors, skipped: Vec::new() });
+    }
+    let image = &mut loaded.image;
+    image.constants.iter_mut().zip(values).for_each(|(constant, value)| constant.value = value);
+    if image.constants.iter().all(|c| c.value.is_some()) {
+        // Only constants embed files, and now they hold them.
+        image.embedded.clear();
+    }
+    with_stack(|| loaded.read_constants(), || {});
+    Ok(loaded)
+}
+
+/// A program as machine code, with all that it needs to run except for the runtime.
+pub struct Compiled(native::Loaded);
+
+/// Checks a program and compiles it.
+pub fn compile(sources: &Sources) -> Result<Compiled, Report> {
+    if !sources.errors.is_empty() {
+        return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
+    }
+    prepared(sources).map(Compiled)
+}
+
+impl Compiled {
+    /// Reads what `to_bytes` made, with the same version of this library. `folder` is where the libraries are that come
+    /// with the program.
+    pub fn from_bytes(bytes: &[u8], folder: std::path::PathBuf) -> Result<Self, String> {
+        // Constants can be values deep inside each other, and the first thread has little stack on Windows.
+        let read = || native::Loaded::new(postcard::from_bytes(bytes).map_err(|_| "this program is damaged")?, folder).map(Compiled);
+        with_stack(read, || {})
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        with_stack(|| postcard::to_stdvec(&self.0.image).expect("everything in an image can be written"), || {})
+    }
+    /// Whether it opens a window.
+    pub fn has_window(&self) -> bool {
+        self.0.image.has_window
+    }
+    /// A message as the program itself shows it, without the source.
+    pub fn render(&self, diag: &Diag) -> String {
+        self.0.image.render(diag)
+    }
+
+    /// Runs it. The first of `args` is the program's name. The result says why it stopped early, if it did.
+    /// Windows open on the calling thread, because some systems allow them only on the first one.
+    pub fn run(&self, args: Vec<String>, out: &mut (dyn Write + Send), frontend: &mut dyn Frontend) -> Option<Diag> {
+        self.start(args, out, frontend, |machine| {
+            let problem = match machine.entry() {
+                Ok(()) => None,
+                Err(stop) => testing::problem(machine, stop, "the program"),
+            };
+            machine.finish(problem)
+        })
+    }
+
+    /// Runs its tests, also those in the modules it imports.
+    pub fn test(&self, out: &mut (dyn Write + Send)) -> Vec<TestResult> {
+        self.start(vec!["test".into()], out, &mut NoWindows, testing::run_tests)
+    }
+
+    fn start<T: Send>(&self, args: Vec<String>, out: &mut (dyn Write + Send), frontend: &mut dyn Frontend, work: impl FnOnce(&mut run::Machine<'_, '_>) -> T + Send) -> T {
+        let (link, ends) = ui::connect(tasks::Hub::new());
+        with_stack(|| work(&mut run::Machine::new(&self.0, args, Arc::new(Mutex::new(out)), link)), || ui::serve(ends, frontend))
+    }
 }
 
 /// Checks a program and runs it. The first of `args` is the program's name.
@@ -119,13 +213,7 @@ pub fn run(sources: impl Into<Sources>, args: Vec<String>, out: &mut (dyn Write 
 
 /// As `run`, but keeps the sources.
 pub fn run_all(sources: &Sources, args: Vec<String>, out: &mut (dyn Write + Send), frontend: &mut dyn Frontend) -> Result<Option<Diag>, Report> {
-    start(sources, args, out, frontend, |sources, machine| {
-        let problem = match machine.entry(&sources.modules[0].file) {
-            Ok(()) => None,
-            Err(stop) => testing::problem(machine, stop, "the program"),
-        };
-        machine.finish(problem)
-    })
+    Ok(compile(sources)?.run(args, out, frontend))
 }
 
 /// Checks a program and runs its tests, also those in the modules it imports.
@@ -135,31 +223,5 @@ pub fn test(sources: impl Into<Sources>, out: &mut (dyn Write + Send)) -> Result
 
 /// As `test`, but keeps the sources.
 pub fn test_all(sources: &Sources, out: &mut (dyn Write + Send)) -> Result<Vec<TestResult>, Report> {
-    start(sources, vec!["test".into()], out, &mut NoWindows, testing::run_tests)
-}
-
-fn start<T: Send>(
-    sources: &Sources,
-    args: Vec<String>,
-    out: &mut (dyn Write + Send),
-    frontend: &mut dyn Frontend,
-    work: impl for<'a> FnOnce(&'a Sources, &mut run::Machine<'a, '_>) -> T + Send,
-) -> Result<T, Report> {
-    if !sources.errors.is_empty() {
-        return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
-    }
-    let (link, ends) = ui::connect(tasks::Hub::new());
-    with_stack(
-        || {
-            let (report, program) = check::check(sources);
-            let (report, computed) = with_constants(sources, &program, report);
-            if !report.errors.is_empty() || !report.skipped.is_empty() {
-                return Err(report);
-            }
-            let mut machine = run::Machine::new(sources, &program, args, Arc::new(Mutex::new(out)), link);
-            machine.use_computed(computed);
-            Ok(work(sources, &mut machine))
-        },
-        || ui::serve(ends, frontend),
-    )
+    Ok(compile(sources)?.test(out))
 }

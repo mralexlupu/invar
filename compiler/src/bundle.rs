@@ -1,80 +1,31 @@
-//! `invar build`: a copy of this program with an Invar program at its end. On start it finds that and runs it.
+//! `invar build`: a copy of this program, which has the runtime in it, with the machine code of an Invar program at its
+//! end. On start it finds that and runs it. So building needs no other tools, such as a linker.
 //!
-//! The end of the file is: the packed sources, their length, their checksum, and a mark. Signing a Windows program adds
+//! The end of the file is: the compiled program, their length, their checksum, and a mark. Signing a Windows program adds
 //! more after it, so the mark is searched for and not expected at the very end.
 
-use invar::Sources;
+use invar::Compiled;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MARK: &[u8; 16] = b"\x00invar program\x01\n";
-/// Comes before the path of an embedded file, which no module has in its name.
-const EMBEDDED: char = '\0';
 /// Length, checksum and mark.
 const TRAILER: usize = 8 + 8 + MARK.len();
 /// How much a signature can add. Real ones are far smaller.
 const SEARCHED: u64 = 1024 * 1024;
 
-/// A program that was packed by `build`.
-pub struct Packed {
-    pub sources: Sources,
-    pub has_window: bool,
-}
-
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, b| (sum ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-fn pack(sources: &Sources, has_window: bool) -> Vec<u8> {
-    let mut out = vec![u8::from(has_window)];
-    let mut add = |bytes: &[u8]| {
-        out.extend((bytes.len() as u64).to_le_bytes());
-        out.extend(bytes);
-    };
-    add(sources.versions.as_bytes());
-    for (i, module) in sources.modules.iter().enumerate() {
-        // Whoever gets the program should not see the folders of whoever built it.
-        let name = if i == 0 { module.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string() } else { format!("{}.invar", module.name.replace('.', "/")) };
-        add(name.as_bytes());
-        add(module.text.as_bytes());
-    }
-    for (path, bytes) in &sources.files {
-        if let Ok(bytes) = bytes {
-            add(format!("{EMBEDDED}{path}").as_bytes());
-            add(bytes);
-        }
-    }
+/// What is added to a copy of this program.
+fn pack(program: &Compiled) -> Vec<u8> {
+    let mut out = program.to_bytes();
     let trailer = [(out.len() as u64).to_le_bytes(), checksum(&out).to_le_bytes()].concat();
     out.extend(trailer);
     out.extend(MARK);
     out
-}
-
-fn unpack(bytes: &[u8]) -> Option<Packed> {
-    let (has_window, mut rest) = bytes.split_first()?;
-    let mut pieces = Vec::new();
-    while !rest.is_empty() {
-        let (length, after) = rest.split_first_chunk::<8>()?;
-        let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
-        pieces.push(after.get(..length)?.to_vec());
-        rest = &after[length..];
-    }
-    let mut pieces = pieces.into_iter();
-    let text = |bytes: Option<Vec<u8>>| String::from_utf8(bytes?).ok();
-    let (versions, name, entry) = (text(pieces.next())?, text(pieces.next())?, text(pieces.next())?);
-    let (mut modules, mut files) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-    while let (Some(name), Some(bytes)) = (pieces.next(), pieces.next()) {
-        let name = String::from_utf8(name).ok()?;
-        match name.strip_prefix(EMBEDDED) {
-            Some(path) => drop(files.insert(path.to_string(), bytes)),
-            None => drop(modules.insert(name, String::from_utf8(bytes).ok()?)),
-        }
-    }
-    let mut read = |path: &str| modules.remove(path).ok_or_else(|| "it is not in this program".to_string());
-    let mut sources = Sources::load(&name, entry, versions, &mut read);
-    sources.embed(&mut |path| files.remove(path).ok_or_else(|| "it is not in this program".to_string()));
-    Some(Packed { sources, has_window: *has_window != 0 })
 }
 
 /// The packed bytes of a file that `build` made.
@@ -103,11 +54,10 @@ fn find(file: &mut File) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// The program inside the one that is running, if there is one.
-pub fn own() -> Option<Packed> {
-    let mut file = File::open(std::env::current_exe().ok()?).ok()?;
-    let mut packed = unpack(&find(&mut file).ok()??)?;
-    packed.sources.folder = std::env::current_exe().ok()?.parent()?.into();
-    Some(packed)
+pub fn own() -> Option<Result<Compiled, String>> {
+    let path = std::env::current_exe().ok()?;
+    let bytes = find(&mut File::open(&path).ok()?).ok()??;
+    Some(Compiled::from_bytes(&bytes, path.parent()?.into()))
 }
 
 /// Prepares a Windows program: without its signature, which no longer fits, and without a console if it has a window.
@@ -144,7 +94,7 @@ fn prepare(program: &mut Vec<u8>, has_window: bool) {
 }
 
 /// Writes an executable. It replaces only files that `build` made.
-pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), String> {
+pub fn build(program: &Compiled, output: &Path) -> Result<(), String> {
     let shown = output.display();
     let explain = |e: std::io::Error| format!("cannot write {shown}: {e}");
     if output.is_dir() {
@@ -157,16 +107,16 @@ pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), S
         }
     }
     let this = std::env::current_exe().map_err(|e| format!("cannot find invar itself: {e}"))?;
-    let mut program = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
-    prepare(&mut program, has_window);
-    program.extend(pack(sources, has_window));
+    let mut bytes = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
+    prepare(&mut bytes, program.has_window());
+    bytes.extend(pack(program));
 
     let mut name = output.file_name().ok_or_else(|| format!("{shown} is not a file name"))?.to_os_string();
     name.push(format!(".{}.new", std::process::id()));
     let next = output.with_file_name(name);
     let write = || {
         let mut file = File::create_new(&next)?;
-        file.write_all(&program)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         // So that it can be started.
@@ -182,38 +132,67 @@ pub fn build(sources: &Sources, has_window: bool, output: &Path) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use invar::Sources;
 
-    fn sources() -> Sources {
-        let mut read = |path: &str| if path == "a/b.invar" { Ok("pub Int f() => 1 // ș".to_string()) } else { Err("no".into()) };
-        Sources::load("/home/someone/app.invar", "import a.b\nprint(\"{f()}\")".into(), "# v\n".into(), &mut read)
+    fn compiled() -> Compiled {
+        let mut read = |path: &str| if path == "a/b.invar" { Ok("// a remark\npub Int f() => 41 // ș".to_string()) } else { Err("no".into()) };
+        let sources = Sources::load("/home/someone/app.invar", "import a.b\nprint(\"{f() + 1}\")\nprint(\"{1 / (f() - 41)}\")".into(), String::new(), &mut read);
+        match invar::compile(&sources) {
+            Ok(program) => program,
+            Err(report) => panic!("{:?}", report.errors),
+        }
     }
 
-    fn found(bytes: &[u8]) -> Option<Packed> {
+    fn found(bytes: &[u8]) -> Option<Vec<u8>> {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("invar_bundle_{}_{count}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let packed = find(&mut File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
-        packed.and_then(|b| unpack(&b))
+        packed
     }
 
     #[test]
     fn a_program_is_found_behind_another_and_before_a_signature() {
         let program = [&b"\x7fELF and so on "[..], MARK, b" more"].concat();
         assert!(found(&program).is_none() && found(b"").is_none() && found(MARK).is_none());
-        let built = [program, pack(&sources(), true)].concat();
+        let compiled = compiled();
+        let built = [program, pack(&compiled)].concat();
         for end in [0, 1, 20_000] {
-            let packed = found(&[built.clone(), vec![7; end]].concat()).unwrap();
-            let modules: Vec<_> = packed.sources.modules.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
-            assert_eq!(modules, [("app.invar", "import a.b\nprint(\"{f()}\")"), ("a/b.invar", "pub Int f() => 1 // ș")]);
-            assert_eq!((packed.sources.versions.as_str(), packed.has_window), ("# v\n", true));
+            assert!(found(&[built.clone(), vec![7; end]].concat()).unwrap() == compiled.to_bytes());
         }
         // A damaged one is not run.
         let mut damaged = built.clone();
         let at = built.len() - TRAILER - 5;
         damaged[at] ^= 1;
         assert!(found(&damaged).is_none());
+    }
+
+    #[test]
+    fn a_packed_program_is_code_without_its_source() {
+        let bytes = compiled().to_bytes();
+        for secret in ["a remark", "print(", "someone", "f() + 1"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret}");
+        }
+        let (program, mut out) = (Compiled::from_bytes(&bytes, "".into()).unwrap(), Vec::new());
+        let problem = program.run(vec!["app".into()], &mut out, &mut invar::ui::NoWindows).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "42\n");
+        assert_eq!(program.render(&problem), "error: this divides by zero\n --> app.invar:3:9\n");
+        assert!(Compiled::from_bytes(&bytes[..bytes.len() / 2], "".into()).is_err());
+    }
+
+    #[test]
+    fn deep_constants_need_little_stack() {
+        let source = "data Link(Link? next, Int n)\nconst Link CHAIN = chain(none, 0)\nLink chain(Link? next, Int n) => if n == 490 { Link(next, n) } else { chain(Link(next, n), n + 1) }\nprint(\"{CHAIN.next?.n}\")";
+        let run = move || {
+            let Ok(program) = invar::compile(&Sources::from(source)) else { panic!("it has mistakes") };
+            let (read, mut out) = (Compiled::from_bytes(&program.to_bytes(), "".into()).unwrap(), Vec::new());
+            assert!(read.run(vec!["app".into()], &mut out, &mut invar::ui::NoWindows).is_none());
+            assert_eq!(out, b"489\n");
+        };
+        // Less than the first thread of a program has on Windows, which is 1 MB.
+        std::thread::Builder::new().stack_size(512 * 1024).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]

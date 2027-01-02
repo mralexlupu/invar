@@ -15,7 +15,14 @@ pub struct Module {
     /// The modules it imports: the last part of the name, and the place in the list.
     pub(crate) imports: Vec<(String, usize)>,
     /// The position of its first byte.
-    base: usize,
+    pub(crate) base: usize,
+}
+
+impl Module {
+    /// How messages of a built program call it. Whoever gets that should not see the folders of whoever built it.
+    pub(crate) fn shown_name(&self, is_first: bool) -> String {
+        if is_first { self.path.rsplit(['/', '\\']).next().unwrap_or_default().into() } else { format!("{}.invar", self.name.replace('.', "/")) }
+    }
 }
 
 pub struct Sources {

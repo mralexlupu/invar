@@ -11,8 +11,8 @@ mod views;
 
 pub(crate) use saving::{describe_types, saved_types};
 pub(crate) use upgrades::{release, rename_money};
-pub(crate) use upgrades::{EntityStep, Source, Step, StepExpr, Upgrades, ValueStep, VariantStep};
-pub(crate) use views::{ViewInfo, Wants, WidgetInfo, find_widget};
+pub(crate) use upgrades::{Source, StepExpr, Upgrades, VariantStep};
+pub(crate) use views::{ViewInfo, Wants, find_widget, widget_at, widget_place};
 
 use crate::ast::{Body as Body_, *};
 use crate::decimal::Decimal;
@@ -22,7 +22,8 @@ use crate::sources::Sources;
 use crate::types::{errors_type, fill_errors, Known, SIZED, SharedKind, Ty};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
 /// Real parts of the language or library that the checker does not know yet.
 /// The errors of the library. They are the first types, and the ones below follow.
@@ -130,7 +131,7 @@ pub struct Report {
     pub skipped: Vec<String>,
 }
 
-/// What the interpreter needs to know about a checked file.
+/// What the code generator needs to know about a checked program.
 pub(crate) struct Program<'a> {
     pub types: Vec<TypeInfo<'a>>,
     /// The built-in types, by name.
@@ -142,6 +143,10 @@ pub(crate) struct Program<'a> {
     pub views: Vec<ViewInfo<'a>>,
     /// The type of each literal, shortened variant, written type and library call, by its place in the source.
     pub notes: HashMap<Span, Ty>,
+    /// The type of each expression whose place in the source belongs to no expression of another type.
+    pub statics: HashMap<Span, Ty>,
+    /// The function of the library that each name on a value stands for, by the place of the name.
+    pub library: HashMap<Span, &'static Function>,
     /// What each name found on a type's own list of functions, by the place of the name.
     pub targets: HashMap<Span, Target<'a>>,
     /// What each name declared outside types stands for, by its place. The same name can mean something else in another
@@ -238,8 +243,8 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
     let mut seen = HashSet::new();
     errors.retain(|d| seen.insert((d.span.start, d.message.clone())));
     errors.sort_by_key(|d| d.span.start);
-    let Checker { types, names, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts, embeds, defaults, kinds, has_window, skipped, .. } = checker;
-    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts: asserts.into_iter().map(|(_, stmt)| stmt).collect(), embeds, defaults, kinds, has_window, tails })
+    let Checker { types, names, constants, functions, attached, views, notes, statics, library, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts, embeds, defaults, kinds, has_window, skipped, .. } = checker;
+    (Report { errors, skipped }, Program { types, type_names: names.types, constants, functions, attached, views, notes, statics, library, targets, globals, upgrades, captures, for_tables, data_rules, certain, optionals, constant_names, asserts: asserts.into_iter().map(|(_, stmt)| stmt).collect(), embeds, defaults, kinds, has_window, tails })
 }
 
 fn prelude() -> &'static File {
@@ -258,11 +263,20 @@ pub(crate) fn library(group: &str, name: &str) -> Option<&'static Function> {
     })
 }
 
+/// The group in which a function of the library is declared.
+pub(crate) fn group_of_function(function: &'static Function) -> &'static str {
+    let group = prelude().items.iter().find_map(|item| match &item.kind {
+        ItemKind::Trait { name, functions, .. } if functions.iter().any(|f| std::ptr::eq(f, function)) => Some(name.text.as_str()),
+        _ => None,
+    });
+    group.expect("the function is in the library")
+}
+
 pub(crate) fn has_attribute(function: &Function, name: &str) -> bool {
     function.attributes.iter().any(|a| a.text == name)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Bound {
     Eq,
     Hash,
@@ -281,7 +295,7 @@ pub(crate) enum Bound {
 
 pub(crate) type Generics = Vec<(String, Vec<Bound>)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ParamInfo {
     pub name: String,
     pub ty: Ty,
@@ -334,18 +348,19 @@ pub(crate) enum State {
     Done,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum TypeKindInfo<'a> {
     Data(Vec<ParamInfo>),
     Enum(Vec<(String, Vec<ParamInfo>)>),
     Distinct(Ty),
-    Trait(&'a [Function]),
+    Trait(#[serde(skip)] &'a [Function]),
     /// A collection of the library, which has no fields of its own.
     Collection,
     Entity(EntityInfo),
 }
 
 /// An entity, or a store, which is an entity that holds tables.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct EntityInfo {
     pub is_store: bool,
     pub has_rules: bool,
@@ -360,7 +375,7 @@ pub(crate) struct EntityInfo {
     pub tables: Vec<(String, Ty)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Field {
     pub name: String,
     pub ty: Ty,
@@ -378,6 +393,7 @@ impl EntityInfo {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct TypeInfo<'a> {
     pub name: String,
     /// For a type of an older version of a store. It exists only in upgrade steps.
@@ -388,10 +404,22 @@ pub(crate) struct TypeInfo<'a> {
     visibility: Visibility,
     pub kind: TypeKindInfo<'a>,
     /// For `data` with the layout of C.
-    pub foreign: Option<&'a TypeDecl>,
+    pub foreign: Option<Arc<TypeDecl>>,
 }
 
 impl TypeInfo<'_> {
+    /// The same without anything that refers to the source, for the running program.
+    pub fn detached(&self) -> TypeInfo<'static> {
+        let kind = match &self.kind {
+            TypeKindInfo::Data(fields) => TypeKindInfo::Data(fields.clone()),
+            TypeKindInfo::Enum(variants) => TypeKindInfo::Enum(variants.clone()),
+            TypeKindInfo::Distinct(base) => TypeKindInfo::Distinct(base.clone()),
+            TypeKindInfo::Trait(_) => TypeKindInfo::Trait(&[]),
+            TypeKindInfo::Collection => TypeKindInfo::Collection,
+            TypeKindInfo::Entity(info) => TypeKindInfo::Entity(info.clone()),
+        };
+        TypeInfo { name: self.name.clone(), version: self.version, generics: self.generics.clone(), module: self.module, visibility: self.visibility, kind, foreign: self.foreign.clone() }
+    }
     /// What the type parameters stand for in the type with these arguments.
     fn known(&self, args: &[Ty]) -> Known {
         self.generics.iter().map(|(name, _)| name.clone()).zip(args.iter().cloned()).collect()
@@ -576,6 +604,8 @@ struct Checker<'a> {
     /// Names declared by the entry file's statements, to explain why functions cannot see them.
     top_names: HashSet<String>,
     notes: HashMap<Span, Ty>,
+    statics: HashMap<Span, Ty>,
+    library: HashMap<Span, &'static Function>,
     targets: HashMap<Span, Target<'a>>,
     globals: HashMap<Span, Global>,
     upgrades: HashMap<usize, Upgrades<'a>>,
@@ -654,6 +684,8 @@ impl<'a> Checker<'a> {
             must_be_undoable: Vec::new(),
             top_names: HashSet::new(),
             notes: HashMap::new(),
+            statics: HashMap::new(),
+            library: HashMap::new(),
             targets: HashMap::new(),
             globals: HashMap::new(),
             upgrades: HashMap::new(),
@@ -967,7 +999,14 @@ impl<'a> Checker<'a> {
             return self.error(name.span, format!("`{}` is already a built-in type", name.text));
         }
         let id = kind.map(|kind| {
-            let foreign = if let ItemKind::Data(d) = &item.kind { Some(d).filter(|d| d.foreign.is_some()) } else { None };
+            // Only its header matters to C.
+            let foreign = if let ItemKind::Data(d) = &item.kind
+                && d.foreign.is_some()
+            {
+                Some(Arc::new(TypeDecl { members: Vec::new(), header: d.header.iter().map(|p| Param { default: None, ..p.clone() }).collect(), ..d.clone() }))
+            } else {
+                None
+            };
             let generics = match &item.kind {
                 ItemKind::Data(TypeDecl { generics, .. }) | ItemKind::Entity(TypeDecl { generics, .. }) | ItemKind::Enum { generics, .. } | ItemKind::Trait { generics, .. } => generics.iter().map(|g| (g.name.text.clone(), Vec::new())).collect(),
                 _ => Vec::new(),
@@ -3906,7 +3945,21 @@ impl<'a> Checker<'a> {
         if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Variant(_) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Unary { op: UnaryOp::Negate, .. }) {
             self.notes.insert(expr.span, ty.clone());
         }
+        self.note_static(expr.span, &ty);
         ty
+    }
+
+    /// Code can be checked more than once, and two expressions can have the same place. Then only what always holds counts.
+    fn note_static(&mut self, span: Span, ty: &Ty) {
+        // While not all is known yet, this says nothing.
+        if ty.is_unknown() {
+            return;
+        }
+        match self.statics.get_mut(&span) {
+            Some(known) if known != ty => *known = Ty::Unknown,
+            Some(_) => {}
+            None => drop(self.statics.insert(span, ty.clone())),
+        }
     }
 
     fn expr_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
@@ -5169,6 +5222,9 @@ impl<'a> Checker<'a> {
         if matches!(found, Found::Value { .. }) && name != "id" && self.entity_of(ty).is_some() {
             self.effects[self.body.node].reads.get_or_insert((span, format!("reads `{name}` of an entity")));
         }
+        if let Found::Library(function, _) = found {
+            self.library.insert(span, function);
+        }
         let target = match found {
             Found::TraitFunction(function, _) => Target::Trait(function),
             // The type as its members know it, such as `Page<T>`.
@@ -5190,6 +5246,7 @@ impl<'a> Checker<'a> {
     /// The value before a `.`, `?.` or `[`.
     fn receiver(&mut self, object: &Expr, optional: bool) -> (Ty, bool) {
         let (ty, stops) = self.keep_private(object, |c| c.chain(object, None));
+        self.note_static(object.span, &ty);
         if !optional {
             return (ty, stops);
         }
@@ -5486,6 +5543,7 @@ impl<'a> Checker<'a> {
                     return (Ty::Unknown, stops);
                 }
                 if let ("join", Ty::Task(result, fails)) = (name.text.as_str(), &ty) {
+                    self.library.extend(library("Task", "join").map(|function| (name.span, function)));
                     self.impure(span, "waits for another task".into());
                     let signature = Signature { name: "join".into(), generics: Vec::new(), params: Vec::new(), result: (**result).clone(), fails: fails.clone(), passes_errors: false };
                     return (self.call(signature, Known::new(), &[], args, span, None), stops);

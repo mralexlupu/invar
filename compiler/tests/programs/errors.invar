@@ -1,0 +1,33 @@
+data A(Int n)
+data B(String s)
+Int a(Int n) fails A | B { if n == 1 { fail A(n) }
+    if n == 2 { fail B("two") }
+    return n }
+String try_it(Int n) { Int! v = a(n) catch e { return match e { A x => "A{x.n}"
+        B x => "B{x.s}" } }
+    return "ok{v}" }
+print("{[0, 1, 2, 3].map(try_it)}")
+Int nested(Int n) fails A | B { Int! x = try a(n) + 1
+    return x }
+print("{nested(1) catch 7} {nested(5) catch 7}")
+Int inner(Int n) { Int! total = a(n) catch a(0) catch 5
+    return total }
+print("{inner(1)} {inner(3)}")
+entity Box { Int count
+    void work() fails A { count += 1
+        defer { count += 10 }
+        _ = a(1) catch _e { count += 100
+            fail A(7) } }
+}
+Box! box = Box()
+box.work() catch e { print("{e} {box.count}") }
+assert box.work() fails A
+print("{box.count}")
+String[] out = []
+for i in 0..<4 { String! text = if i == 1 { continue } else if i == 3 { break } else { "v{i}" }
+    out += [text] }
+print("{out}")
+Int early(Int? x) { Int! y = x ?? return -1
+    return y * 2 }
+print("{early(none)} {early(4)}")
+print("{attempt(() => try a(1))} {retry(() => try a(3), times: 2) catch 0}")

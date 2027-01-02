@@ -21,12 +21,22 @@ struct Routine<'a> {
     context: Context<'a>,
 }
 
+impl Drop for Routine<'_> {
+    /// Compiled code says nothing about how to take its stack apart, so what a task that never ended holds is lost. That
+    /// happens only if the program is over.
+    fn drop(&mut self) {
+        if self.coroutine.started() && !self.coroutine.done() {
+            // SAFETY: nothing runs on that stack any more, and nothing else refers to it.
+            unsafe { self.coroutine.force_reset() };
+        }
+    }
+}
+
 /// What the machine holds for the code that is running. It is swapped when another task gets its turn.
 struct Context<'a> {
     token: Arc<Token>,
     is_cleaning: bool,
-    stack_base: usize,
-    max_stack: usize,
+    stack_limit: usize,
     foreign_stop: Option<Stop<'a>>,
     foreign_at: Span,
     /// Where to give the turn away. Null on the thread's first stack.
@@ -143,7 +153,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    /// Does something that may take long, but does not need the interpreter. Other tasks run meanwhile.
+    /// Does something that may take long, but does not need the machine. Other tasks run meanwhile.
     pub(crate) fn blocking<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static) -> T {
         if self.turns.pause.is_null() && self.turns.routines.is_empty() {
             return work();
@@ -211,8 +221,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         let context = Context {
             token: task.token.clone(),
             is_cleaning: false,
-            stack_base: 0,
-            max_stack: MAX_TASK_STACK,
+            stack_limit: 0,
             foreign_stop: None,
             foreign_at: span,
             pause: std::ptr::null(),
@@ -224,7 +233,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             // its turn does not touch the machine until the turn is over.
             let machine = unsafe { &mut *machine.cast::<Machine<'a, 'o>>() };
             machine.turns.pause = pause;
-            machine.stack_base = stack_address();
+            machine.limit_stack(MAX_TASK_STACK);
             let result = match machine.go_on() {
                 Ok(()) => machine.call_value(&function, Vec::new(), span),
                 Err(stop) => Err(stop),
@@ -258,7 +267,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             Err(Stop::Crash(diag)) => {
                 task.finish(Outcome::Crashed(diag));
             }
-            Err(Stop::Cancel | Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue) => {
+            Err(Stop::Cancel | Stop::Break) => {
                 task.finish(Outcome::Cancelled);
             }
         }
@@ -298,8 +307,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         use std::mem::swap;
         swap(&mut self.token, &mut other.token);
         swap(&mut self.is_cleaning, &mut other.is_cleaning);
-        swap(&mut self.stack_base, &mut other.stack_base);
-        swap(&mut self.max_stack, &mut other.max_stack);
+        swap(&mut self.stack_limit, &mut other.stack_limit);
         swap(&mut self.foreign_stop, &mut other.foreign_stop);
         swap(&mut self.foreign_at, &mut other.foreign_at);
         swap(&mut self.turns.pause, &mut other.pause);

@@ -1,0 +1,28 @@
+data P(Int x, String name)
+P[] ps = [P(1, "a"), P(2, "b"), P(3, "c"), P(4, "d")]
+for var p in ps {
+    if p.x == 2 { p = p with { x: 20 }
+        continue }
+    if p.x == 3 { p = p with { name: "changed" }
+        break }
+    p = p with { name: "{p.name}{p.name}" }
+}
+print("{ps}")
+(Int, Int)[] pairs = [(1, 2), (3, 4)]
+for var (a, b) in pairs { a += b
+    b = a * 10 }
+print("{pairs}")
+Int[] ns = [5, 6, 7]
+Int find() {
+    Int[] own = [1, 2, 3]
+    for var n in own { n *= 2
+        if n == 4 { return n + own[0] } }
+    return 0
+}
+print("{find()}")
+for var n in ns { n = n * n }
+print("{ns}")
+Map<String, Int[]> m = ["a": [1, 2], "b": [3]]
+m["c"] = [9]
+m["c"] = (m["c"] ?? []) + [10]
+print("{m}")

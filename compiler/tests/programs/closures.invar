@@ -1,0 +1,28 @@
+Int apply((Int) => Int f, Int n) => f(n)
+(() => Int)[] makers = []
+for i in 0..<3 {
+    var k = i * 10
+    makers += [() => { k += 1
+        return k + i }]
+}
+for f in makers { print("{f()} {f()}") }
+var total = 0
+_ = [1, 2, 3].map(n => { total += n
+    return n }).map(n => { total += n * 10
+    return n })
+print("{total}")
+(Int) => ((Int) => Int) adder(Int a) => b => c => a * 100 + b * 10 + c
+print("{adder(1)(2)(3)}")
+Int depth(Int n) {
+    (Int) => Int inner = x => if x <= 0 { n } else { depth(x - 1) + n }
+    return inner(n)
+}
+print("{depth(6)}")
+var! shadow = 1
+if true {
+    var! other = "text"
+    print(other)
+}
+print("{shadow}")
+(() => Int)[] all(Int n, (() => Int)[] out) => if n == 0 { out } else { all(n - 1, out + [() => n * n]) }
+print("{all(4, []).map(f => f())}")

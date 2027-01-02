@@ -152,7 +152,7 @@ fn c_type_inner(types: &[TypeInfo], ty: &Ty, role: Role, open: &mut Vec<usize>) 
 fn structure(types: &[TypeInfo], id: usize, open: &mut Vec<usize>) -> Result<Kind, String> {
     let info = &types[id];
     let TypeKindInfo::Data(known) = &info.kind else { return Err("only `data` that is declared inside `extern \"C\"` has a form in C".into()) };
-    let Some(decl) = info.foreign else {
+    let Some(decl) = &info.foreign else {
         return Err(format!("declare `{}` inside `extern \"C\" {{ ... }}`, so that its fields are laid out as in C", info.name));
     };
     if open.contains(&id) {
@@ -648,7 +648,7 @@ impl Relay {
     }
 }
 
-/// Holds this thread until C is done with a call, even if the interpreter itself crashes.
+/// Holds this thread until C is done with a call, even if the runtime itself crashes.
 pub(crate) struct Attendance(pub Arc<Relay>);
 impl Drop for Attendance {
     fn drop(&mut self) {
@@ -889,7 +889,7 @@ fn room(size: &Value) -> Result<usize, String> {
     }
 }
 
-/// What Windows remembers about the last failed call. The interpreter makes calls of its own between two calls of the
+/// What Windows remembers about the last failed call. The runtime makes calls of its own between two calls of the
 /// program, so this is put back before the next one, which may be `GetLastError`.
 #[derive(Clone, Copy)]
 pub(crate) struct LastError(u32);

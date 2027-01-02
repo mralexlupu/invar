@@ -71,6 +71,15 @@ pub(crate) fn find_widget(name: &str) -> Option<&'static WidgetInfo> {
     WIDGETS.iter().find(|w| w.name == name)
 }
 
+/// The place of a widget in the list, for the code that makes it.
+pub(crate) fn widget_place(name: &str) -> Option<usize> {
+    WIDGETS.iter().position(|w| w.name == name)
+}
+
+pub(crate) fn widget_at(place: usize) -> &'static WidgetInfo {
+    &WIDGETS[place]
+}
+
 impl WidgetInfo {
     /// The parameter that an argument is for, by its label or its position.
     pub fn param(&self, label: Option<&str>, position: usize) -> Option<(&'static str, Wants)> {

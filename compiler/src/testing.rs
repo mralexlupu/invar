@@ -1,11 +1,10 @@
 //! Runs `test` blocks, and makes up the inputs of those that ask for them.
 
-use crate::ast::*;
-use crate::check::{ParamInfo, Program, TypeKindInfo};
+use crate::check::{ParamInfo, TypeKindInfo};
 use crate::decimal::Decimal;
 use crate::diag::{Diag, Span};
-use crate::run::{Machine, Stop, bind};
-use crate::sources::Sources;
+use crate::run::{Machine, Stop};
+use crate::image::{Image, Test};
 use crate::types::Ty;
 use crate::value::*;
 use std::sync::Arc;
@@ -20,27 +19,21 @@ pub struct TestResult {
     pub failure: Option<Diag>,
 }
 
-pub(crate) fn run_tests<'a>(sources: &'a Sources, machine: &mut Machine<'a, '_>) -> Vec<TestResult> {
+pub(crate) fn run_tests(machine: &mut Machine) -> Vec<TestResult> {
     let mut results = Vec::new();
-    for item in sources.modules.iter().flat_map(|m| &m.file.items) {
-        if let ItemKind::Test { name, inputs, body } = &item.kind {
-            let failure = if inputs.is_empty() { attempt(machine, inputs, &[], body) } else { search(machine, inputs, body) };
-            results.push(TestResult { name: name.clone(), failure });
-        }
+    for test in &machine.program.tests {
+        let failure = if test.inputs.is_empty() { attempt(machine, test, &[]) } else { search(machine, test) };
+        results.push(TestResult { name: test.name.clone(), failure });
     }
     results
 }
 
 /// Runs a test once. Returns what went wrong.
-fn attempt<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], values: &[Value<'a>], body: &'a Block) -> Option<Diag> {
+fn attempt<'a>(machine: &mut Machine<'a, '_>, test: &Test, values: &[Value<'a>]) -> Option<Diag> {
     machine.reset();
-    let mut env = Env::default();
-    for (input, value) in inputs.iter().zip(values) {
-        bind(&mut env, &input.name.text, value.clone());
-    }
-    match machine.block(body, &mut env) {
+    match machine.run_test(test.code, values.to_vec()) {
         Err(stop) => problem(machine, stop, "the test"),
-        Ok(_) => None,
+        Ok(()) => None,
     }
 }
 
@@ -50,27 +43,28 @@ pub(crate) fn problem<'a>(machine: &Machine<'a, '_>, stop: Stop<'a>, whose: &str
         Stop::Crash(diag) => Some(*diag),
         Stop::Leave(error, span) => Some(Diag::new(span, format!("{whose} failed with {}", machine.show(&error)))),
         Stop::Fail(error) => Some(Diag::new(Span::default(), format!("{whose} failed with {}", machine.show(&error)))),
-        Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue | Stop::Cancel => None,
+        Stop::Break | Stop::Cancel => None,
     }
 }
 
 /// Runs a test with many inputs. After a failure, looks for the simplest inputs that fail in the same place.
-fn search<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], body: &'a Block) -> Option<Diag> {
+fn search<'a>(machine: &mut Machine<'a, '_>, test: &'a Test) -> Option<Diag> {
     let program = machine.program;
     let mut maker = Maker { program, state: 0x9E37_79B9_7F4A_7C15, stuck: None, hints: Vec::new() };
-    let types: Vec<&'a Ty> = inputs.iter().filter_map(|p| program.notes.get(&p.ty.span)).collect();
+    let inputs = &test.inputs;
+    let place = inputs[0].2;
     let was_quiet = std::mem::replace(&mut machine.quiet, true);
     let mut found = None;
     for case in 0..CASES {
         // The first case uses the simplest values, and later ones grow.
-        let values: Option<Vec<Value<'a>>> = types.iter().map(|ty| maker.value(machine, ty, case, 0).and_then(|v| machine.tidy(v, inputs[0].ty.span).ok())).collect();
+        let values: Option<Vec<Value<'a>>> = inputs.iter().map(|(_, ty, _)| maker.value(machine, ty, case, 0).and_then(|v| machine.tidy(v, place).ok())).collect();
         let Some(values) = values.filter(|v| v.len() == inputs.len()) else {
             let message = maker.stuck.as_ref().map_or("inputs of this type cannot be made up".into(), |name| format!("no `{name}` was found that keeps its rules"));
-            found = Some(Diag::new(inputs[0].ty.span, message));
+            found = Some(Diag::new(place, message));
             break;
         };
-        if let Some(failure) = attempt(machine, inputs, &values, body) {
-            found = Some(simplify(machine, inputs, values, failure, body));
+        if let Some(failure) = attempt(machine, test, &values) {
+            found = Some(simplify(machine, test, values, failure));
             break;
         }
     }
@@ -78,7 +72,7 @@ fn search<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], body: &'a Bloc
     found
 }
 
-fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: Vec<Value<'a>>, mut failure: Diag, body: &'a Block) -> Diag {
+fn simplify<'a>(machine: &mut Machine<'a, '_>, test: &Test, mut values: Vec<Value<'a>>, mut failure: Diag) -> Diag {
     let mut attempts = 0;
     'again: loop {
         for i in 0..values.len() {
@@ -91,7 +85,7 @@ fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: 
                     break 'again;
                 }
                 let old = std::mem::replace(&mut values[i], simpler);
-                match attempt(machine, inputs, &values, body) {
+                match attempt(machine, test, &values) {
                     Some(new) if new.span == failure.span => {
                         failure = new;
                         continue 'again;
@@ -103,7 +97,7 @@ fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: 
         break;
     }
     let shown: Vec<String> =
-        inputs.iter().zip(&values).map(|(p, v)| format!("{} = {}", p.name.text, show(machine.program, v, true))).collect();
+        test.inputs.iter().zip(&values).map(|((name, ..), v)| format!("{name} = {}", show(machine.program, v, true))).collect();
     let inputs = format!("it fails when {}", shown.join(" and "));
     let help = match failure.help.take() {
         Some(help) => format!("{inputs}; {help}"),
@@ -116,7 +110,7 @@ fn simplify<'a>(machine: &mut Machine<'a, '_>, inputs: &'a [Param], mut values: 
 const MAX_TRIES: usize = 500;
 
 struct Maker<'a> {
-    program: &'a Program<'a>,
+    program: &'a Image,
     state: u64,
     /// A type for which no value was found that keeps its rules.
     stuck: Option<String>,
@@ -252,7 +246,7 @@ impl<'a> Maker<'a> {
                     let fields = self.program.types[*id].filled(fields, ty.args());
                     // Larger and larger values, until one keeps the rules.
                     let mut hints = Vec::new();
-                    self.program.data_rules[id].iter().for_each(|(_, condition)| numbers_in(condition, &mut hints));
+                    self.program.data_rules[id].iter().for_each(|rule| hints.extend(&rule.numbers));
                     for attempt in 0..MAX_TRIES {
                         // The first ones are as simple as they can be.
                         let outer = std::mem::replace(&mut self.hints, if attempt > 0 { hints.clone() } else { Vec::new() });
@@ -290,27 +284,6 @@ impl<'a> Maker<'a> {
             return None;
         }
         fields.iter().map(|f| self.value(machine, &f.ty, size, depth + 1)).collect()
-    }
-}
-
-/// The whole numbers in a condition.
-fn numbers_in(expr: &Expr, out: &mut Vec<i128>) {
-    match &expr.kind {
-        ExprKind::Int(text) => {
-            // Also for `-5`, which is a `-` and a 5.
-            if let Ok(n) = text.parse::<i64>() {
-                out.extend([i128::from(n), -i128::from(n)]);
-            }
-        }
-        ExprKind::Binary { left, right, .. } => [left, right].into_iter().for_each(|e| numbers_in(e, out)),
-        ExprKind::Unary { value, .. } => numbers_in(value, out),
-        ExprKind::Call { function, args, .. } => {
-            numbers_in(function, out);
-            args.iter().for_each(|a| numbers_in(&a.value, out));
-        }
-        ExprKind::Member { object, .. } => numbers_in(object, out),
-        ExprKind::Range { start, end, .. } => [start, end].into_iter().flatten().for_each(|e| numbers_in(e, out)),
-        _ => {}
     }
 }
 

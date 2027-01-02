@@ -1,0 +1,29 @@
+enum Shape { Circle(Float r), Rect(Float w, Float h), Group(Shape[] parts, String? name), Empty }
+String show(Shape s) => match s {
+    .Circle(r) if r > 10.0 => "big {r}"
+    .Circle(r) => "circle {r}"
+    .Rect(w, h) if w == h => "square {w}"
+    .Rect(w, _) => "rect {w}"
+    .Group([], _) => "empty group"
+    .Group([.Circle(a), ..rest], none) => "circle {a} first of {rest.length + 1}"
+    .Group([first, ..middle, last], name) => "{show(first)} .. {middle.length} .. {show(last)} in {name ?? "nameless"}"
+    .Group([only], name) => "only {show(only)} {name ?? "-"}"
+    .Empty => "nothing"
+}
+Shape! c = .Circle(1.5)
+for s in [c, .Circle(11.0), .Rect(2.0, 2.0), .Rect(2.0, 3.0), .Group([], "x"), .Group([c, .Empty], none), .Group([.Empty, c, c, .Rect(1.0, 1.0)], "g"), .Group([.Empty], none), .Empty] { print(show(s)) }
+String size(Int n) => match n { 0 => "zero"
+    1..<10 => "small"
+    10..=99 => "medium"
+    -5 => "minus five"
+    _ => "other" }
+print("{[0, 1, 9, 10, 99, 100, -5, -6].map(n => size(n))}")
+String kind(String s, Bool b) => match (s, b) { ("a", true) => "A"
+    ("a", _) => "a"
+    (x, true) => "{x}!"
+    (x, false) => x }
+print("{kind("a", true)} {kind("a", false)} {kind("z", true)} {kind("z", false)}")
+Int? maybe(Int n) => if n > 2 { n } else { none }
+for i in 1..=4 { print(match maybe(i) { none => "none"
+    3 => "three"
+    x => "some {x}" }) }

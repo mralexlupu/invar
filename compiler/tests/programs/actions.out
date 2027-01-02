@@ -1,0 +1,5 @@
+RuleBroken(message: "never below zero")
+10 [10] 1
+NotAllowed(message: "`put` is not allowed now")
+6 4 [10, -4] [4]
+7 4 [10, -4, 0] [4]

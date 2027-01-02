@@ -4,7 +4,7 @@ use crate::ast::BinaryOp;
 use crate::decimal::Decimal;
 use crate::diag::Span;
 use crate::json;
-use crate::check::{ORDER, RESULT, library};
+use crate::check::{ORDER, RESULT};
 use crate::run::{Stop, call_atomic, outside_buffer, Eval, Machine, TOO_MANY_DIGITS, arithmetic, crash, unsupported};
 use crate::types::Ty;
 use crate::value::*;
@@ -202,12 +202,12 @@ impl<'a> Machine<'a, '_> {
             (Value::Data(id, x), Value::Data(_, y)) => (Some(*id), x, y),
             (Value::Enum(id, _, x), Value::Enum(_, _, y)) => (Some(*id), x, y),
             (Value::Distinct(id, x), Value::Distinct(_, y)) => {
-                return if self.orders.contains_key(id) { self.written_order(*id, a, b, span) } else { self.order_of(x, y, span) };
+                return if self.program.orders.contains_key(id) { self.written_order(*id, a, b, span) } else { self.order_of(x, y, span) };
             }
             _ => return Ok(total_order(a, b)),
         };
         self.guard_stack(span)?;
-        if let Some(id) = id.filter(|id| self.orders.contains_key(id)) {
+        if let Some(id) = id.filter(|id| self.program.orders.contains_key(id)) {
             return self.written_order(id, a, b, span);
         }
         if let (Value::Enum(_, i, _), Value::Enum(_, j, _)) = (a, b)
@@ -226,8 +226,8 @@ impl<'a> Machine<'a, '_> {
 
     /// What the type's own `compare` says.
     fn written_order(&mut self, id: usize, a: &Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a, Ordering> {
-        let function = self.orders[&id];
-        match self.call_declared(function, Some(a.clone()), vec![b.clone()], span)? {
+        let function = self.program.orders[&id];
+        match self.call_declared(function, Some(a), &mut [b.clone()], 0, span)? {
             Value::Enum(ORDER, i, _) => Ok(i.cmp(&1)),
             _ => unsupported(span, "this order"),
         }
@@ -601,10 +601,8 @@ impl<'a> Machine<'a, '_> {
             }
             "combine_all" => {
                 let Some(mut result) = items.first().cloned() else { return Ok(Some(Value::None)) };
-                let Some(function) = library("Combine", "combine") else { return Ok(None) };
                 for item in items.iter().skip(1) {
-                    let id = self.implementation(function, &result, span)?;
-                    result = self.call_declared(id, Some(result), vec![item.clone()], span)?;
+                    result = self.call_law(self.program.laws.combine, result, vec![item.clone()], span)?;
                 }
                 result
             }

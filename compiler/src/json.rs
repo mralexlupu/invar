@@ -1,6 +1,7 @@
 //! `json.encode` and `json.decode`.
 
-use crate::check::{BIT_SET, BI_MAP, GRID, MULTI_MAP, HASH_MAP, HASH_SET, SORTED_MAP, Program, TypeKindInfo};
+use crate::image::Image;
+use crate::check::{BIT_SET, BI_MAP, GRID, MULTI_MAP, HASH_MAP, HASH_SET, SORTED_MAP, TypeKindInfo};
 use crate::types::Ty;
 use crate::decimal::Decimal;
 use crate::value::{Entity, Table, Value, parse_date, parts, show_date, sized_range};
@@ -42,17 +43,17 @@ fn quote(text: &str) -> String {
 pub(crate) type Links<'a> = HashMap<(usize, u64), Rc<Entity<'a>>>;
 
 /// Writes a value as JSON, or says which kind of value has no JSON form.
-pub(crate) fn encode(program: &Program, value: &Value) -> Result<String, String> {
+pub(crate) fn encode(program: &Image, value: &Value) -> Result<String, String> {
     write(program, value, None)
 }
 
 /// Writes a value for a store's file, where an entity is written as its `id`.
-pub(crate) fn encode_stored(program: &Program, value: &Value) -> Result<String, String> {
+pub(crate) fn encode_stored(program: &Image, value: &Value) -> Result<String, String> {
     write(program, value, Some(0))
 }
 
 /// `stored` is how deep this is inside a stored value.
-fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<String, String> {
+fn write(program: &Image, value: &Value, stored: Option<usize>) -> Result<String, String> {
     if stored.is_some_and(|depth| depth > MAX_STORED_DEPTH) {
         return Err("a value with this many levels".into());
     }
@@ -130,11 +131,11 @@ fn write(program: &Program, value: &Value, stored: Option<usize>) -> Result<Stri
         Value::Sequence(..) => return Err("an `Iterate`".into()),
         Value::Buffer(_) => return Err("a `Buffer`".into()),
         Value::Range(_) => return Err("a range".into()),
-        Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) | Value::File(_) => return Err("a part of a running program".into()),
+        Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) | Value::File(_) | Value::Cell(_) | Value::Place(_) => return Err("a part of a running program".into()),
     })
 }
 
-fn object<'n>(program: &Program, names: impl Iterator<Item = &'n str>, fields: &[Value], stored: Option<usize>) -> Result<String, String> {
+fn object<'n>(program: &Image, names: impl Iterator<Item = &'n str>, fields: &[Value], stored: Option<usize>) -> Result<String, String> {
     let mut written = Vec::new();
     for (name, value) in names.zip(fields) {
         written.push(format!("{}:{}", quote(name), write(program, value, stored)?));
@@ -146,7 +147,7 @@ fn object<'n>(program: &Program, names: impl Iterator<Item = &'n str>, fields: &
 pub(crate) type Defaults<'d, 'a> = &'d mut dyn FnMut(usize, Option<usize>, usize) -> Option<Value<'a>>;
 
 /// Turns JSON into a value of the given type, or explains what does not fit.
-pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Option<&Links<'a>>, defaults: Defaults<'_, 'a>) -> Result<Value<'a>, String> {
+pub(crate) fn build<'a>(program: &Image, json: &Json, ty: &Ty, links: Option<&Links<'a>>, defaults: Defaults<'_, 'a>) -> Result<Value<'a>, String> {
     let wrong = |what: &str| Err(format!("expected {what}, found {}", describe(json)));
     Ok(match (ty, json) {
         (Ty::Optional(_), Json::Null) => Value::None,
@@ -303,7 +304,7 @@ pub(crate) fn build<'a>(program: &Program<'a>, json: &Json, ty: &Ty, links: Opti
 }
 
 fn build_fields<'a>(
-    program: &Program<'a>,
+    program: &Image,
     id: usize,
     variant: Option<usize>,
     fields: &[crate::check::ParamInfo],

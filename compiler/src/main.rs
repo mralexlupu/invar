@@ -1,7 +1,7 @@
 mod bundle;
 mod desktop;
 
-use invar::Sources;
+use invar::{Compiled, Sources};
 use invar::check::Report;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,14 +10,14 @@ const MAX_SHOWN: usize = 20;
 
 const USAGE: &str = "Usage:
   invar check <file.invar>...             look for mistakes
-  invar run <file.invar> [arguments]...   run a program
-  invar test <file.invar>...              run the tests in files
+  invar run <file.invar> [arguments]...   compile a program and run it
+  invar test <file.invar>...              compile the tests in files and run them
   invar release <file.invar>...           record the current versions of saved stores
-  invar build <file.invar> [-o <output>]  make a program that runs without Invar";
+  invar build <file.invar> [-o <output>]  compile to a program that runs without Invar";
 
 fn main() -> ExitCode {
-    if let Some(packed) = bundle::own() {
-        return ExitCode::from(run_packed(&packed));
+    if let Some(program) = bundle::own() {
+        return ExitCode::from(run_packed(program));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.split_first() {
@@ -173,16 +173,16 @@ fn run(file: &str, sources: &Sources, args: &[String]) -> u8 {
 }
 
 /// Runs the program that was built into this one.
-fn run_packed(packed: &bundle::Packed) -> u8 {
-    let sources = &packed.sources;
-    let problem = match invar::run_all(sources, std::env::args().collect(), &mut std::io::stdout(), &mut desktop::Desktop) {
-        Ok(None) => return 0,
-        Ok(Some(problem)) => sources.render(&problem),
-        // `build` has checked it with this same version.
-        Err(_) => "this program is damaged".into(),
+fn run_packed(program: Result<Compiled, String>) -> u8 {
+    let (problem, has_window) = match program {
+        Ok(program) => match program.run(std::env::args().collect(), &mut std::io::stdout(), &mut desktop::Desktop) {
+            None => return 0,
+            Some(problem) => (program.render(&problem), program.has_window()),
+        },
+        Err(problem) => (format!("error: {problem}"), false),
     };
     eprintln!("{problem}");
-    if packed.has_window && cfg!(windows) {
+    if has_window && cfg!(windows) {
         // There is no console to read it in.
         desktop::show_problem(&problem);
     }
@@ -194,12 +194,12 @@ fn build(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
         eprintln!("error: `invar build` does not work on macOS yet");
         return 1;
     }
-    let has_window = match invar::has_window(sources) {
-        Ok(has_window) => has_window,
+    let program = match invar::compile(sources) {
+        Ok(program) => program,
         Err(report) => return refuse(file, sources, "be built", &report),
     };
     let output = output.map_or_else(|| Path::new(file).with_extension(std::env::consts::EXE_EXTENSION), PathBuf::from);
-    match bundle::build(sources, has_window, &output) {
+    match bundle::build(&program, &output) {
         Ok(()) => {
             println!("{}", output.display());
             0
