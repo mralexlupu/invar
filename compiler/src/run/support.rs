@@ -481,8 +481,8 @@ helpers! {
         }
     }
     /// Takes the arguments.
-    fn remove_in_place(m, place: *const V, name: usize, args: *mut V, count: usize, span: Span) {
-        let result = m.remove_in_place(place_at(place), &m.program.names[name], take_all(args, count), span);
+    fn change_in_place(m, place: *const V, name: usize, args: *mut V, count: usize, span: Span) {
+        let result = m.change_in_place(place_at(place), &m.program.names[name], take_all(args, count), span);
         keep(m, result)
     }
     /// After a step of `for var`, with the values that its names have now. `stopped` says that an error is on its way, and

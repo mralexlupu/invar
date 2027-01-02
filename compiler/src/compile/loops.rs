@@ -385,16 +385,16 @@ impl<'a> Gen<'_, '_, 'a> {
         to
     }
 
-    /// `m = m.remove(key)` changes `m` in place. Only for what cannot fail or run other code, because the variable holds
-    /// nothing meanwhile. Gives whether this is such an assignment.
+    /// `m = m.remove(key)`, `queue = queue.add(item)` and the like change the collection in place. Gives whether this is such
+    /// an assignment. What is added must not change the variable, because it is worked out before the collection is read.
     fn changes_itself(&mut self, place: &'a Expr, value: &'a Expr) -> bool {
         let (ExprKind::Name(own), ExprKind::Call { function, args, .. }) = (&place.kind, &value.kind) else { return false };
         let ExprKind::Member { object, name, optional: false } = &function.kind else { return false };
-        if name.text != "remove"
+        if !matches!(name.text.as_str(), "remove" | "add" | "set" | "add_first" | "add_last" | "without_first" | "without_last")
             || !matches!(&object.kind, ExprKind::Name(n) if n == own)
             || self.unit.program.targets.contains_key(&name.span)
-            || !args.iter().all(|arg| arg.label.is_none() && only_reads(&arg.value))
-            || !matches!(self.ty(object), Some(Ty::Map(..) | Ty::Set(_) | Ty::Generic(crate::check::HASH_MAP | crate::check::HASH_SET, _)))
+            || !args.iter().all(|arg| arg.label.is_none() && self.only_makes(&arg.value))
+            || !matches!(self.ty(object), Some(ty) if matches!(ty, Ty::Map(..) | Ty::Set(_)) || ty.id().is_some_and(|id| crate::check::collection_name(id).is_some()))
         {
             return false;
         }
@@ -402,10 +402,22 @@ impl<'a> Gen<'_, '_, 'a> {
         let to = self.place_of(place);
         let from = self.evals(args.iter().map(|a| &a.value));
         let args = [self.address(self.place(to)), self.name(&name.text), self.address(self.place(from)), self.num(args.len()), self.span(value.span)];
-        self.attempt(Helper::remove_in_place, &args);
+        self.attempt(Helper::change_in_place, &args);
         self.forget(from);
         self.release(depth);
         true
+    }
+
+    /// Whether an expression changes nothing: it only reads, or makes a list or a value of a type from such expressions.
+    fn only_makes(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::List(items) | ExprKind::Tuple(items) => items.iter().all(|e| self.only_makes(e)),
+            ExprKind::Call { function, args, .. } => {
+                matches!(self.unit.program.globals.get(&function.span), Some(crate::check::Global::Type(id)) if matches!(self.unit.program.types[*id].kind, crate::check::TypeKindInfo::Data(_) | crate::check::TypeKindInfo::Distinct(_)))
+                    && args.iter().all(|a| self.only_makes(&a.value))
+            }
+            _ => only_reads(expr),
+        }
     }
 
     // ------------------------------------------------------------ Loops

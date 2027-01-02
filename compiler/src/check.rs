@@ -4901,6 +4901,10 @@ impl<'a> Checker<'a> {
         if matches!(op, Add | Sub) && matches!(a, Ty::Set(_) | Ty::Generic(HASH_SET | SORTED_SET, _) | Ty::Named(BIT_SET)) && a == b {
             return a.clone();
         }
+        // A queue only takes more, and a bag also gives each back once.
+        if a == b && (matches!((op, a), (Add, Ty::Generic(DEQUE | PRIORITY_QUEUE | BAG, _))) || matches!((op, a), (Sub, Ty::Generic(BAG, _)))) {
+            return a.clone();
+        }
         if let Some(wanted) = self.operand(op, a)
             && self.fits(b, &wanted)
         {

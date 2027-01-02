@@ -5,7 +5,7 @@
 //! - `Deque` begins with the number of empty places that follow, before its first element.
 
 use super::*;
-use crate::check::{BAG, BIT_SET, BI_MAP, GRID, HASH_MAP, HASH_SET, MULTI_MAP, PRIORITY_QUEUE};
+use crate::check::{BAG, BIT_SET, BI_MAP, GRID, HASH_MAP, HASH_SET, MULTI_MAP, PRIORITY_QUEUE, SORTED_SET};
 use crate::value::{MOST_BITS, bits_of, bits_value, compound_add, compound_remove, entries_of_lists, inner_map, inner_number, set_bit};
 use std::cmp::Ordering;
 
@@ -31,7 +31,101 @@ fn bit_of<'a>(item: &Value<'a>, span: Span) -> Eval<'a, usize> {
     }
 }
 
+/// A change of a sorted collection whose place is known already.
+pub(super) enum Planned {
+    Nothing,
+    Insert(usize),
+    Remove(usize),
+}
+
+impl Planned {
+    pub fn apply<'a>(&self, current: &mut Value<'a>, item: Option<&Value<'a>>) {
+        let Value::Ordered(_, items) = current else { return };
+        match (self, item) {
+            (Planned::Insert(place), Some(item)) => Arc::make_mut(items).insert(*place, item.clone()),
+            (Planned::Remove(place), _) => drop(Arc::make_mut(items).remove(*place)),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a function that changes a collection could stop the program with these arguments.
+pub(super) fn can_fail(kind: usize, items: &Parts, name: &str, args: &[Value]) -> bool {
+    let number = |i: usize| if let Some(Value::Int(n)) = args.get(i) { *n } else { 0 };
+    match (kind, name) {
+        (GRID, _) => !(0..inner_number(items, 0)).contains(&number(0)) || !(0..inner_number(items, 1)).contains(&number(1)),
+        (BAG, _) => number(1) < 0,
+        (BIT_SET, "add") => !(0..=MOST_BITS).contains(&number(0)),
+        _ => false,
+    }
+}
+
+/// Adds or takes out elements where no order of the program matters.
+pub(super) fn join_plain<'a>(kind: usize, op: BinaryOp, current: &mut Value<'a>, others: &[Value<'a>]) {
+    let Value::Ordered(_, items) = current else { return };
+    let is_add = op == BinaryOp::Add;
+    let items = Arc::make_mut(items);
+    match kind {
+        BAG => others.iter().for_each(|item| compound_add(kind, items, item.clone(), if is_add { 1 } else { -1 })),
+        BIT_SET => {
+            let numbers = others.iter().filter_map(|v| if let Value::Int(n) = v { usize::try_from(*n).ok() } else { None });
+            numbers.for_each(|n| change_bit(items, n, is_add));
+        }
+        _ => {
+            if items.is_empty() {
+                items.push(Value::Int(0));
+            }
+            items.extend(others.iter().cloned());
+        }
+    }
+}
+
+/// Changes one bit. It copies the others only if something else holds them, or if there must be more.
+fn change_bit(items: &mut Parts, n: usize, on: bool) {
+    if let Some(Value::Bytes(bits)) = items.first_mut()
+        && n / 8 < bits.len()
+        // Without it at the end, there could be empty bytes.
+        && (on || n / 8 + 1 < bits.len())
+    {
+        let byte = &mut Arc::make_mut(bits)[n / 8];
+        if on { *byte |= 1 << (n % 8) } else { *byte &= !(1 << (n % 8)) }
+        return;
+    }
+    let mut bits = bits_of(items).to_vec();
+    set_bit(&mut bits, n, on);
+    if let Value::Ordered(_, new) = bits_value(&bits) {
+        *items = (*new).clone();
+    }
+}
+
 impl<'a> Machine<'a, '_> {
+    /// Where an element comes in or goes out, for collections in which that can need the program's own order.
+    pub(super) fn planned(&mut self, kind: usize, items: &Arc<Parts<'a>>, name: &str, args: &[Value<'a>], span: Span) -> Eval<'a, Option<Planned>> {
+        let Some(item) = args.first() else { return Ok(None) };
+        Ok(Some(match (kind, name) {
+            (PRIORITY_QUEUE, "add") => Planned::Insert(self.queue_place(items, item, span)?),
+            (SORTED_MAP | SORTED_SET, "remove") => match self.find_in(items, item, span)? {
+                (place, true) => Planned::Remove(place),
+                _ => Planned::Nothing,
+            },
+            (SORTED_SET, "add") => match self.find_in(items, item, span)? {
+                (_, true) => Planned::Nothing,
+                (place, _) => Planned::Insert(place),
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Before the ones that are equal, which were added earlier and so come out earlier.
+    fn queue_place(&mut self, items: &[Value<'a>], item: &Value<'a>, span: Span) -> Eval<'a, usize> {
+        let (mut low, mut high) = (0, items.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.order_of(&items[middle], item, span)?.is_gt() { low = middle + 1 } else { high = middle }
+        }
+        Ok(low)
+    }
+
     /// Makes a collection from its elements. Of elements of a set with the same order, the first stays.
     pub(super) fn collection(&mut self, kind: usize, items: Vec<Value<'a>>, span: Span) -> Eval<'a> {
         match kind {
@@ -131,7 +225,7 @@ impl<'a> Machine<'a, '_> {
         Ok((low, false))
     }
 
-    /// `a + b` and `a - b` for sorted sets.
+    /// `a + b` and `a - b` for sorted sets and other collections that have them.
     pub(super) fn join_sets(&mut self, op: BinaryOp, a: Value<'a>, b: &Value<'a>, span: Span) -> Eval<'a> {
         let (Value::Ordered(kind, mut items), Value::Ordered(_, others)) = (a, b) else { return unsupported(span, "this calculation") };
         if kind == BIT_SET {
@@ -142,6 +236,18 @@ impl<'a> Machine<'a, '_> {
             }
             bits.iter_mut().zip(other).for_each(|(a, b)| if op == BinaryOp::Add { *a |= b } else { *a &= !b });
             return Ok(bits_value(&bits));
+        }
+        if matches!(kind, DEQUE | BAG) {
+            let mut joined = Value::Ordered(kind, items);
+            join_plain(kind, op, &mut joined, &in_order(kind, others));
+            return Ok(joined);
+        }
+        if kind == PRIORITY_QUEUE {
+            for other in in_order(kind, others) {
+                let place = self.queue_place(&items, &other, span)?;
+                Arc::make_mut(&mut items).insert(place, other);
+            }
+            return Ok(Value::Ordered(kind, items));
         }
         for other in others.iter() {
             let (place, is_there) = self.find_in(&items, other, span)?;
@@ -157,7 +263,7 @@ impl<'a> Machine<'a, '_> {
     pub fn ordered_method(&mut self, kind: usize, mut items: Arc<Parts<'a>>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {
         match kind {
             MULTI_MAP | BAG | BI_MAP => return self.compound_method(kind, items, name, first, second, span),
-            BIT_SET => return self.bits_method(&items, name, &first, span),
+            BIT_SET => return self.bits_method(items, name, &first, span),
             _ => {}
         }
         let some = |v: Option<&Value<'a>>| v.cloned().unwrap_or(Value::None);
@@ -182,12 +288,7 @@ impl<'a> Machine<'a, '_> {
                     Arc::make_mut(&mut items).pop();
                     return Ok(Value::Ordered(kind, items));
                 }
-                // Before the ones that are equal, which were added earlier and so come out earlier.
-                let (mut low, mut high) = (0, items.len());
-                while low < high {
-                    let middle = low + (high - low) / 2;
-                    if self.order_of(&items[middle], &first, span)?.is_gt() { low = middle + 1 } else { high = middle }
-                }
+                let low = self.queue_place(&items, &first, span)?;
                 Arc::make_mut(&mut items).insert(low, first);
                 return Ok(Value::Ordered(kind, items));
             }
@@ -306,8 +407,8 @@ impl<'a> Machine<'a, '_> {
         })
     }
 
-    fn bits_method(&mut self, items: &Parts<'a>, name: &str, first: &Value<'a>, span: Span) -> Eval<'a> {
-        let bits = bits_of(items);
+    fn bits_method(&mut self, mut items: Arc<Parts<'a>>, name: &str, first: &Value<'a>, span: Span) -> Eval<'a> {
+        let bits = bits_of(&items);
         let number = |n: Option<usize>| n.map_or(Value::None, |n| Value::Int(n as i64));
         let other = if let Value::Ordered(_, other) = first { bits_of(other) } else { &[] };
         Ok(match name {
@@ -317,23 +418,19 @@ impl<'a> Machine<'a, '_> {
             "last" => number(bits.last().map(|b| bits.len() * 8 - 1 - b.leading_zeros() as usize)),
             // Numbers that it can never hold are not in it.
             "contains" => Value::Bool(matches!(first, Value::Int(n) if usize::try_from(*n).is_ok_and(|n| bits.get(n / 8).is_some_and(|b| b & (1 << (n % 8)) != 0)))),
-            "add" => {
-                let mut bits = bits.to_vec();
-                set_bit(&mut bits, bit_of(first, span)?, true);
-                bits_value(&bits)
-            }
-            "remove" => {
-                let mut bits = bits.to_vec();
-                if let Value::Int(n) = first
-                    && let Ok(n) = usize::try_from(*n)
-                {
-                    set_bit(&mut bits, n, false);
-                }
-                bits_value(&bits)
+            "add" | "remove" => {
+                let is_add = name == "add";
+                let n = match first {
+                    _ if is_add => bit_of(first, span)?,
+                    Value::Int(n) if usize::try_from(*n).is_ok() => *n as usize,
+                    _ => return Ok(Value::Ordered(BIT_SET, items)),
+                };
+                change_bit(Arc::make_mut(&mut items), n, is_add);
+                Value::Ordered(BIT_SET, items)
             }
             "intersect" => bits_value(&bits.iter().zip(other).map(|(a, b)| a & b).collect::<Vec<u8>>()),
             "is_subset_of" => Value::Bool(bits.len() <= other.len() && bits.iter().zip(other).all(|(a, b)| a & !b == 0)),
-            "to_list" => Value::list(in_order(BIT_SET, items)),
+            "to_list" => Value::list(in_order(BIT_SET, &items)),
             _ => return unsupported(span, "this"),
         })
     }
