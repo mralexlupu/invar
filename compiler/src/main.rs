@@ -1,19 +1,19 @@
 mod bundle;
 mod desktop;
 
-use invar::{Compiled, Sources};
-use invar::check::Report;
+use sorrel::{Compiled, Sources};
+use sorrel::check::Report;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const MAX_SHOWN: usize = 20;
 
 const USAGE: &str = "Usage:
-  invar check <file.invar>...             look for mistakes
-  invar run <file.invar> [arguments]...   compile a program and run it
-  invar test <file.invar>...              compile the tests in files and run them
-  invar release <file.invar>...           record the current versions of saved stores
-  invar build <file.invar> [-o <output>]  compile to a program that runs without Invar";
+  sorrel check <file.sor>...             look for mistakes
+  sorrel run <file.sor> [arguments]...   compile a program and run it
+  sorrel test <file.sor>...              compile the tests in files and run them
+  sorrel release <file.sor>...           record the current versions of saved stores
+  sorrel build <file.sor> [-o <output>]  compile to a program that runs without Sorrel";
 
 fn main() -> ExitCode {
     if let Some(program) = bundle::own() {
@@ -58,7 +58,7 @@ fn for_each(files: &[String], work: impl Fn(&str, &Sources) -> u8) -> u8 {
     code
 }
 
-/// `app.versions` for `app.invar`
+/// `app.versions` for `app.sor`
 fn versions_path(file: &str) -> PathBuf {
     Path::new(file).with_extension("versions")
 }
@@ -81,7 +81,7 @@ fn read(file: &str) -> Result<Sources, String> {
     Ok(sources)
 }
 
-/// Reads `notes/storage.invar` in a folder.
+/// Reads `notes/storage.sor` in a folder.
 fn read_module(folder: &Path, module: &str) -> Result<String, String> {
     std::fs::read_to_string(find_inside(folder, module)?).map_err(|e| e.to_string())
 }
@@ -90,7 +90,7 @@ fn read_module(folder: &Path, module: &str) -> Result<String, String> {
 fn find_inside(folder: &Path, inside: &str) -> Result<PathBuf, String> {
     let mut path = folder.to_path_buf();
     for part in inside.split('/') {
-        // Windows finds `Storage.invar` too, but other systems do not, so the name must be exact everywhere.
+        // Windows finds `Storage.sor` too, but other systems do not, so the name must be exact everywhere.
         let place = if path.as_os_str().is_empty() { Path::new(".") } else { &path };
         let entries = std::fs::read_dir(place).map_err(|e| e.to_string())?;
         let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
@@ -106,7 +106,7 @@ fn find_inside(folder: &Path, inside: &str) -> Result<PathBuf, String> {
 }
 
 fn release(file: &str, sources: &Sources) -> u8 {
-    let (text, added) = match invar::release(sources) {
+    let (text, added) = match sorrel::release(sources) {
         Ok(done) => done,
         Err(report) => return refuse(file, sources, "be released", &report),
     };
@@ -129,7 +129,7 @@ fn release(file: &str, sources: &Sources) -> u8 {
 }
 
 fn check(file: &str, sources: &Sources) -> u8 {
-    let Report { errors, skipped } = invar::check_all(sources);
+    let Report { errors, skipped } = sorrel::check_all(sources);
     if !skipped.is_empty() {
         println!("{file}: only partly checked; not supported yet: {}", skipped.join(", "));
     } else if errors.is_empty() {
@@ -138,7 +138,7 @@ fn check(file: &str, sources: &Sources) -> u8 {
     show_errors(file, sources, &errors)
 }
 
-fn show_errors(file: &str, sources: &Sources, errors: &[invar::diag::Diag]) -> u8 {
+fn show_errors(file: &str, sources: &Sources, errors: &[sorrel::diag::Diag]) -> u8 {
     if errors.is_empty() {
         return 0;
     }
@@ -162,7 +162,7 @@ fn refuse(file: &str, sources: &Sources, what: &str, report: &Report) -> u8 {
 }
 
 fn run(file: &str, sources: &Sources, args: &[String]) -> u8 {
-    match invar::run_all(sources, args.to_vec(), &mut std::io::stdout(), &mut desktop::Desktop) {
+    match sorrel::run_all(sources, args.to_vec(), &mut std::io::stdout(), &mut desktop::Desktop) {
         Ok(None) => 0,
         Ok(Some(problem)) => {
             eprintln!("{}", sources.render(&problem));
@@ -191,10 +191,10 @@ fn run_packed(program: Result<Compiled, String>) -> u8 {
 
 fn build(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
     if cfg!(target_os = "macos") {
-        eprintln!("error: `invar build` does not work on macOS yet");
+        eprintln!("error: `sorrel build` does not work on macOS yet");
         return 1;
     }
-    let program = match invar::compile(sources) {
+    let program = match sorrel::compile(sources) {
         Ok(program) => program,
         Err(report) => return refuse(file, sources, "be built", &report),
     };
@@ -212,7 +212,7 @@ fn build(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
 }
 
 fn test(file: &str, sources: &Sources) -> u8 {
-    let results = match invar::test_all(sources, &mut std::io::stdout()) {
+    let results = match sorrel::test_all(sources, &mut std::io::stdout()) {
         Ok(done) => done,
         Err(report) => return refuse(file, sources, "run", &report),
     };

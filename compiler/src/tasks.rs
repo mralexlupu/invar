@@ -419,7 +419,7 @@ impl<'a> Scope<'a> {
         let job: Box<dyn FnOnce() + Send + 'w> = Box::new(move || {
             let run = std::panic::AssertUnwindSafe(|| if own.token.is_cancelled() { drop(work); Outcome::Cancelled } else { work(&own.token) });
             let outcome = std::panic::catch_unwind(run).unwrap_or_else(|_| {
-                Outcome::Crashed(Box::new(Diag::new(Span::default(), "the runtime crashed; this is a bug in Invar")))
+                Outcome::Crashed(Box::new(Diag::new(Span::default(), "the runtime crashed; this is a bug in Sorrel")))
             });
             // From here on, nothing of `work` is left.
             own.finish(outcome);

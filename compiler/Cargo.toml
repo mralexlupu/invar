@@ -1,9 +1,9 @@
 [package]
-name = "invar"
+name = "sorrel"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Compiler for the Invar programming language"
+description = "Compiler for the Sorrel programming language"
 publish = false
 
 [dependencies]
@@ -27,11 +27,11 @@ target-lexicon = "0.13"
 name = "c_library"
 crate-type = ["cdylib"]
 
-# Enough to name lines in a crash. More makes the compiler, and so what `invar build` copies in tests, much larger.
+# Enough to name lines in a crash. More makes the compiler, and so what `sorrel build` copies in tests, much larger.
 [profile.dev]
 debug = "line-tables-only"
 
-# `invar build` copies this program, which has the runtime in it, into each one that it makes, so its size matters.
+# `sorrel build` copies this program, which has the runtime in it, into each one that it makes, so its size matters.
 [profile.release]
 strip = true
 

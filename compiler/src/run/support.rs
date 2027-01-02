@@ -141,7 +141,7 @@ helpers! {
     }
     fn copy(m, from: *const V, to: *mut V) { put(to, (*from).clone()) }
     /// For a value that is not what the checker said.
-    fn surprise(m, span: Span) { keep(m, crash(span, "a value has another type here than was expected; this is a bug in Invar")) }
+    fn surprise(m, span: Span) { keep(m, crash(span, "a value has another type here than was expected; this is a bug in Sorrel")) }
 
     /// A number in the source that is not an `Int` or `Float`. Without a type, `kinds` says what it is.
     fn number(m, text: usize, negative: bool, ty: usize, span: Span, kinds: u32, to: *mut V) {
@@ -677,7 +677,7 @@ helpers! {
         };
         keep(m, result)
     }
-    fn no_case(m, span: Span) { keep(m, crash(span, "no case matches; this is a bug in Invar")) }
+    fn no_case(m, span: Span) { keep(m, crash(span, "no case matches; this is a bug in Sorrel")) }
     /// Before `defer` runs something. Puts away why the code stopped, if it did. Gives 0 after a crash, when nothing runs any more.
     fn put_away(m, stopped: bool) {
         match m.pending.take().filter(|_| stopped) {

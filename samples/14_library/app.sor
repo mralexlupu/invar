@@ -1,4 +1,4 @@
-// A program of several files. Run it with `invar run app.invar`; the imports bring in the rest.
+// A program of several files. Run it with `sorrel run app.sor`; the imports bring in the rest.
 import parts.books
 import parts.members
 

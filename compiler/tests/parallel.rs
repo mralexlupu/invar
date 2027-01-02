@@ -1,11 +1,11 @@
 //! Scopes, parallel tasks and channels.
 
-use invar::ui::NoWindows;
+use sorrel::ui::NoWindows;
 use std::time::{Duration, Instant};
 
 fn run(source: &str) -> (String, Option<String>) {
     let mut out = Vec::new();
-    let result = invar::run(source, vec!["test".into()], &mut out, &mut NoWindows);
+    let result = sorrel::run(source, vec!["test".into()], &mut out, &mut NoWindows);
     let problem = result.unwrap_or_else(|r| panic!("{source}\n{:?} {:?}", r.errors, r.skipped));
     (String::from_utf8(out).unwrap(), problem.map(|p| p.message))
 }
@@ -20,7 +20,7 @@ fn stops(source: &str, expected: &str) {
 }
 
 fn rejects(source: &str, expected: &str) {
-    let errors = invar::check(source).errors;
+    let errors = sorrel::check(source).errors;
     let found = errors.iter().any(|e| format!("{} {}", e.message, e.help.as_deref().unwrap_or_default()).contains(expected));
     assert!(found, "{source}\nexpected {expected}\nfound {errors:?}");
 }
@@ -221,7 +221,7 @@ fn tasks_have_ids_of_their_own() {
 
 #[test]
 fn files_can_be_hashed_and_found() {
-    let folder = std::env::temp_dir().join(format!("invar-parallel-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("sorrel-parallel-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("b/c")).unwrap();
     for (name, text) in [("z.txt", ""), ("b/a.txt", "abc"), ("b/c/d.txt", "x")] {
         std::fs::write(folder.join(name), text).unwrap();
@@ -246,12 +246,12 @@ fn files_can_be_hashed_and_found() {
 
 #[test]
 fn the_hashing_sample_runs() {
-    let folder = std::env::temp_dir().join(format!("invar-sample-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("sorrel-sample-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.bin"), "abc").unwrap();
     std::fs::write(folder.join("b.bin"), "").unwrap();
-    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/06_parallel_hash.invar");
-    let run = || std::process::Command::new(env!("CARGO_BIN_EXE_invar")).args(["run", sample]).current_dir(&folder).output().unwrap();
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/06_parallel_hash.sor");
+    let run = || std::process::Command::new(env!("CARGO_BIN_EXE_sorrel")).args(["run", sample]).current_dir(&folder).output().unwrap();
     let good = run();
     std::fs::remove_file(folder.join("b.bin")).unwrap();
     let bad = run();
@@ -340,7 +340,7 @@ fn closures_that_use_shared_things_stay() {
         ("void f(sendable (Int) _x) { }".into(), "only functions are marked"),
     ] {
         let source = format!("{EACH}{source}\n");
-        let report = invar::check(&source);
+        let report = sorrel::check(&source);
         assert!(report.errors.iter().any(|d| d.message.contains(expected)), "{source}\nexpected: {expected}\nfound: {:?}", report.errors);
     }
 }

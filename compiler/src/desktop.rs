@@ -1,10 +1,10 @@
-//! Draws windows. Layout and widgets are Invar's own; `egui` supplies text, input and accessibility.
+//! Draws windows. Layout and widgets are Sorrel's own; `egui` supplies text, input and accessibility.
 
 use eframe::egui::{
     self, Align2, Color32, Context, CursorIcon, FontId, Galley, Id, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextEdit, Ui,
     UiBuilder, Vec2, ViewportCommand, WidgetInfo, pos2, vec2,
 };
-use invar::ui::{Ask, Event, Frontend, Kind, News, Node, Session};
+use sorrel::ui::{Ask, Event, Frontend, Kind, News, Node, Session};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;

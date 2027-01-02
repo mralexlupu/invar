@@ -10,8 +10,10 @@ use std::time::Duration;
 
 pub(crate) use rusqlite::types::Value as Cell;
 
-/// Names with a space cannot clash with those of an Invar program.
-const INFO: &str = "\"invar store\"";
+/// Names with a space cannot clash with those of a Sorrel program.
+const INFO: &str = "\"sorrel store\"";
+/// Its name in files from when the language was called Invar.
+const OLD_INFO: &str = "\"invar store\"";
 /// Rows keep the order in which they were added.
 const ORDER: &str = "\"row number\"";
 const FORMAT: &str = "1";
@@ -85,7 +87,11 @@ impl File {
             db.busy_timeout(BUSY_WAIT)?;
             // The lock is kept until the file closes. `FULL` means that a finished save survives a power cut.
             db.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = FULL; BEGIN EXCLUSIVE; COMMIT;")?;
-            Ok(File { db })
+            let file = File { db };
+            if file.has_table(OLD_INFO)? && !file.has_table(INFO)? {
+                file.db.execute_batch(&format!("ALTER TABLE {OLD_INFO} RENAME TO {INFO}"))?;
+            }
+            Ok(file)
         };
         start().map_err(explain)
     }
@@ -96,7 +102,7 @@ impl File {
         if names == 0 {
             return Ok(None);
         }
-        if !self.has_table(INFO.trim_matches('"'))? {
+        if !self.has_table(INFO).map_err(explain)? {
             return Err("it is a database, but not a store".into());
         }
         let info = |key: &str| {
@@ -104,7 +110,7 @@ impl File {
             found.optional().map_err(explain)?.ok_or_else(|| "it is damaged".to_string())
         };
         if info("format")? != FORMAT {
-            return Err("it was made by a newer version of Invar".into());
+            return Err("it was made by a newer version of Sorrel".into());
         }
         let mut shape: Vec<String> = info("shape")?.lines().map(String::from).collect();
         crate::check::rename_money(&mut shape);
@@ -117,14 +123,14 @@ impl File {
         }))
     }
 
-    fn has_table(&self, name: &str) -> Result<bool, String> {
+    fn has_table(&self, name: &str) -> rusqlite::Result<bool> {
         let find = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
-        Ok(self.db.query_row(find, [name], |_| Ok(())).optional().map_err(explain)?.is_some())
+        Ok(self.db.query_row(find, [name.trim_matches('"')], |_| Ok(())).optional()?.is_some())
     }
 
     /// The rows of a table, in the order they were added. There are none if the file has no such table.
     pub fn rows(&self, table: &Table) -> Result<Vec<Row>, String> {
-        if !self.has_table(&table.name)? {
+        if !self.has_table(&table.name).map_err(explain)? {
             return Ok(Vec::new());
         }
         let read = || {
@@ -335,7 +341,7 @@ mod tests {
     struct Temp(String);
     impl Temp {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("invar_{}_{name}.db", std::process::id()));
+            let path = std::env::temp_dir().join(format!("sorrel_{}_{name}.db", std::process::id()));
             let _ = std::fs::remove_file(&path);
             Temp(path.to_str().unwrap().into())
         }

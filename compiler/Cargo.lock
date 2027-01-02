@@ -1648,25 +1648,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "invar"
-version = "0.1.0"
-dependencies = [
- "corosensei",
- "cranelift-codegen",
- "cranelift-frontend",
- "eframe",
- "libffi",
- "libloading 0.9.1",
- "memmap2",
- "postcard",
- "rfd",
- "rusqlite",
- "serde",
- "sha2",
- "target-lexicon",
-]
-
-[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3111,6 +3092,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "sorrel"
+version = "0.1.0"
+dependencies = [
+ "corosensei",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "eframe",
+ "libffi",
+ "libloading 0.9.1",
+ "memmap2",
+ "postcard",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "sha2",
+ "target-lexicon",
 ]
 
 [[package]]

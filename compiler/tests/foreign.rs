@@ -1,12 +1,12 @@
 //! Calls to C code.
 
-use invar::Sources;
-use invar::ui::NoWindows;
+use sorrel::Sources;
+use sorrel::ui::NoWindows;
 use std::path::PathBuf;
 
 /// Where cargo puts `examples/c_library.rs`.
 fn folder() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_invar")).with_file_name("examples")
+    PathBuf::from(env!("CARGO_BIN_EXE_sorrel")).with_file_name("examples")
 }
 
 /// Runs a program that has the library next to it.
@@ -14,7 +14,7 @@ fn run(source: &str) -> (String, Option<String>) {
     let mut sources = Sources::from(source);
     sources.folder = folder();
     let mut out = Vec::new();
-    let result = invar::run_all(&sources, vec!["test".into()], &mut out, &mut NoWindows);
+    let result = sorrel::run_all(&sources, vec!["test".into()], &mut out, &mut NoWindows);
     let problem = result.unwrap_or_else(|r| panic!("{source}\n{:?} {:?}", r.errors, r.skipped));
     (String::from_utf8(out).unwrap(), problem.map(|p| p.message))
 }
@@ -28,7 +28,7 @@ fn library(functions: &str, rest: &str) -> String {
 }
 
 fn rejects(source: &str, expected: &str) {
-    let errors = invar::check(source).errors;
+    let errors = sorrel::check(source).errors;
     let found = errors.iter().any(|e| format!("{} {}", e.message, e.help.as_deref().unwrap_or_default()).contains(expected));
     assert!(found, "{source}\nexpected {expected}\nfound {errors:?}");
 }
@@ -99,7 +99,7 @@ fn what_c_does_not_have_is_refused() {
         ("void f() { }", "only the signature belongs here"),
     ] {
         let source = format!("extern \"C\" {{\n {function}\n}}");
-        let (_, errors) = invar::parse(&source);
+        let (_, errors) = sorrel::parse(&source);
         if errors.is_empty() {
             rejects(&source, expected);
         } else {
@@ -110,9 +110,9 @@ fn what_c_does_not_have_is_refused() {
     rejects("extern \"C\" from \"../a\" { void f() }", "not the name of a library");
     rejects("extern \"C\" { Int32 abs(Int32 x) }\nvar! f = unsafe { abs }\nprint(\"{f(1)}\")", "cannot be passed around");
     rejects("entity A(Pointer p) { }\nstore S {\n table A as\n}\nS! s = try S.open(\"x.db\")\nprint(\"{s.as.length}\")", "means nothing once the program has ended");
-    assert!(!invar::parse("void f(out Int32 x) { }").1.is_empty());
+    assert!(!sorrel::parse("void f(out Int32 x) { }").1.is_empty());
     // Only foreign code has another name.
-    assert!(!invar::parse("trait A {\n void f() = \"g\"\n}").1.is_empty());
+    assert!(!sorrel::parse("trait A {\n void f() = \"g\"\n}").1.is_empty());
 }
 
 #[test]
@@ -132,8 +132,8 @@ fn missing_things_are_named() {
 #[test]
 fn the_standard_library_and_the_sample() {
     prints("extern \"C\" {\n Int32 abs(Int32 value)\n Float cosine(Float x) = \"cos\"\n @blocking Int32 atoi(String text)\n}\nprint(\"{unsafe { abs(-5) }} {unsafe { cosine(0) }} {unsafe { atoi(\"42\") }}\")", "5 1.0 42");
-    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/10_c_interop_and_tests.invar");
-    let results = invar::test(&std::fs::read_to_string(sample).unwrap(), &mut Vec::new()).unwrap_or_else(|r| panic!("{:?}", r.errors));
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/10_c_interop_and_tests.sor");
+    let results = sorrel::test(&std::fs::read_to_string(sample).unwrap(), &mut Vec::new()).unwrap_or_else(|r| panic!("{:?}", r.errors));
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.failure.is_none()));
 }
@@ -304,8 +304,8 @@ fn data_and_functions_that_c_cannot_have() {
         rejects(&format!("data B(Int32 x)\nextern \"C\" {{\n {inside}\n}}"), expected);
     }
     // Text with a size of its own exists only in C.
-    assert!(!invar::parse("data A(String x[3])").1.is_empty());
-    assert!(!invar::parse("void f(ref Int32 x) { }").1.is_empty());
+    assert!(!sorrel::parse("data A(String x[3])").1.is_empty());
+    assert!(!sorrel::parse("void f(ref Int32 x) { }").1.is_empty());
 }
 
 /// The real thing: functions of Windows itself.

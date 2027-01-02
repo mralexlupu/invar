@@ -1,12 +1,12 @@
 //! Lengths of time, moments, and what waits for them.
 
-use invar::ui::NoWindows;
+use sorrel::ui::NoWindows;
 
 const WORK: &str = "data Bad(Int n)\ndata Worse(String why)\nInt load(Int n) fails Bad { if n == 3 { fail Bad(n) }\n return n }\nInt parse(Int n) fails Worse { if n == 20 { fail Worse(\"twenty\") }\n return n }\nvoid busy(Int n) { var i = 0\n while i < n * 1000 { i += 1 } }\n";
 
 fn run(source: &str) -> (String, Option<String>) {
     let mut out = Vec::new();
-    let result = invar::run(source, vec!["test".into()], &mut out, &mut NoWindows);
+    let result = sorrel::run(source, vec!["test".into()], &mut out, &mut NoWindows);
     let problem = result.unwrap_or_else(|r| panic!("{source}\n{:?} {:?}", r.errors, r.skipped));
     (String::from_utf8(out).unwrap(), problem.map(|p| p.message))
 }
@@ -84,7 +84,7 @@ fn mistakes_with_times_are_found() {
         ("print(\"{within(Duration.seconds(1), () => 1)}\")", "this can fail with `TimedOut`"),
         ("void f() fails TimedOut { print(\"{try within(Duration.seconds(1), () => try load(1))}\") }", "add `| Bad`"),
     ] {
-        let errors = invar::check(&format!("{WORK}{source}")).errors;
+        let errors = sorrel::check(&format!("{WORK}{source}")).errors;
         let found = errors.iter().any(|e| format!("{} {}", e.message, e.help.as_deref().unwrap_or_default()).contains(expected));
         assert!(found, "{source}\nexpected {expected}\nfound {errors:?}");
     }
@@ -92,7 +92,7 @@ fn mistakes_with_times_are_found() {
 
 #[test]
 fn times_are_saved() {
-    let path = std::env::temp_dir().join(format!("invar-times-{}.db", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sorrel-times-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = "entity Run(Duration took, Instant! at, Duration? rest)
         store Log {
@@ -116,7 +116,7 @@ fn tests_can_make_up_times() {
             P back = try json.decode(json.encode(p))
             assert back == p
         }";
-    let results = invar::test(source, &mut Vec::new()).unwrap_or_else(|r| panic!("{:?}", r.errors));
+    let results = sorrel::test(source, &mut Vec::new()).unwrap_or_else(|r| panic!("{:?}", r.errors));
     let failures: Vec<_> = results.iter().filter_map(|r| r.failure.as_ref().map(|d| (&r.name, &d.message, &d.help))).collect();
     assert!(results.len() == 2 && failures.is_empty(), "{failures:?}");
 }

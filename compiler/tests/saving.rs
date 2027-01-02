@@ -1,6 +1,6 @@
 //! Stores that are kept in files.
 
-use invar::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
+use sorrel::ui::{Ask, Event, Frontend, NoWindows, Node, Session};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 struct Temp(String);
 impl Temp {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("invar_{}_{name}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sorrel_{}_{name}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Temp(path.to_str().unwrap().replace('\\', "/"))
     }
@@ -29,9 +29,9 @@ fn run(source: &str, file: &Temp) -> (String, Option<String>) {
 fn run_with(source: &str, file: &Temp, frontend: &mut dyn Frontend) -> (String, Option<String>) {
     let source = source.replace("FILE", &file.0);
     let mut out = Vec::new();
-    match invar::run(&source, vec!["test".into()], &mut out, frontend) {
+    match sorrel::run(&source, vec!["test".into()], &mut out, frontend) {
         Ok(problem) => {
-            let text = |d: invar::diag::Diag| format!("{} | {}", d.message, d.help.unwrap_or_default()).replace(&file.0, "FILE");
+            let text = |d: sorrel::diag::Diag| format!("{} | {}", d.message, d.help.unwrap_or_default()).replace(&file.0, "FILE");
             (String::from_utf8(out).unwrap(), problem.map(text))
         }
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
@@ -48,7 +48,7 @@ fn fails(source: &str, file: &Temp, expected: &str) {
 }
 
 fn sample(name: &str) -> String {
-    std::fs::read_to_string(format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(format!("{}/../samples/{name}.sor", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
 // ---------------------------------------------------------------- What comes back
@@ -228,10 +228,24 @@ fn files_from_before_decimal_still_open() {
     let file = Temp::new("money");
     prints(source, &file, "12.5 3 [0.05] 7.1");
     let db = rusqlite::Connection::open(&file.0).unwrap();
-    assert_eq!(db.execute("UPDATE \"invar store\" SET value = replace(value, 'Decimal', 'Money') WHERE key = 'shape'", []), Ok(1));
+    assert_eq!(db.execute("UPDATE \"sorrel store\" SET value = replace(value, 'Decimal', 'Money') WHERE key = 'shape'", []), Ok(1));
     assert_eq!(db.execute("UPDATE Item SET cost = '12.50', extra = '3.00'", []), Ok(1));
     drop(db);
     prints(source, &file, "12.5 3 [0.05] 7.1");
+}
+
+#[test]
+fn files_from_before_the_language_was_renamed_still_open() {
+    let source = "entity Item(Int n)\nstore Shop {\n    table Item items\n    action fill() { items.add(Item(7)) }\n}\n\
+                  Shop! s = try Shop.open(\"FILE\")\nif s.items.is_empty() { try s.fill() }\n\
+                  for i in s.items { print(\"{i.n}\") }\nprint(\"{s.items.length}\")";
+    let file = Temp::new("renamed");
+    prints(source, &file, "7\n1");
+    let db = rusqlite::Connection::open(&file.0).unwrap();
+    db.execute_batch("ALTER TABLE \"sorrel store\" RENAME TO \"invar store\"; UPDATE Item SET n = 8").unwrap();
+    drop(db);
+    prints(source, &file, "8\n1");
+    prints(source, &file, "8\n1");
 }
 
 #[test]
@@ -302,7 +316,7 @@ fn a_killed_program_loses_only_the_end() {
     std::fs::write(&source.0, format!("{program}print(\"{{s.count}}\")\nwhile true {{ try s.more() }}").replace("FILE", &file.0)).unwrap();
     let mut before = 0;
     for round in 1..=4 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_invar")).args(["run", &source.0]).stdout(Stdio::null()).spawn().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sorrel")).args(["run", &source.0]).stdout(Stdio::null()).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(150 + 90 * round));
         child.kill().unwrap();
         child.wait().unwrap();

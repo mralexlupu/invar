@@ -1,10 +1,10 @@
 //! Removing from maps and sets, which leaves gaps inside them that nobody should see.
 
-use invar::ui::NoWindows;
+use sorrel::ui::NoWindows;
 
 fn run(source: &str) -> String {
     let mut out = Vec::new();
-    let problem = invar::run(source, vec!["test".into()], &mut out, &mut NoWindows).unwrap_or_else(|r| panic!("{source}\n{:?}", r.errors));
+    let problem = sorrel::run(source, vec!["test".into()], &mut out, &mut NoWindows).unwrap_or_else(|r| panic!("{source}\n{:?}", r.errors));
     assert!(problem.is_none(), "{source}\n{problem:?}");
     String::from_utf8(out).unwrap()
 }

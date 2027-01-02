@@ -1,6 +1,6 @@
 //! Every sample must parse, and must produce the tree a reader would expect.
 
-use invar::ast::*;
+use sorrel::ast::*;
 use std::{fs, path::PathBuf};
 
 fn sample_files() -> Vec<PathBuf> {
@@ -8,7 +8,7 @@ fn sample_files() -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|e| e == "invar"))
+        .filter(|path| path.extension().is_some_and(|e| e == "sor"))
         .collect();
     files.sort();
     assert!(files.len() >= 13, "samples are missing: found {}", files.len());
@@ -17,7 +17,7 @@ fn sample_files() -> Vec<PathBuf> {
 
 fn sample(prefix: &str) -> File {
     let path = sample_files().into_iter().find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix));
-    let (file, errors) = invar::parse(&fs::read_to_string(path.unwrap()).unwrap());
+    let (file, errors) = sorrel::parse(&fs::read_to_string(path.unwrap()).unwrap());
     assert_eq!(errors, []);
     file
 }
@@ -27,7 +27,7 @@ fn every_sample_parses() {
     let mut problems = String::new();
     for path in sample_files() {
         let source = fs::read_to_string(&path).unwrap();
-        let (file, errors) = invar::parse(&source);
+        let (file, errors) = sorrel::parse(&source);
         assert!(!file.items.is_empty(), "{} has no items", path.display());
         for error in errors {
             problems += &error.render(&path.display().to_string(), &source);
@@ -78,12 +78,12 @@ fn damaged_samples_do_not_crash() {
         let source = fs::read_to_string(&path).unwrap();
         let cuts: Vec<usize> = source.char_indices().map(|(i, _)| i).collect();
         for &cut in cuts.iter().step_by(7) {
-            invar::parse(&source[..cut]);
-            invar::parse(&source[cut..]);
+            sorrel::parse(&source[..cut]);
+            sorrel::parse(&source[cut..]);
         }
-        let (tokens, _) = invar::lexer::lex(&source);
+        let (tokens, _) = sorrel::lexer::lex(&source);
         for token in tokens.iter().step_by(3) {
-            invar::parse(&format!("{}{}", &source[..token.span.start], &source[token.span.end..]));
+            sorrel::parse(&format!("{}{}", &source[..token.span.start], &source[token.span.end..]));
         }
     }
 }

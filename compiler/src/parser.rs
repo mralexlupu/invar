@@ -57,7 +57,7 @@ fn is_constant_name(word: &str) -> bool {
     word.starts_with(char::is_uppercase) && !is_type_name(word)
 }
 
-/// The Invar name for a type spelled as in C#, Java or similar.
+/// The Sorrel name for a type spelled as in C#, Java or similar.
 fn known_type(word: &str) -> Option<&'static str> {
     Some(match word {
         "int" | "long" => "Int",

@@ -1,17 +1,17 @@
 //! Versions of a store: releasing them, and opening files that older ones saved.
 
-use invar::Sources;
-use invar::ui::NoWindows;
+use sorrel::Sources;
+use sorrel::ui::NoWindows;
 
 fn code(text: &str, versions: &str) -> Sources {
-    Sources::load("app.invar", text.into(), versions.into(), &mut |_| Err("no files".into()))
+    Sources::load("app.sor", text.into(), versions.into(), &mut |_| Err("no files".into()))
 }
 
 /// A file that is deleted at the end of the test.
 struct Temp(String);
 impl Temp {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("invar_up_{}_{name}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sorrel_up_{}_{name}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Temp(path.to_str().unwrap().replace('\\', "/"))
     }
@@ -25,18 +25,18 @@ impl Drop for Temp {
     }
 }
 
-fn describe(source: &str, d: invar::diag::Diag) -> String {
+fn describe(source: &str, d: sorrel::diag::Diag) -> String {
     format!("{}: {} | {}", d.position(source).0, d.message, d.help.unwrap_or_default())
 }
 
 fn errors(text: &str, versions: &str) -> Vec<String> {
-    let report = invar::check(code(text, versions));
+    let report = sorrel::check(code(text, versions));
     assert!(report.skipped.is_empty(), "skipped {:?} in\n{text}", report.skipped);
     report.errors.into_iter().map(|d| describe(text, d)).collect()
 }
 
 fn release(text: &str, versions: &str) -> String {
-    match invar::release(&code(text, versions)) {
+    match sorrel::release(&code(text, versions)) {
         Ok((versions, _)) => versions,
         Err(report) => panic!("not released: {:?}\n{text}\n{versions}", report.errors),
     }
@@ -46,7 +46,7 @@ fn release(text: &str, versions: &str) -> String {
 fn run(text: &str, versions: &str, file: &Temp) -> (String, Option<String>) {
     let text = text.replace("FILE", &file.0);
     let mut out = Vec::new();
-    match invar::run(code(&text, versions), vec!["test".into()], &mut out, &mut NoWindows) {
+    match sorrel::run(code(&text, versions), vec!["test".into()], &mut out, &mut NoWindows) {
         Ok(problem) => {
             let problem = problem.map(|d| describe(&text, d).replace(&file.0, "FILE"));
             (String::from_utf8(out).unwrap(), problem)
@@ -326,7 +326,7 @@ fn mistakes_in_versions_are_explained() {
     for (source, versions, expected) in [
         (base("String name, Int n", "", ""), &one, "version 1 of `S` was released with `A.e: E` | write `store S version 2`"),
         (base("String name, Int n, E e, Int m = 1", "", ""), &one, "`A.m: Int` is new since version 1 of `S` was released | write `store S version 2`"),
-        (step(same, ""), &String::new(), "version 1 of `S` was never released | run `invar release`"),
+        (step(same, ""), &String::new(), "version 1 of `S` was never released | run `sorrel release`"),
         (base(same, " version 3", ""), &one, "version 2 of `S` was never released"),
         (old.clone(), &release(&step(same, ""), &one), "version 2 of `S` is already released"),
         (step("String name, Int n", ""), &one, "the field `A.e` of version 1 is gone | add `drop A.e` or `rename A.e to ...` to `upgrade 2`"),
@@ -366,11 +366,11 @@ fn mistakes_in_versions_are_explained() {
 #[test]
 fn the_release_command_writes_the_file() {
     let source = Temp::new("command");
-    let path = source.0.replace(".db", ".invar");
-    let versions = path.replace(".invar", ".versions");
+    let path = source.0.replace(".db", ".sor");
+    let versions = path.replace(".sor", ".versions");
     std::fs::write(&path, FIRST).unwrap();
     let release = || {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_invar")).args(["release", &path]).output().unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sorrel")).args(["release", &path]).output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let (code, out) = release();

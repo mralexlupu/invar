@@ -1,6 +1,6 @@
 //! Small pieces of code: how they are read, and what is said when they are wrong.
 
-use invar::ast::*;
+use sorrel::ast::*;
 
 /// Writes an expression with every grouping shown.
 fn show(e: &Expr) -> String {
@@ -46,7 +46,7 @@ fn show(e: &Expr) -> String {
 }
 
 fn stmts(source: &str) -> Vec<StmtKind> {
-    let (file, errors) = invar::parse(source);
+    let (file, errors) = sorrel::parse(source);
     assert_eq!(errors, [], "in {source}");
     file.items
         .into_iter()
@@ -178,7 +178,7 @@ fn mistakes_are_explained() {
         ("a = \"\"\"\n b\\\n \"\"\"", 2, 3, "nothing follows", "backslash"),
         ("func f() fails Oops { }", 1, 10, "already infers", "`func`"),
     ] {
-        let (_, errors) = invar::parse(source);
+        let (_, errors) = sorrel::parse(source);
         assert_eq!(errors.len(), 1, "in {source}: {errors:?}");
         let error = &errors[0];
         assert!(error.message.contains(message), "in {source}: {}", error.message);
@@ -190,7 +190,7 @@ fn mistakes_are_explained() {
 #[test]
 fn one_run_reports_every_mistake() {
     let source = "func f() {\n  a = null\n  b = 1\n  c = !d\n}\ndata line(Int x)\nfunc g() { }\n";
-    let (file, errors) = invar::parse(source);
+    let (file, errors) = sorrel::parse(source);
     let lines: Vec<_> = errors.iter().map(|e| e.position(source).0).collect();
     assert_eq!(lines, [2, 4, 6]);
     assert_eq!(file.items.len(), 2, "the functions around the mistakes are still read");
@@ -198,7 +198,7 @@ fn one_run_reports_every_mistake() {
 
 #[test]
 fn an_unclosed_block_is_reported_once() {
-    let (_, errors) = invar::parse("func f() {\n if a {\n  if b {\n");
+    let (_, errors) = sorrel::parse("func f() {\n if a {\n  if b {\n");
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("never closed"));
 }
@@ -207,7 +207,7 @@ fn an_unclosed_block_is_reported_once() {
 fn very_deep_code_is_an_error_not_a_crash() {
     for (open, close) in [("(", ")"), ("[", "]"), ("not ", ""), ("-", ""), ("try ", ""), ("if a { ", "}")] {
         let source = format!("{}a{}", open.repeat(50_000), close.repeat(50_000));
-        let (_, errors) = invar::parse(&source);
+        let (_, errors) = sorrel::parse(&source);
         assert!(errors.iter().any(|e| e.message.contains("too deeply")), "for {open}");
     }
 }
@@ -215,7 +215,7 @@ fn very_deep_code_is_an_error_not_a_crash() {
 #[test]
 fn an_error_points_at_the_code() {
     let source = "a = 1\nb = !c\n";
-    let (_, errors) = invar::parse(source);
-    let expected = "error: `!` is not an operator\n --> x.invar:2:5\n  |\n2 | b = !c\n  |     ^\n  = help: write `not`\n";
-    assert_eq!(errors[0].render("x.invar", source), expected);
+    let (_, errors) = sorrel::parse(source);
+    let expected = "error: `!` is not an operator\n --> x.sor:2:5\n  |\n2 | b = !c\n  |     ^\n  = help: write `not`\n";
+    assert_eq!(errors[0].render("x.sor", source), expected);
 }

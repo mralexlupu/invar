@@ -1,9 +1,9 @@
 //! What the type checker accepts, rejects and says.
 
 fn errors(source: &str) -> Vec<String> {
-    let report = invar::check(source);
+    let report = sorrel::check(source);
     assert!(report.skipped.is_empty(), "skipped {:?} in\n{source}", report.skipped);
-    let describe = |d: invar::diag::Diag| format!("{}: {} | {}", d.position(source).0, d.message, d.help.unwrap_or_default());
+    let describe = |d: sorrel::diag::Diag| format!("{}: {} | {}", d.position(source).0, d.message, d.help.unwrap_or_default());
     report.errors.into_iter().map(describe).collect()
 }
 
@@ -28,7 +28,7 @@ fn rejects(cases: &[(&str, &str)]) {
 #[test]
 fn fully_supported_samples_are_correct() {
     for name in ["01_hello", "02_word_count", "03_shapes", "04_config", "05_traits", "06_parallel_hash", "07_counter_app", "08_todo_app", "09_file_search_app", "11_notes_app", "12_invoicing_app", "10_c_interop_and_tests", "13_staff"] {
-        let path = format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../samples/{name}.sor", env!("CARGO_MANIFEST_DIR"));
         accepts(&[&std::fs::read_to_string(path).unwrap()]);
     }
 }
@@ -116,7 +116,7 @@ fn no_sample_uses_what_is_not_supported() {
         if path.is_dir() {
             continue;
         }
-        let report = invar::check(&std::fs::read_to_string(&path).unwrap());
+        let report = sorrel::check(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(report.errors, [], "in {}", path.display());
         assert!(report.skipped.is_empty(), "{} in {}", report.skipped.join(", "), path.display());
     }
@@ -671,7 +671,7 @@ fn nested_with_and_memo() {
     ] {
         rejects(&[(&format!("{start}{bad}"), expected)]);
     }
-    let (_, errors) = invar::parse("memo(most: 0) Int f(Int x) => x");
+    let (_, errors) = sorrel::parse("memo(most: 0) Int f(Int x) => x");
     assert!(errors[0].message.contains("at least 1"), "{errors:?}");
 }
 
@@ -834,7 +834,7 @@ fn constants_that_cannot_be_computed() {
     ]);
     accepts(&["const Int AA = f()\npub pure Int f() => 1"]);
     // Each of a circle is reported.
-    let found = invar::check("const Int AA = BB\nconst Int BB = AA");
+    let found = sorrel::check("const Int AA = BB\nconst Int BB = AA");
     assert!(found.errors.len() == 2 && found.errors.iter().all(|d| d.message.contains("needs its own value")), "{:?}", found.errors);
 }
 
@@ -1088,11 +1088,11 @@ fn damaged_code_does_not_crash_the_checker() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap();
-        let (tokens, _) = invar::lexer::lex(&source);
+        let (tokens, _) = sorrel::lexer::lex(&source);
         for pair in tokens.windows(2).step_by(2) {
             // Leave a word out, or write it twice.
-            invar::check(&format!("{}{}", &source[..pair[0].span.start], &source[pair[0].span.end..]));
-            invar::check(&format!("{}{}", &source[..pair[0].span.end], &source[pair[0].span.start..]));
+            sorrel::check(&format!("{}{}", &source[..pair[0].span.start], &source[pair[0].span.end..]));
+            sorrel::check(&format!("{}{}", &source[..pair[0].span.end], &source[pair[0].span.start..]));
         }
     }
 }
@@ -1102,7 +1102,7 @@ fn damaged_code_does_not_crash_the_checker() {
 /// The invoicing sample without its window must be checked completely.
 #[test]
 fn the_invoicing_model_is_fully_checked() {
-    let source = std::fs::read_to_string(format!("{}/../samples/12_invoicing_app.invar", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let source = std::fs::read_to_string(format!("{}/../samples/12_invoicing_app.sor", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mark = |name: &str| source.find(name).map(|i| source[..i].rfind("// ---").unwrap()).unwrap();
     let (window, tests) = (mark(" Window\n"), mark(" Tests\n"));
     let model = format!("{}{}", &source[..window], &source[tests..]);

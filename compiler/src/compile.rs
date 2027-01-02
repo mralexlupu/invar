@@ -127,7 +127,7 @@ fn target() -> Result<OwnedTargetIsa, String> {
         flags.set(name, value).map_err(|e| e.to_string())?;
     }
     let host = target_lexicon::Triple::host();
-    let builder = cranelift_codegen::isa::lookup(host.clone()).map_err(|_| format!("Invar cannot make programs for {host} yet"))?;
+    let builder = cranelift_codegen::isa::lookup(host.clone()).map_err(|_| format!("Sorrel cannot make programs for {host} yet"))?;
     builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
 }
 

@@ -1,6 +1,6 @@
-# Invar: draft specification 0.3
+# Sorrel: draft specification 0.3
 
-Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
+Sorrel is named after the herb with sharp-tasting leaves. Source files end in `.sor`.
 The name is a working name until a trademark check is done. So far a parser, most of the type checker and a compiler to machine code exist.
 
 **Purpose:** describe your business, and get a safe desktop app.
@@ -37,7 +37,7 @@ pub {
   functions. Other files contain only declarations.
 - `const Int LIMIT = 10` declares a module-level constant, visible to the whole file. There are no global variables.
 - Standard modules (`fs`, `json`, `ui`, `env`, `hash`) and widgets need no import. `import notes.storage`
-  brings in your own module, from `notes/storage.invar` in the folder of the entry file. Imports come first in a file.
+  brings in your own module, from `notes/storage.sor` in the folder of the entry file. Imports come first in a file.
 - An import makes every `pub` and `pub ext` item of the module usable by its name, or with the module in front: `load()` or
   `storage.load()`. A file's own names win over imported ones. If two modules have the same name, using it needs the
   module in front. A name imported by a module is not passed on to those who import it.
@@ -47,7 +47,7 @@ pub {
 - Where these rules say `pub`, they also mean `pub ext`, unless they name both.
 - `extend` applies to the whole program, whichever file it is in. A type cannot get two members with the same name.
   Members that the library gives a type count too.
-- `invar test app.invar` also runs the tests of the modules. Stores in one program have different names, and so do the
+- `sorrel test app.sor` also runs the tests of the modules. Stores in one program have different names, and so do the
   types that one store saves.
 - Types and enum variants start with a capital and contain a lowercase letter, or are a single capital: `Invoice`, `T`.
   Module constants are all capitals. Every other name starts with a lowercase letter. The compiler enforces this,
@@ -101,8 +101,8 @@ assert PRIMES.contains(997)
 - An `assert` outside any function that uses only constants is checked while compiling. In the entry file, an `assert` can also
   use variables, and then it runs in its turn like the other statements. In other files it cannot.
 - `embed("icon.png")` gives the `Bytes` of a file and `embed_text("help.txt")` its text, which must be UTF-8. Both work only in a
-  `const`. The path is written out, starts at the folder of the entry file and cannot leave it. `invar build` puts the file in
-  the executable.
+  `const`. The path is written out, starts at the folder of the entry file and cannot leave it. `sorrel build` puts the
+  file in the executable.
 
 ## 3. Types
 - `Bool`, `String`, `Char`, `Int` (64-bit), `Float` (64-bit), and sized numbers such as `Int32`, `UInt8`.
@@ -466,7 +466,7 @@ entity Invoice(Customer! customer) {
 - `Blob` holds a large file that stays on disk. Reading one suspends and can fail.
 
 ### Upgrading
-- A store has a version, which is 1 if none is written. `invar release app.invar` records the shape of its saved data and
+- A store has a version, which is 1 if none is written. `sorrel release app.sor` records the shape of its saved data and
   its rules in `app.versions`, which is committed with the source. Run it for every version that reaches users.
 - A released version never changes: the next change to the model needs `version N + 1`. Until that is released, it can
   change freely. The compiler compares each version with the one before:
@@ -913,16 +913,16 @@ pub Int32? count_items(String json) {
 - `= "cJSON_Parse"` gives the name in C, if it differs. Without `from`, a function is in C's standard library.
 - `from "sqlite3"` finds `sqlite3.dll`, `libsqlite3.so` or `libsqlite3.dylib`: first next to the program, then where the
   system keeps its libraries, but never in the folder that the program happens to be started from. A name that already
-  has such an ending is used as it is. `invar build` does not copy libraries.
+  has such an ending is used as it is. `sorrel build` does not copy libraries.
 - A library is loaded when one of its functions is first called, so one program can declare libraries of several systems.
   If the library or the function is missing, the program panics.
 
-| Invar | C |
+| Sorrel | C |
 |---|---|
 | `Int8` to `Int64`, `UInt8` to `UInt64` | The integer of that size. `int` is `Int32`, so `Int` is refused |
 | `Float`, `Bool` | `double`, `bool` |
 | `String` | `const char*` in UTF-8, or 16-bit units with `@utf16`. An argument is valid only during the call. A result is copied, and never freed |
-| `Pointer` | Any address, such as a handle. Invar can only compare it and give it back |
+| `Pointer` | Any address, such as a handle. Sorrel can only compare it and give it back |
 | `String?`, `Pointer?` | The same, where NULL is `none`. A NULL without the `?` is a panic |
 | A `distinct` type of one of these | The same. It keeps different handles apart |
 
@@ -994,13 +994,13 @@ until it is approved. This covers memory safety only: a package without `unsafe`
 A single file outside a package needs no declaration.
 
 ## 12. Shipping
-- `invar build app.invar` checks the program and makes one executable, `app` or `app.exe`, for the system it runs on.
+- `sorrel build app.sor` checks the program and makes one executable, `app` or `app.exe`, for the system it runs on.
   `-o` chooses another name. It replaces only a file that it made before.
-- The executable needs neither Invar nor the source files. It contains the program as machine code and
-  Invar's runtime, but not the source. Names of types, fields and functions are in it, because messages and saved files
+- The executable needs neither Sorrel nor the source files. It contains the program as machine code and
+  Sorrel's runtime, but not the source. Names of types, fields and functions are in it, because messages and saved files
   use them.
-- There is no interpreter. `invar run` and `invar test` compile the program too, and run that code at once. They make the
-  same code as `invar build`.
+- There is no interpreter. `sorrel run` and `sorrel test` compile the program too, and run that code at once. They make
+  the same code as `sorrel build`.
 - It also contains the steps between the versions in `app.versions`, so it upgrades the files of its users.
 - All its arguments belong to the program. If the program fails, it names the file and line, but shows neither
   the code there nor the folders of whoever built it.
@@ -1163,27 +1163,27 @@ sqlite = ["unsafe", "files"]
 [windows]
 sign = "signtool sign /fd SHA256 /a {file}"
 ```
-- `invar.toml` describes a project. A program without packages does not need one.
-- A package is a Git repository, and its version is a tag. `invar.lock` records the exact contents, and a build stops if they
-  differ. There is no central registry for now.
+- `sorrel.toml` describes a project. A program without packages does not need one.
+- A package is a Git repository, and its version is a tag. `sorrel.lock` records the exact contents, and a build stops
+  if they differ. There is no central registry for now.
 - A version in `[packages]` is the lowest one that is accepted. If several packages need the same one, the build takes the
   highest of those versions. If their first numbers differ, as in 1.4.0 and 2.3.0, it stops and names the packages.
 - A program can import and use only the `pub ext` items of a package. The others can change without breaking anyone.
 - A package lists what it uses, as in `uses = ["network"]`: `files`, `network`, `programs` or `unsafe`. The compiler checks the
   list. With `unsafe` it cannot, so that approval covers everything.
 - The app approves each package by name, also indirect ones. An update that uses more stops the build until it is approved.
-- `invar build` runs the `sign` command on the finished file. Only the app's own `invar.toml` can set one.
+- `sorrel build` runs the `sign` command on the finished file. Only the app's own `sorrel.toml` can set one.
 
 ### Documentation
-- `///` above a declaration documents it, in Markdown. Editors show it, and `invar doc` makes pages of all `pub` items. For a package
-  it shows only those that are `pub ext`.
-- Code between ` ``` ` lines runs with `invar test`, so an example that stops working is noticed.
+- `///` above a declaration documents it, in Markdown. Editors show it, and `sorrel doc` makes pages of all `pub` items. For
+  a package it shows only those that are `pub ext`.
+- Code between ` ``` ` lines runs with `sorrel test`, so an example that stops working is noticed.
 
 ### Finding bugs
 - `log.info`, `log.warning` and `log.error` write to a file in the user's data folder, which is kept to a limited size. A
   panic is logged too. Logging is output, so pure functions and actions cannot do it.
 - `debug(x)` prints the place, the expression and its value, and gives the value back. It works in pure code and actions.
-  `invar build` refuses a program that contains it.
+  `sorrel build` refuses a program that contains it.
 - A panic lists the calls that led to it.
 
 ### Order of work on the new generics and tasks

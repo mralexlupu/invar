@@ -1,7 +1,7 @@
 //! What windows show, and what happens when someone uses them.
 
-use invar::diag::Diag;
-use invar::ui::{Ask, Event, Frontend, News, NoWindows, Node, Session};
+use sorrel::diag::Diag;
+use sorrel::ui::{Ask, Event, Frontend, News, NoWindows, Node, Session};
 use std::time::Duration;
 
 /// Someone who uses the window by following a script.
@@ -89,7 +89,7 @@ impl<F: FnMut(&mut User)> Frontend for Script<F> {
 fn run(source: &str, frontend: &mut dyn Frontend) -> (String, Option<String>) {
     let mut out = Vec::new();
     let describe = |d: Diag| format!("{}: {}", d.position(source).0, d.message);
-    match invar::run(source, vec!["test".into()], &mut out, frontend) {
+    match sorrel::run(source, vec!["test".into()], &mut out, frontend) {
         Ok(problem) => (String::from_utf8(out).unwrap(), problem.map(describe)),
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
     }
@@ -104,7 +104,7 @@ fn with(source: &str, script: impl FnMut(&mut User)) -> String {
 }
 
 fn sample(name: &str) -> String {
-    std::fs::read_to_string(format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(format!("{}/../samples/{name}.sor", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
 // ---------------------------------------------------------------- Samples
@@ -122,7 +122,7 @@ fn counter() {
 
 #[test]
 fn todo_list() {
-    let path = std::env::temp_dir().join(format!("invar_{}_todos.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sorrel_{}_todos.json", std::process::id()));
     let path = path.to_str().unwrap().replace('\\', "/");
     with(&sample("08_todo_app").replace("todos.json", &path), |user| {
         let draft = user.session.screen.root.children[0].id;
@@ -205,7 +205,7 @@ fn invoicing_app() {
 
 #[test]
 fn exporting_an_invoice_asks_where() {
-    let path = std::env::temp_dir().join(format!("invar_{}_invoice.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sorrel_{}_invoice.txt", std::process::id()));
     let path = path.to_str().unwrap().to_string();
     with(&invoicing(), |user| {
         user.type_in("Customer name", "Acme");
@@ -568,7 +568,7 @@ fn views_without_end_are_a_crash() {
 
 #[test]
 fn file_search() {
-    let folder = std::env::temp_dir().join(format!("invar_{}_search", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("sorrel_{}_search", std::process::id()));
     std::fs::create_dir_all(folder.join("inside")).unwrap();
     std::fs::write(folder.join("a.txt"), "one\ntwo\none more").unwrap();
     std::fs::write(folder.join("inside/b.txt"), "none\n").unwrap();

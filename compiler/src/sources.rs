@@ -21,7 +21,7 @@ pub struct Module {
 impl Module {
     /// How messages of a built program call it. Whoever gets that should not see the folders of whoever built it.
     pub(crate) fn shown_name(&self, is_first: bool) -> String {
-        if is_first { self.path.rsplit(['/', '\\']).next().unwrap_or_default().into() } else { format!("{}.invar", self.name.replace('.', "/")) }
+        if is_first { self.path.rsplit(['/', '\\']).next().unwrap_or_default().into() } else { format!("{}.sor", self.name.replace('.', "/")) }
     }
 }
 
@@ -37,14 +37,14 @@ pub struct Sources {
     pub files: std::collections::BTreeMap<String, Result<std::sync::Arc<[u8]>, String>>,
 }
 
-/// Gives the text of a file such as `notes/storage.invar`, or says why it cannot be read.
+/// Gives the text of a file such as `notes/storage.sor`, or says why it cannot be read.
 pub type Reader<'r> = &'r mut dyn FnMut(&str) -> Result<String, String>;
 
 impl Sources {
     /// Reads a program. `path` is the entry file, and `read` finds the modules, starting from its folder.
     pub fn load(path: &str, text: String, versions: String, read: Reader) -> Sources {
         let entry = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let entry = entry.strip_suffix(".invar").unwrap_or(entry).to_string();
+        let entry = entry.strip_suffix(".sor").unwrap_or(entry).to_string();
         let folder = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
         let mut sources = Sources { modules: Vec::new(), versions, folder: folder.into(), errors: Vec::new(), files: Default::default() };
         sources.add(entry.clone(), path.into(), text);
@@ -84,7 +84,7 @@ impl Sources {
                 let place = match known {
                     Some(place) => place,
                     None => {
-                        let file = format!("{}.invar", name.replace('.', "/"));
+                        let file = format!("{}.sor", name.replace('.', "/"));
                         match read(&file) {
                             Ok(text) => sources.add(name, format!("{folder}{file}"), text),
                             Err(problem) => {

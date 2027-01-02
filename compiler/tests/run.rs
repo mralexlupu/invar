@@ -1,7 +1,7 @@
 //! What programs do when they run.
 
-use invar::diag::Diag;
-use invar::ui::NoWindows;
+use sorrel::diag::Diag;
+use sorrel::ui::NoWindows;
 
 fn describe(source: &str, d: &Diag) -> String {
     format!("{}: {} | {}", d.position(source).0, d.message, d.help.clone().unwrap_or_default())
@@ -10,7 +10,7 @@ fn describe(source: &str, d: &Diag) -> String {
 fn run_with(source: &str, args: &[&str]) -> (String, Option<String>) {
     let mut out = Vec::new();
     let args = args.iter().map(|a| a.to_string()).collect();
-    match invar::run(source, args, &mut out, &mut NoWindows) {
+    match sorrel::run(source, args, &mut out, &mut NoWindows) {
         Ok(problem) => (String::from_utf8(out).unwrap(), problem.map(|d| describe(source, &d))),
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
     }
@@ -42,7 +42,7 @@ fn stops(cases: &[(&str, &str)]) {
 
 /// Runs a file's tests. Each result is `ok`, or what went wrong.
 fn tests(source: &str) -> Vec<String> {
-    match invar::test(source, &mut Vec::new()) {
+    match sorrel::test(source, &mut Vec::new()) {
         Ok(results) => {
             results.into_iter().map(|r| r.failure.map_or("ok".into(), |d| describe(source, &d))).collect()
         }
@@ -51,14 +51,14 @@ fn tests(source: &str) -> Vec<String> {
 }
 
 fn sample(name: &str) -> String {
-    std::fs::read_to_string(format!("{}/../samples/{name}.invar", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(format!("{}/../samples/{name}.sor", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
 /// A file that is deleted at the end of the test.
 struct TempFile(String);
 impl TempFile {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("invar_{}_{name}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sorrel_{}_{name}", std::process::id()));
         TempFile(path.to_str().unwrap().replace('\\', "/"))
     }
 }
@@ -99,10 +99,10 @@ fn tests_in_the_samples_pass() {
 
 #[test]
 fn unsupported_programs_are_refused_before_they_start() {
-    let report = invar::run("void go(fs.Thing x) { _ = x }", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
+    let report = sorrel::run("void go(fs.Thing x) { _ = x }", vec![], &mut Vec::new(), &mut NoWindows).err().unwrap();
     assert!(report.errors.is_empty() && !report.skipped.is_empty());
     let mut out = Vec::new();
-    assert!(invar::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
+    assert!(sorrel::run("print(\"a\")\nInt x = \"b\"\nprint(\"{x}\")", vec![], &mut out, &mut NoWindows).is_err());
     assert!(out.is_empty());
 }
 

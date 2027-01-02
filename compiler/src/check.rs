@@ -250,7 +250,7 @@ pub(crate) fn check(sources: &Sources) -> (Report, Program<'_>) {
 fn prelude() -> &'static File {
     static PRELUDE: OnceLock<File> = OnceLock::new();
     PRELUDE.get_or_init(|| {
-        let (file, errors) = crate::parse(include_str!("prelude.invar"));
+        let (file, errors) = crate::parse(include_str!("prelude.sor"));
         assert!(errors.is_empty(), "the prelude is broken: {errors:?}");
         file
     })

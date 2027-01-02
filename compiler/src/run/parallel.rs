@@ -87,7 +87,7 @@ impl<'a, 'o> Machine<'a, 'o> {
 
     pub(super) fn spawn(&mut self, scope: &Arc<Scope<'a>>, function: &Value<'a>, at: Span, span: Span) -> Eval<'a> {
         let Some(work) = Parcel::pack(function) else {
-            return crash(at, "this uses a value that belongs to one task; this is a bug in Invar");
+            return crash(at, "this uses a value that belongs to one task; this is a bug in Sorrel");
         };
         match self.start_work(scope, span, move |machine| machine.call_value(&work.unpack(), Vec::new(), span)) {
             Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: Watched::default() }))),
@@ -110,7 +110,7 @@ impl<'a, 'o> Machine<'a, 'o> {
             machine.limit_stack(MAX_TASK_STACK);
             machine.quiet = quiet;
             let result = work(&mut machine);
-            let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Invar")));
+            let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Sorrel")));
             let outcome = match result {
                 Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
                 Err(Stop::Fail(error) | Stop::Leave(error, _)) => Parcel::pack(&error).map_or_else(lost, |e| Outcome::Failed(e, span)),
@@ -139,7 +139,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Outcome::Failed(error, _) => Err(Stop::Fail(error.unpack())),
                 Outcome::Kept(_) => match started.kept.borrow().clone() {
                     Some(result) => result.map_err(Stop::Fail),
-                    None => crash(span, "this task lost its result; this is a bug in Invar"),
+                    None => crash(span, "this task lost its result; this is a bug in Sorrel"),
                 },
                 Outcome::Cancelled => {
                     // Maybe a time limit ended both this code and the task.

@@ -72,7 +72,7 @@ pub(crate) fn crash<'a, T>(span: Span, message: impl Into<String>) -> Eval<'a, T
 
 /// For what the checker and the code generator have ruled out.
 pub(crate) fn unsupported<'a, T>(span: Span, what: &str) -> Eval<'a, T> {
-    crash(span, format!("{what} cannot run; this is a bug in Invar"))
+    crash(span, format!("{what} cannot run; this is a bug in Sorrel"))
 }
 
 enum Constant<'a> {
@@ -537,7 +537,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         let function = &self.program.traits[function as usize];
         match function.all.iter().find(|(ty, _)| value.has_type(ty)) {
             Some((_, id)) => Ok(*id),
-            None => crash(span, format!("this value has no `{}`; this is a bug in Invar", function.name)),
+            None => crash(span, format!("this value has no `{}`; this is a bug in Sorrel", function.name)),
         }
     }
 
@@ -854,7 +854,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     pub fn header_default(&mut self, id: usize, variant: Option<usize>, field: usize) -> Eval<'a> {
         match self.program.defaults.get(&(id, variant)).and_then(|all| all[field]) {
             Some(code) => self.run_code(code),
-            None => crash(Span::default(), "a default is missing; this is a bug in Invar"),
+            None => crash(Span::default(), "a default is missing; this is a bug in Sorrel"),
         }
     }
 

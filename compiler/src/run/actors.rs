@@ -24,7 +24,7 @@ impl<'a> Machine<'a, '_> {
         if !(1..=1_000_000).contains(&waiting) {
             return crash(waiting_span, format!("`waiting` is from 1 to 1000000, and this is {waiting}"));
         }
-        let Some(make) = Parcel::pack(make) else { return crash(span, "this uses a value that belongs to one task; this is a bug in Invar") };
+        let Some(make) = Parcel::pack(make) else { return crash(span, "this uses a value that belongs to one task; this is a bug in Sorrel") };
         let (calls, inbox) = channel(self.hub.clone(), waiting as usize);
         match self.start_work(scope, span, move |machine| machine.act(&make, &inbox, span)) {
             Some(task) => Ok(Value::Actor(Arc::new(ActorEnd { calls, task }))),
@@ -50,7 +50,7 @@ impl<'a> Machine<'a, '_> {
             if let Value::Sender(reply) = &call[1] {
                 let mut answer = Parcel::pack(&Value::Tuple(parts(vec![Value::Bool(ok), result])));
                 if answer.is_none() {
-                    return crash(span, "this result belongs to one task; this is a bug in Invar");
+                    return crash(span, "this result belongs to one task; this is a bug in Sorrel");
                 }
                 // There is always room for the only answer.
                 _ = self.hub.look(|| reply.send(&mut answer));
@@ -68,7 +68,7 @@ impl<'a> Machine<'a, '_> {
         let (reply, answer) = channel(self.hub.clone(), 1);
         let mut call = Parcel::pack(&Value::Tuple(parts(vec![work, if wants_answer { Value::Sender(reply) } else { Value::None }])));
         if call.is_none() {
-            return crash(span, "this uses a value that belongs to one task; this is a bug in Invar");
+            return crash(span, "this uses a value that belongs to one task; this is a bug in Sorrel");
         }
         let sent = if is_own {
             // Nobody else takes calls from it, so waiting for room would never end.
@@ -147,7 +147,7 @@ impl<'a> Machine<'a, '_> {
                 Outcome::Crashed(diag) => Err(Stop::Crash(diag.clone())),
                 Outcome::Cancelled | Outcome::Kept(_) => Err(Stop::Cancel),
             },
-            Ok(None) => crash(span, "this uses a value that belongs to one task; this is a bug in Invar"),
+            Ok(None) => crash(span, "this uses a value that belongs to one task; this is a bug in Sorrel"),
             Err(halt) => self.halted(halt, span),
         }
     }

@@ -1,13 +1,13 @@
 //! Versions of a store, and the steps from one to the next.
 //!
-//! A released version is described by plain lines, which `invar release` keeps in a file next to the source.
+//! A released version is described by plain lines, which `sorrel release` keeps in a file next to the source.
 //! Each step is planned by comparing two such descriptions. The types of older versions are made from them too,
 //! so that code in a step can use a type that the source no longer has.
 
 use super::*;
 
 const VERSIONS_START: &str =
-    "# The released versions of each store. `invar release` adds to this file.\n# Commit it with the source, and do not edit it.\n";
+    "# The released versions of each store. `sorrel release` adds to this file.\n# Commit it with the source, and do not edit it.\n";
 
 /// The versions of a store, for the program that runs.
 pub(crate) struct Upgrades<'a> {
@@ -750,7 +750,7 @@ impl<'a> Checker<'a> {
             return self.error_help(span, format!("version {released} of `{store}` is already released"), help);
         }
         if number > released + 1 {
-            let help = format!("run `invar release` with the code of version {}, or go back to that version", released + 1);
+            let help = format!("run `sorrel release` with the code of version {}, or go back to that version", released + 1);
             return self.error_help(span, format!("version {} of `{store}` was never released", number - 1), help);
         }
         if number == released

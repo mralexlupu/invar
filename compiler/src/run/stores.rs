@@ -172,7 +172,7 @@ impl<'a> Machine<'a, '_> {
                 // `compare` has made sure that this one can be left out.
                 None if details.header.get(i).is_none_or(|p| p.has_default) => self.field_default(entity.ty, i)?,
                 None if field.ty.is_optional() => Value::None,
-                None => return crash(span, "a value is missing; this is a bug in Invar"),
+                None => return crash(span, "a value is missing; this is a bug in Sorrel"),
             });
         }
         Ok(Ok(fields))
@@ -187,7 +187,7 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// The outer result is for code that runs on the way: a default value is Invar code.
+    /// The outer result is for code that runs on the way: a default value is Sorrel code.
     pub fn read_json(&mut self, json: &Json, ty: &Ty, links: Option<&Links<'a>>) -> Eval<'a, Result<Value<'a>, String>> {
         let program = self.program;
         let mut stopped: Option<Stop<'a>> = None;
@@ -267,7 +267,7 @@ impl<'a> Machine<'a, '_> {
             let problem = store.saver.problem();
             let is_new = problem != store.reported;
             store.reported.clone_from(&problem);
-            let text = |p| format!("cannot save {}: {p}. Invar keeps trying.", store.path);
+            let text = |p| format!("cannot save {}: {p}. Sorrel keeps trying.", store.path);
             problem.filter(|_| is_new).map(text)
         })
     }

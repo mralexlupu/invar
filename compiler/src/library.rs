@@ -26,7 +26,7 @@ impl<'a> Machine<'a, '_> {
         }
         let mut args = args.into_iter();
         let (first, second) = (args.next().unwrap_or(Value::Void), args.next().unwrap_or(Value::Void));
-        let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Invar"));
+        let missing = |name: &str| crash(span, format!("`{name}` is not in the library; this is a bug in Sorrel"));
         match (group, this) {
             ("Iterate", this) => self.sequence_method(&this, name, first, second, span),
             (_, this @ (Value::List(_) | Value::Set(_) | Value::Map(_) | Value::Range(_) | Value::Ordered(..))) if name == "iterate" => {

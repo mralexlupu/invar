@@ -1,4 +1,4 @@
-//! The Invar compiler. It checks source code and turns it into machine code, which it can run or put in a file.
+//! The Sorrel compiler. It checks source code and turns it into machine code, which it can run or put in a file.
 
 // Values use `Arc` so that threads can share them, but one that holds an entity stays on its thread. `value::Plain` checks it.
 #![allow(clippy::arc_with_non_send_sync)]
@@ -48,7 +48,7 @@ fn with_stack<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: impl FnOnce()
         let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, work);
         let thread = thread.expect("cannot start a thread");
         meanwhile();
-        thread.join().expect("the compiler crashed; this is a bug in Invar")
+        thread.join().expect("the compiler crashed; this is a bug in Sorrel")
     })
 }
 

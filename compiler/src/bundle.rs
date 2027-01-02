@@ -1,15 +1,15 @@
-//! `invar build`: a copy of this program, which has the runtime in it, with the machine code of an Invar program at its
+//! `sorrel build`: a copy of this program, which has the runtime in it, with the machine code of a Sorrel program at its
 //! end. On start it finds that and runs it. So building needs no other tools, such as a linker.
 //!
 //! The end of the file is: the compiled program, their length, their checksum, and a mark. Signing a Windows program adds
 //! more after it, so the mark is searched for and not expected at the very end.
 
-use invar::Compiled;
+use sorrel::Compiled;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-const MARK: &[u8; 16] = b"\x00invar program\x01\n";
+const MARK: &[u8; 17] = b"\x00sorrel program\x01\n";
 /// Length, checksum and mark.
 const TRAILER: usize = 8 + 8 + MARK.len();
 /// How much a signature can add. Real ones are far smaller.
@@ -103,10 +103,10 @@ pub fn build(program: &Compiled, output: &Path) -> Result<(), String> {
     if output.exists() {
         let made = File::open(output).and_then(|mut f| find(&mut f)).map_err(|e| format!("cannot read {shown}: {e}"))?;
         if made.is_none() {
-            return Err(format!("{shown} exists and was not made by `invar build`; remove it, or choose another name with `-o`"));
+            return Err(format!("{shown} exists and was not made by `sorrel build`; remove it, or choose another name with `-o`"));
         }
     }
-    let this = std::env::current_exe().map_err(|e| format!("cannot find invar itself: {e}"))?;
+    let this = std::env::current_exe().map_err(|e| format!("cannot find sorrel itself: {e}"))?;
     let mut bytes = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
     prepare(&mut bytes, program.has_window());
     bytes.extend(pack(program));
@@ -132,12 +132,12 @@ pub fn build(program: &Compiled, output: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use invar::Sources;
+    use sorrel::Sources;
 
     fn compiled() -> Compiled {
-        let mut read = |path: &str| if path == "a/b.invar" { Ok("// a remark\npub Int f() => 41 // ș".to_string()) } else { Err("no".into()) };
-        let sources = Sources::load("/home/someone/app.invar", "import a.b\nprint(\"{f() + 1}\")\nprint(\"{1 / (f() - 41)}\")".into(), String::new(), &mut read);
-        match invar::compile(&sources) {
+        let mut read = |path: &str| if path == "a/b.sor" { Ok("// a remark\npub Int f() => 41 // ș".to_string()) } else { Err("no".into()) };
+        let sources = Sources::load("/home/someone/app.sor", "import a.b\nprint(\"{f() + 1}\")\nprint(\"{1 / (f() - 41)}\")".into(), String::new(), &mut read);
+        match sorrel::compile(&sources) {
             Ok(program) => program,
             Err(report) => panic!("{:?}", report.errors),
         }
@@ -146,7 +146,7 @@ mod tests {
     fn found(bytes: &[u8]) -> Option<Vec<u8>> {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("invar_bundle_{}_{count}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sorrel_bundle_{}_{count}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let packed = find(&mut File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -176,9 +176,9 @@ mod tests {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret}");
         }
         let (program, mut out) = (Compiled::from_bytes(&bytes, "".into()).unwrap(), Vec::new());
-        let problem = program.run(vec!["app".into()], &mut out, &mut invar::ui::NoWindows).unwrap();
+        let problem = program.run(vec!["app".into()], &mut out, &mut sorrel::ui::NoWindows).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "42\n");
-        assert_eq!(program.render(&problem), "error: this divides by zero\n --> app.invar:3:9\n");
+        assert_eq!(program.render(&problem), "error: this divides by zero\n --> app.sor:3:9\n");
         assert!(Compiled::from_bytes(&bytes[..bytes.len() / 2], "".into()).is_err());
     }
 
@@ -186,9 +186,9 @@ mod tests {
     fn deep_constants_need_little_stack() {
         let source = "data Link(Link? next, Int n)\nconst Link CHAIN = chain(none, 0)\nLink chain(Link? next, Int n) => if n == 490 { Link(next, n) } else { chain(Link(next, n), n + 1) }\nprint(\"{CHAIN.next?.n}\")";
         let run = move || {
-            let Ok(program) = invar::compile(&Sources::from(source)) else { panic!("it has mistakes") };
+            let Ok(program) = sorrel::compile(&Sources::from(source)) else { panic!("it has mistakes") };
             let (read, mut out) = (Compiled::from_bytes(&program.to_bytes(), "".into()).unwrap(), Vec::new());
-            assert!(read.run(vec!["app".into()], &mut out, &mut invar::ui::NoWindows).is_none());
+            assert!(read.run(vec!["app".into()], &mut out, &mut sorrel::ui::NoWindows).is_none());
             assert_eq!(out, b"489\n");
         };
         // Less than the first thread of a program has on Windows, which is 1 MB.

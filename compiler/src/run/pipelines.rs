@@ -177,7 +177,7 @@ impl<'a> Machine<'a, '_> {
                 })?;
                 return Ok(Value::Void);
             }
-            _ => return crash(span, format!("`{name}` is not in the library; this is a bug in Invar")),
+            _ => return crash(span, format!("`{name}` is not in the library; this is a bug in Sorrel")),
         };
         let mut steps = pipeline.steps.clone();
         steps.push(step);
@@ -228,7 +228,7 @@ impl<'a> Machine<'a, '_> {
                 }
                 total
             }
-            _ => return crash(span, format!("`{name}` is not in the library; this is a bug in Invar")),
+            _ => return crash(span, format!("`{name}` is not in the library; this is a bug in Sorrel")),
         })
     }
 
@@ -277,7 +277,7 @@ impl<'a> Machine<'a, '_> {
 
     /// Starts all stages. Even if that fails, `end_pipeline` has to follow.
     pub(super) fn begin_pipeline(&mut self, pipeline: &Pipeline<'a>, is_ordered: bool, chunk: usize, span: Span) -> Eval<'a, (Running<'a>, Eval<'a, ()>)> {
-        let lost = "this uses a value that belongs to one task; this is a bug in Invar";
+        let lost = "this uses a value that belongs to one task; this is a bug in Sorrel";
         let mut most = usize::MAX;
         let mut feed = Arc::new(match &pipeline.source {
             Value::List(items) => {
@@ -318,7 +318,7 @@ impl<'a> Machine<'a, '_> {
                     };
                     let (from, to) = (feed.clone(), to.clone());
                     if self.start_work(&scope, span, move |machine| machine.work(kind, &function, &from, &to, span)).is_none() {
-                        return crash(span, "this pipeline has ended; this is a bug in Invar");
+                        return crash(span, "this pipeline has ended; this is a bug in Sorrel");
                     }
                 }
                 feed = to;
@@ -422,7 +422,7 @@ impl<'a> Machine<'a, '_> {
 
     fn put(&mut self, belt: &Belt<'a>, number: u64, results: VecDeque<Value<'a>>, span: Span) -> Eval<'a, ()> {
         let Some(mut results) = results.iter().map(Parcel::pack).collect::<Option<VecDeque<_>>>() else {
-            return crash(span, "this result belongs to one task; this is a bug in Invar");
+            return crash(span, "this result belongs to one task; this is a bug in Sorrel");
         };
         match self.wait(Wait::Tasks, |_| belt.put(number, &mut results)) {
             Ok(()) => Ok(()),

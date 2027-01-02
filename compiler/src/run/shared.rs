@@ -81,7 +81,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const LOST: &str = "this uses a value that belongs to one task; this is a bug in Invar";
+const LOST: &str = "this uses a value that belongs to one task; this is a bug in Sorrel";
 
 impl<'a> Machine<'a, '_> {
     pub fn make_limit(&mut self, most: i64, span: Span) -> Eval<'a> {

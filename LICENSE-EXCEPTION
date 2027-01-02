@@ -1,15 +1,15 @@
-Invar Runtime Exception, version 1.0
+Sorrel Runtime Exception, version 1.0
 
 This is an additional permission under section 7 of the GNU General Public
-License, version 3 ("GPLv3"). It applies to Invar, in addition to the terms of
+License, version 3 ("GPLv3"). It applies to Sorrel, in addition to the terms of
 GPLv3 or any later version.
 
-"Runtime Material" means any part of Invar, in source or compiled form, that
-the Invar compiler includes in, or links with, the programs it compiles in its
+"Runtime Material" means any part of Sorrel, in source or compiled form, that
+the Sorrel compiler includes in, or links with, the programs it compiles in its
 normal operation. Examples are the runtime, the standard library, the user
 interface toolkit and code templates used by the compiler.
 
-"Compiled Program" means the output of compiling source code with the Invar
+"Compiled Program" means the output of compiling source code with the Sorrel
 compiler, or with a modified version of it, including any Runtime Material
 that the output contains or is linked with.
 
@@ -19,8 +19,8 @@ code it was compiled from, to be covered by GPLv3. You need not provide the
 source code of the Runtime Material when you convey it only as part of a
 Compiled Program.
 
-This permission does not cover the Invar compiler itself or a work based on
-it, even when that work is compiled with Invar. It also does not cover Runtime
+This permission does not cover the Sorrel compiler itself or a work based on
+it, even when that work is compiled with Sorrel. It also does not cover Runtime
 Material conveyed separately from a Compiled Program. Those remain under
 GPLv3.
 

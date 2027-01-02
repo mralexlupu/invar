@@ -39,7 +39,7 @@ impl<F: FnMut(&mut Robot)> Frontend for Lab<F> {
 }
 
 fn with(source: &str, script: impl FnMut(&mut Robot)) {
-    match invar::run(source, vec!["test".into()], &mut Vec::new(), &mut Lab(script)) {
+    match sorrel::run(source, vec!["test".into()], &mut Vec::new(), &mut Lab(script)) {
         Ok(problem) => assert_eq!(problem, None),
         Err(report) => panic!("did not run: {:?} {:?}\n{source}", report.errors, report.skipped),
     }
@@ -700,7 +700,7 @@ fn a_busy_program_does_not_hold_up_the_window() {
         robot.node("1/ab/true");
         assert_eq!(robot.node("Name").text, "ab");
     };
-    match invar::run(source, vec!["test".into()], &mut Gate(gate), &mut Lab(script)) {
+    match sorrel::run(source, vec!["test".into()], &mut Gate(gate), &mut Lab(script)) {
         Ok(problem) => assert_eq!(problem, None),
         Err(report) => panic!("did not run: {:?} {:?}", report.errors, report.skipped),
     }

@@ -1,6 +1,6 @@
 //! A compiled program: its machine code, and what the runtime has to know about its types.
 //!
-//! Nothing here refers to the source, so `invar build` can write it to a file. Code is named by its place in `offsets`.
+//! Nothing here refers to the source, so `sorrel build` can write it to a file. Code is named by its place in `offsets`.
 //! Everything has an order, so that the same program always gives the same file.
 
 use crate::ast::Function;
