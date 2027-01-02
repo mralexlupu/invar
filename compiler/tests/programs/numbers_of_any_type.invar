@@ -1,0 +1,19 @@
+T total<T: Number>(T[] items) {
+    T sum = 0
+    for x in items { sum += x }
+    return sum
+}
+T poly<T: Number>(T x) => x * x + 2 * x - 1
+T twice<T: Number>(T x) { var! f = (T y) => y * 2
+    return f(x) }
+Decimal[] ds = [1.5, 2.25]
+Int8[] bs = [100, 27]
+print("{total([1, 2, 3])} {total([1.5, 2.5])} {total(ds)} {total(bs)}")
+Decimal! d = 1.5
+Int32! s = 7
+print("{poly(3)} {poly(1.5)} {poly(d)} {poly(s)}")
+print("{twice(4)} {twice(1.25)} {twice(d)}")
+U pick<T, U>(T[] xs, U start, (U, T) => U f) { var at = start
+    for x in xs { at = f(at, x) }
+    return at }
+print(pick([1, 2, 3], "", (t, n) => "{t}<{n}>"))

@@ -17,19 +17,20 @@ entity Book(String title) {
 ```
 
 **Status:** early design. The specification is a draft, and Invar is a working name. The parser reads all the samples.
-The type checker says so when a file uses something that it does not support yet. An interpreter
-runs programs, their windows and their tests, with the same exceptions. Tasks and channels work, and a window is
+The type checker says so when a file uses something that it does not support yet. The compiler
+turns programs, their windows and their tests into machine code, with the same exceptions. Tasks and channels work, and a window is
 drawn on a thread of its own, so it responds while its code waits or computes, and can be used without a mouse. Text can be written with input methods, but no one has tried a real one yet, and
 screen readers are still to come. The
-interpreter saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
-and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains the interpreter and
-the source. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
+runtime saves stores to disk and upgrades files of older versions, and calls C functions that take numbers, text
+and handles. `invar build` makes one executable from a program, on Linux and Windows; it contains machine code and the
+runtime, but not the source. Tests run on Linux and Windows for every push, but no window has been opened on Windows yet. Memory in
 circles of references is freed in small steps.
 
 - [SPEC.md](SPEC.md): the language
 - [samples/](samples): example programs, including an [invoicing app](samples/12_invoicing_app.invar) and a
   [program of several files](samples/14_library)
-- [compiler/](compiler): the compiler, written in Rust
+- [compiler/](compiler): the compiler and the runtime, written in Rust. [Cranelift](https://cranelift.dev) makes the
+  machine code, so no C compiler or linker is needed
 - [archive/](archive): earlier drafts
 
 To build and test the compiler, install [Rust](https://rustup.rs), then:

@@ -1,0 +1,28 @@
+entity Account(String owner) {
+    Int balance
+    Int[] history
+    rule "never below zero": balance >= 0
+    action put(Int n) when n > 0 { balance += n
+        history += [n] }
+    action take(Int n) { balance -= n
+        history += [-n] }
+    action move(Int n, Account to) { try take(n)
+        to.put(n) catch _e { balance += 1 } }
+    Int count => history.length
+}
+store Bank { table Account accounts
+    action open(String name) { _ = accounts.add(Account(name)) }
+}
+Bank! bank = Bank.in_memory()
+try bank.open("ann")
+try bank.open("bob")
+Account! a = bank.accounts[0]
+Account! b = bank.accounts[1]
+try a.put(10)
+a.take(50) catch e { print("{e}") }
+print("{a.balance} {a.history} {a.count}")
+a.put(0) catch e { print("{e}") }
+try a.move(4, b)
+print("{a.balance} {b.balance} {a.history} {b.history}")
+try a.move(0, b)
+print("{a.balance} {b.balance} {a.history} {b.history}")

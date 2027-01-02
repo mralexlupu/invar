@@ -1,16 +1,15 @@
 //! What tasks that run at the same time share: scopes, results and channels.
 //!
-//! A parallel task has a thread and an interpreter of its own, and can have more tasks inside it that take turns. Values that cross from one to another are shared if
+//! A parallel task has a thread and a machine of its own, and can have more tasks inside it that take turns. Values that cross from one to another are shared if
 //! nothing in them can change, and copied if they hold closures. So nothing that can change is ever shared. Everything here is guarded by one lock, the hub's. A task waits until something changes
 //! and then looks again whether it can go on.
 
 use crate::diag::{Diag, Span};
-use crate::ast::{Body, Name};
-use crate::check::Captures;
-use crate::value::{Env, Func, Kinds, Plain, Slot, Table, Value, parts};
+use crate::image::CodeId;
+use crate::value::{Func, Kinds, Plain, Slot, Table, Value, parts};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -38,28 +37,27 @@ pub(crate) enum Parcel<'a> {
 /// The code of a closure, which tasks share, and copies of what it uses.
 #[derive(Clone)]
 pub(crate) struct PackedClosure<'a> {
-    params: &'a [Name],
-    body: &'a Body,
-    used: &'a Captures,
-    vars: Vec<(&'a str, Parcel<'a>)>,
-    this: Option<Parcel<'a>>,
-    kinds: Kinds<'a>,
+    code: CodeId,
+    /// Whether each is a variable that can change.
+    held: Vec<(bool, Parcel<'a>)>,
+    kinds: Kinds,
 }
 
 impl<'a> PackedClosure<'a> {
-    pub fn pack(params: &'a [Name], body: &'a Body, used: &'a Captures, env: &Env<'a>) -> Option<Self> {
-        let pack = |name: &'a String| {
-            let (_, slot) = env.vars.iter().rev().find(|(n, _)| n == name)?;
-            Some((name.as_str(), Parcel::pack(&slot.borrow())?))
+    pub fn pack(code: CodeId, held: &[Value<'a>], kinds: Kinds) -> Option<Self> {
+        let pack = |value: &Value<'a>| match value {
+            Value::Cell(slot) => Some((true, Parcel::pack(&slot.borrow())?)),
+            value => Some((false, Parcel::pack(value)?)),
         };
-        let this = if used.this { Some(Parcel::pack(env.this.as_ref()?)?) } else { None };
-        Some(PackedClosure { params, body, used, vars: used.names.iter().map(pack).collect::<Option<_>>()?, this, kinds: env.kinds.clone() })
+        Some(PackedClosure { code, held: held.iter().map(pack).collect::<Option<_>>()?, kinds })
     }
 
     pub fn unpack(&self) -> Value<'a> {
-        let vars = self.vars.iter().map(|(name, parcel)| (*name, Slot::new(parcel.unpack().into()))).collect();
-        let env = Env { vars, this: self.this.as_ref().map(Parcel::unpack), kinds: self.kinds.clone() };
-        Value::Func(Rc::new(Func::Closure { params: self.params, body: self.body, used: Some(self.used), env }))
+        let unpack = |(is_cell, parcel): &(bool, Parcel<'a>)| {
+            let value = parcel.unpack();
+            if *is_cell { Value::Cell(Slot::new(value.into())) } else { value }
+        };
+        Value::Func(Rc::new(Func::Closure { code: self.code, held: self.held.iter().map(unpack).collect(), kinds: self.kinds }))
     }
 }
 
@@ -80,7 +78,7 @@ impl<'a> Parcel<'a> {
             Value::Enum(id, variant, items) => Parcel::Enum(*id, *variant, all(items)?),
             Value::Distinct(id, inner) => Parcel::Distinct(*id, Box::new(Parcel::pack(inner)?)),
             Value::Func(func) => match &**func {
-                Func::Closure { params, body, used: Some(used), env } => Parcel::Closure(Box::new(PackedClosure::pack(params, body, used, env)?)),
+                Func::Closure { code, held, kinds } => Parcel::Closure(Box::new(PackedClosure::pack(*code, held, *kinds)?)),
                 Func::Declared(id, None) => Parcel::Function(*id),
                 Func::Joined(a, b) => Parcel::Joined(true, Box::new((Parcel::pack(a)?, Parcel::pack(b)?))),
                 Func::Partial(a, b) => Parcel::Joined(false, Box::new((Parcel::pack(a)?, Parcel::pack(b)?))),
@@ -119,6 +117,9 @@ impl<'a> Parcel<'a> {
     }
 }
 
+/// How often anything was cancelled or got a time limit. While it is 0, no code has to ask whether it should stop.
+pub(crate) static STOPS: AtomicU64 = AtomicU64::new(0);
+
 /// Says whether some work should stop. It also stops when the work around it does.
 pub(crate) struct Token {
     cancelled: AtomicBool,
@@ -132,6 +133,7 @@ impl Token {
         Arc::new(Token { cancelled: AtomicBool::new(false), until: None, outer })
     }
     pub fn until(outer: Arc<Token>, until: Instant) -> Arc<Token> {
+        STOPS.fetch_add(1, Ordering::Release);
         Arc::new(Token { cancelled: AtomicBool::new(false), until: Some(until), outer: Some(outer) })
     }
     /// The first moment at which this stops by itself.
@@ -142,6 +144,11 @@ impl Token {
     /// Whether this belongs to work that `other` stands for, or to something inside it.
     pub fn is_inside(&self, other: &Token) -> bool {
         std::ptr::eq(self, other) || self.outer.as_ref().is_some_and(|t| t.is_inside(other))
+    }
+    /// Makes it stop.
+    fn stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        STOPS.fetch_add(1, Ordering::Release);
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.until.is_some_and(|until| Instant::now() >= until) || self.outer.as_ref().is_some_and(|t| t.is_cancelled())
@@ -412,7 +419,7 @@ impl<'a> Scope<'a> {
         let job: Box<dyn FnOnce() + Send + 'w> = Box::new(move || {
             let run = std::panic::AssertUnwindSafe(|| if own.token.is_cancelled() { drop(work); Outcome::Cancelled } else { work(&own.token) });
             let outcome = std::panic::catch_unwind(run).unwrap_or_else(|_| {
-                Outcome::Crashed(Box::new(Diag::new(Span::default(), "the interpreter crashed; this is a bug in Invar")))
+                Outcome::Crashed(Box::new(Diag::new(Span::default(), "the runtime crashed; this is a bug in Invar")))
             });
             // From here on, nothing of `work` is left.
             own.finish(outcome);
@@ -433,7 +440,7 @@ impl<'a> Scope<'a> {
     }
 
     pub fn cancel(&self) {
-        self.hub.update(|| self.token.cancelled.store(true, Ordering::Release));
+        self.hub.update(|| self.token.stop());
     }
 
     /// Adds a task that runs on the scope's own thread, or gives `None` if the scope has ended.
@@ -464,11 +471,11 @@ impl<'a> Scope<'a> {
     pub fn give_up(&self) {
         self.hub.update(|| {
             locked(&self.inner).trouble.get_or_insert_with(|| Arc::new(Outcome::Crashed(Box::new(Diag::new(Span::default(), STUCK)))));
-            self.token.cancelled.store(true, Ordering::Release);
+            self.token.stop();
         });
     }
 
-    /// For when the interpreter itself crashed: holds this thread until no other uses what it is about to drop.
+    /// For when the runtime itself crashed: holds this thread until no other uses what it is about to drop.
     pub fn wait_for_threads(&self) {
         loop {
             let seen = self.hub.changes();
@@ -499,7 +506,7 @@ impl<'a> Task<'a> {
             };
             if matters {
                 _old = inner.trouble.replace(outcome.clone());
-                self.scope.token.cancelled.store(true, Ordering::Release);
+                self.scope.token.stop();
             }
             *(if self.is_local { &mut inner.local } else { &mut inner.open }) -= 1;
             *locked(&self.outcome) = Some(outcome);
@@ -514,7 +521,7 @@ impl<'a> Task<'a> {
     }
 
     pub fn cancel(&self) {
-        self.scope.hub.update(|| self.token.cancelled.store(true, Ordering::Release));
+        self.scope.hub.update(|| self.token.stop());
     }
 
     /// How it ended, if it has.

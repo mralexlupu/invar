@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 /// A whole number divided by a power of ten. It has no zeros at the end of its decimals, so equal numbers look the same.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Decimal {
     digits: i128,
     decimals: u32,

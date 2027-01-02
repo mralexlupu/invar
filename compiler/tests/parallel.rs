@@ -526,7 +526,7 @@ fn started_tasks_fail_crash_and_end_like_others() {
     // The failure cancels the code that waits for the task too.
     prints(&format!("{FAILING}func f() {{ scope s {{\n var! t = s.start(() => try broken(\"x\"))\n print(\"{{t.join() catch 5}}\")\n }} }}\nf() catch _e {{ print(\"then\") }}"), "then");
     stops("Int[] few\nscope s { s.start(() => few[2]) }", "there is no element 2");
-    prints("Int f() {\n var! (_s, r) = channel<Int>(capacity: 1)\n scope s {\n s.start(() => { defer print(\"clean\")\n _ = r.receive() })\n _ = s.spawn(() => 1).join()\n return 3 }\n}\nprint(\"{f()}\")", "clean\n3");
+    prints("Int f() {\n var! (_s, r) = channel<Int>(capacity: 1)\n scope s {\n s.start(() => { defer print(\"clean\")\n _ = r.receive() })\n wait(Duration.millis(1))\n return 3 }\n}\nprint(\"{f()}\")", "clean\n3");
     stops("var! (_s, r) = channel<Int>(capacity: 1)\nscope s { s.start(() => { _ = r.receive() })\n s.start(() => { _ = r.receive() }) }", "every task is waiting for another one");
     stops("void deep(Int n) { _ = n\n more(n + 1) }\nvoid more(Int n) { deep(n) }\nscope s { s.start(() => more(0)) }", "too deeply");
 }

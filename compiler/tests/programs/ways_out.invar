@@ -1,0 +1,32 @@
+data Oops(String why)
+Int f(Int n) fails Oops {
+    defer print("outer {n}")
+    for i in [1, 2, 3, 4] {
+        defer print("end of {i}")
+        if i == n { continue }
+        if i == n + 1 {
+            defer print("inner defer {i}")
+            if n == 2 { return i * 10 }
+            if n == 3 { fail Oops("at {i}") }
+            break
+        }
+        print("body {i}")
+    }
+    return 0 - n
+}
+for n in 0..=5 {
+    Int! r = f(n) catch e { print("caught {e.why}")
+        -100 }
+    print("= {r}")
+}
+String g(Bool early) {
+    var text = "start"
+    defer { text = "{text}!"
+        print("defer sees {text}") }
+    text = "{text} middle"
+    if early { return text }
+    text = "{text} end"
+    return text
+}
+print(g(true))
+print(g(false))

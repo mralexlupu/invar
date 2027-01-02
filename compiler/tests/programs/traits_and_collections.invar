@@ -1,0 +1,36 @@
+trait Named { String name()
+    String greet(String word = "hi") => "{word} {name()}" }
+data Dog(Int age) : Named { String name() => "dog{age}" }
+data Cat(Int age) : Named { String name() => "cat"
+    String greet(String word) => "no {word}" }
+String both(Named a, Named b) => "{a.greet()} {b.greet("yo")}"
+print(both(Dog(3), Cat(4)))
+data V(Int x, Int y) : Ord, Add, Subtract { V add(V o) => V(x + o.x, y + o.y)
+    V subtract(V o) => V(x - o.x, y - o.y)
+    Int size => x * x + y * y
+    Order compare(V o) => compare_sizes(size, o.size) }
+pure Order compare_sizes(Int a, Int b) => compare(a, b)
+V at = V(1, 2)
+at += V(10, 20)
+at = at - V(1, 1)
+print("{at} {at > V(1, 1)} {[V(3, 3), V(1, 1), V(2, 0)].sort()} {max(V(1, 1), V(0, 9))}")
+extend Int { Int squared => self * self
+    Int plus(Int n = squared) => self + n }
+print("{4.squared} {4.plus()} {4.plus(1)}")
+SortedMap<V, String> sm = [V(3, 3): "c", V(1, 1): "a"]
+sm[V(2, 0)] = "b"
+print("{sm} {sm[V(1, 1)]}")
+Buffer<Int>! buf = Buffer([1, 2, 3])
+buf[1] += 40
+buf.add(7)
+buf.swap(0, 3)
+print("{buf.freeze()} {buf.length}")
+Grid<Int> g = Grid(2, 2, 0)
+g = g.set(1, 1, 5)
+print("{g} {g.get(1, 1)} {g.get(9, 9)}")
+Deque<Int> q = [1, 2]
+q = q.add_first(0).add_last(3).without_first()
+print("{q}")
+const Int LIMIT = 3
+const Int[] PRIMES = [2, 3, 5, 7].filter(n => n > LIMIT)
+print("{PRIMES} {LIMIT * 2}")

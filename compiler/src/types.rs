@@ -1,7 +1,9 @@
 //! What a type is once names have been looked up.
 
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+
 /// The name of a kind of value that tasks share, which is also its group in the library.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SharedKind {
     Limit,
     Broadcast,
@@ -21,11 +23,11 @@ impl SharedKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Ty {
     Int,
     /// `Int32`, `UInt8` and so on.
-    Sized(&'static str),
+    Sized(#[serde(deserialize_with = "sized_name")] SizedName),
     Float,
     Bool,
     Str,
@@ -101,6 +103,15 @@ pub const SIZED: &[(&str, i128, i128)] = &[
     ("UInt32", 0, u32::MAX as i128),
     ("UInt64", 0, u64::MAX as i128),
 ];
+
+/// One of the names in `SIZED`. Serde would take a plain reference for text that it can borrow.
+type SizedName = &'static str;
+
+/// Finds the one copy of the name that the compiler has.
+fn sized_name<'de, D: Deserializer<'de>>(from: D) -> Result<&'static str, D::Error> {
+    let name = String::deserialize(from)?;
+    SIZED.iter().find(|(n, ..)| *n == name).map(|(n, ..)| *n).ok_or_else(|| D::Error::custom("an unknown number type"))
+}
 
 impl Ty {
     pub fn optional(self) -> Ty {

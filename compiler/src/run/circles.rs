@@ -161,13 +161,14 @@ impl<'a> Node<'a> {
             Value::Entry(entry) => Node::Entry(entry.clone()),
             Value::Distinct(_, inner) => Node::Distinct(inner.clone()),
             Value::Task(started) => Node::Task(started.clone()),
+            Value::Cell(slot) => Node::Slot(slot.clone()),
             // Listed in full, so that a new kind of value is not forgotten here.
             Value::Void | Value::None | Value::Bool(_) | Value::Int(_) | Value::Sized(..) | Value::Float(_) | Value::Decimal(_) => return None,
             Value::Range(_) | Value::Date(_) | Value::Duration(_) | Value::Instant(_) | Value::Str(_) | Value::Bytes(_) | Value::Char(_) | Value::Id(..) | Value::Pointer(_) => return None,
             // It holds only what could go to a parallel task, and none of that leads back to an object of this one.
             Value::Pipeline(_) => return None,
             // Threads share only copies, so these never lead back to an object of this one.
-            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) | Value::File(_) => return None,
+            Value::Scope(_) | Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) | Value::File(_) | Value::Place(_) => return None,
         })
     }
 
@@ -225,13 +226,9 @@ impl<'a> Node<'a> {
                 entity.tables.peek()?.iter().for_each(|t| look(&Value::List(t.clone())));
             }
             Node::Func(func) => match &**func {
-                Func::Closure { env, .. } => {
-                    env.this.iter().for_each(&mut look);
-                    seen += env.vars.len();
-                    env.vars.iter().for_each(|(_, slot)| found(Node::Slot(slot.clone())));
-                }
+                Func::Closure { held, .. } => held.iter().for_each(look),
                 Func::Declared(_, this) => this.iter().for_each(look),
-                Func::Library(_, _, this, _) => look(this),
+                Func::Library(_, this, _) => look(this),
                 Func::Joined(a, b) | Func::Partial(a, b) => [a, b].into_iter().for_each(look),
             },
             Node::Slot(slot) => look(&*slot.peek()?),
@@ -963,8 +960,8 @@ impl<'a> Machine<'a, '_> {
         self.pay_for_new();
     }
 
-    pub(super) fn closure(&mut self, params: &'a [Name], body: &'a Body, used: Option<&'a Captures>, env: Env<'a>) -> Value<'a> {
-        let func = Rc::new(Func::Closure { params, body, used, env });
+    pub(super) fn closure(&mut self, code: CodeId, held: Vec<Value<'a>>, kinds: Kinds) -> Value<'a> {
+        let func = Rc::new(Func::Closure { code, held, kinds });
         self.circles.closures.push(&func);
         self.pay_for_new();
         Value::Func(func)
@@ -1012,6 +1009,7 @@ impl<'a> Machine<'a, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::Sources;
     use crate::ui::NoWindows;
 
     /// Searches all the time, and the program goes on after every bit of work.
@@ -1036,16 +1034,16 @@ mod tests {
     fn left_at(pace: Pace, source: &str) -> (String, usize, usize) {
         let sources = Sources::from(source);
         let mut out = Vec::new();
-        let result = crate::start(&sources, vec!["test".into()], &mut out, &mut NoWindows, |sources, machine| {
+        let result = crate::compile(&sources).map(|program| program.start(vec!["test".into()], &mut out, &mut NoWindows, |machine| {
             machine.circles = Circles::with(pace);
-            let problem = machine.entry(&sources.modules[0].file).err();
+            let problem = machine.entry().err();
             let problem = problem.and_then(|stop| crate::testing::problem(machine, stop, "the program"));
             let before = machine.alive();
             machine.finish_search();
             machine.circles.phase = Phase::Gather { kind: Kind::Entities, piece: 0 };
             machine.finish_search();
             (problem, before, machine.alive())
-        });
+        }));
         let (problem, before, after) = result.unwrap_or_else(|r| panic!("did not run: {:?} {:?}\n{source}", r.errors, r.skipped));
         assert_eq!(problem, None, "{source}");
         (String::from_utf8(out).unwrap(), before, after)
@@ -1117,7 +1115,7 @@ mod tests {
 
     /// Links change all the time between the steps of a search. Objects also move from where it has not looked yet to
     /// where it has, so that it takes them for garbage. Whatever can be reached must keep its fields, or reading them
-    /// crashes the interpreter.
+    /// crashes the program.
     #[test]
     fn changes_during_a_search_free_nothing_in_use() {
         change_during_a_search(256, false);
@@ -1266,8 +1264,8 @@ mod tests {
     fn steps_are_small() {
         let source = format!("{TEAM}Team[] teams\nvar i = 0\nwhile i < 20000 {{\n    i += 1\n    teams += [make(\"a\")]\n}}\nprint(\"{{teams.length}}\")\nteams = []");
         let sources = Sources::from(source.as_str());
-        let result = crate::start(&sources, vec!["test".into()], &mut Vec::new(), &mut NoWindows, |sources, machine| {
-            assert!(machine.entry(&sources.modules[0].file).is_ok());
+        let result = crate::compile(&sources).map(|program| program.start(vec!["test".into()], &mut Vec::new(), &mut NoWindows, |machine| {
+            assert!(machine.entry().is_ok());
             machine.finish_search();
             machine.circles.phase = Phase::Gather { kind: Kind::Entities, piece: 0 };
             let (mut total, mut most) = (0, 0);
@@ -1277,7 +1275,7 @@ mod tests {
                 most = most.max(work);
             }
             (machine.alive(), total, most)
-        });
+        }));
         let (alive, total, most) = result.unwrap_or_else(|r| panic!("did not run: {:?} {:?}", r.errors, r.skipped));
         assert_eq!(alive, 0);
         assert!(total > 100_000 && most <= SPOTS, "{total} in all, and {most} at once");

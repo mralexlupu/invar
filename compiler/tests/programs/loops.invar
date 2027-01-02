@@ -1,0 +1,29 @@
+var n = 0
+for i in 0..<5 { for j in 0..=i { if j == 3 { break }
+        if (i + j) % 2 == 0 { continue }
+        n += i * 10 + j } }
+print("{n}")
+for i in 5..<5 { print("never {i}") }
+for i in 6..=5 { print("never {i}") }
+for i in (Int.max - 1)..=Int.max { print("{i}") }
+for i in Int.min..<(Int.min + 2) { print("{i}") }
+var k = 10
+while k > 0 { k -= 3
+    if k < 3 { break } }
+print("{k}")
+Int[] work = [1, 2, 3]
+while var! last = work.last { print("{last}")
+    work = work.take(work.length - 1) }
+String[] words = ["x", "yy"]
+for w in words { words += ["{w}{w}"] }
+print("{words}")
+for (i, w) in words.enumerate() { print("{i}{w}") }
+for e in ["a": 1, "b": 2].entries() { print("{e.key}{e.value}") }
+Int collatz(Int start) { var at = start
+    var steps = 0
+    while at != 1 { at = if at % 2 == 0 { at / 2 } else { at * 3 + 1 }
+        steps += 1 }
+    return steps }
+print("{[27, 97, 871].map(collatz)}")
+Int gcd(Int a, Int b) => if b == 0 { a } else { gcd(b, a % b) }
+print("{gcd(1071, 462)} {-7 / 2} {-7 % 3} {7 % -3}")

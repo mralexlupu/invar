@@ -54,6 +54,17 @@ fn a_built_program_runs_alone() {
 }
 
 #[test]
+fn building_twice_gives_the_same_file() {
+    let folder = Folder::new("twice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/12_invoicing_app.invar"), folder.0.join("app.invar")).unwrap();
+    for name in ["one", "two"] {
+        assert_eq!(folder.invar(&["build", "app.invar", "-o", name]).0, Some(0));
+    }
+    let read = |name: &str| std::fs::read(folder.0.join(name)).unwrap();
+    assert!(read("one") == read("two"));
+}
+
+#[test]
 fn a_built_program_keeps_its_stores_and_their_versions() {
     let folder = Folder::new("stores");
     let source = |fields: &str, version: &str, rest: &str| {
@@ -129,7 +140,7 @@ fn a_built_program_finds_the_library_next_to_it() {
     assert_eq!(start(&built, &[], &elsewhere), (Some(0), "3\n".into(), String::new()));
 }
 
-/// The interpreter works on one thread only, so this has to end the program before it does harm.
+/// The runtime works on one thread only, so this has to end the program before it does harm.
 #[test]
 fn a_callback_from_another_thread_ends_the_program() {
     let folder = Folder::new("elsewhere");

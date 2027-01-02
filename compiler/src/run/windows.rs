@@ -1,7 +1,7 @@
 //! Runs views and handles what the user does in a window.
 
 use super::*;
-use crate::check::{Wants, WidgetInfo, find_widget};
+use crate::check::widget_at;
 use super::turns::Wait;
 use crate::tasks::{Outcome, Task};
 use crate::ui::{Ask, Event, Kind, Link, Message, Node, Reply, Screen};
@@ -55,7 +55,21 @@ pub(super) struct Window<'a> {
     enters: HashMap<u64, (Value<'a>, Span)>,
     drafts: HashMap<u64, Draft<'a>>,
     /// Where the names of each `for var` around the current widget come from.
-    pub(super) bound: Vec<(&'a str, Place<'a>)>,
+    bound: Vec<(&'a str, Place<'a>)>,
+    /// The widgets that are being made, each inside the one before, and what is inside them so far. The first level is
+    /// the window itself.
+    making: Vec<Making<'a>>,
+    levels: Vec<Level>,
+    /// What to go back to after each view that is used in another one.
+    calls: Vec<(u64, Vec<(&'a str, Place<'a>)>)>,
+}
+
+/// A widget that is being made.
+struct Making<'a> {
+    node: Node,
+    key: Option<Value<'a>>,
+    wire: Option<Wire<'a>>,
+    enter: Option<(Value<'a>, Span)>,
 }
 
 impl Window<'_> {
@@ -75,6 +89,9 @@ impl Window<'_> {
             enters: HashMap::new(),
             drafts: HashMap::new(),
             bound: Vec::new(),
+            making: Vec::new(),
+            levels: Vec::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -114,15 +131,14 @@ struct Level {
     parent: u64,
     /// The view calls that led here.
     calls: u64,
-    depth: usize,
     nodes: Vec<Node>,
     /// How often each place in the source, or each key, has made a widget here.
     seen: HashMap<u64, u64>,
 }
 
 impl Level {
-    fn new(parent: u64, depth: usize) -> Self {
-        Level { parent, calls: 0, depth, nodes: Vec::new(), seen: HashMap::new() }
+    fn new(parent: u64) -> Self {
+        Level { parent, calls: 0, nodes: Vec::new(), seen: HashMap::new() }
     }
     fn id(&mut self, span: Span, key: Option<&Value>) -> u64 {
         let base = mix(&(self.parent, self.calls, span, key));
@@ -364,12 +380,12 @@ impl<'a> Machine<'a, '_> {
         let Some(wire) = self.window.wires.get(&id).cloned() else { return Ok(None) };
         match (event, wire) {
             (Event::Click(_), Wire::Call(function, span)) => self.start_handler(function, span),
-            (Event::Click(_), Wire::Act(action, this, args, span)) => {
-                self.call_declared(action, Some(this), args, span).map(|_| None)
+            (Event::Click(_), Wire::Act(action, this, mut args, span)) => {
+                self.call_declared(action, Some(&this), &mut args, 0, span).map(|_| None)
             }
             (Event::Tick(_, on), Wire::Field(place)) => self.write_place(&place, Value::Bool(on)).map(|()| None),
             (Event::Write(id, text), Wire::Field(place)) => {
-                let current = self.read(&place)?;
+                let current = self.read(&place.root, &place.steps)?;
                 if let Value::Str(_) = current {
                     return self.write_place(&place, Value::text(text)).map(|()| None);
                 }
@@ -394,7 +410,7 @@ impl<'a> Machine<'a, '_> {
     }
 
     fn write_place(&mut self, place: &Place<'a>, value: Value<'a>) -> Eval<'a, ()> {
-        self.update(place, &mut |current| {
+        self.update(&place.root, &place.steps, &mut |current| {
             *current = value.clone();
             Ok(())
         })
@@ -403,208 +419,160 @@ impl<'a> Machine<'a, '_> {
     // ------------------------------------------------------------ Views
 
     fn draw(&mut self, shown: &Value<'a>, span: Span) -> Eval<'a, Node> {
-        self.window.wires.clear();
-        self.window.enters.clear();
-        let mut level = Level::new(0, 0);
+        let window = &mut self.window;
+        window.wires.clear();
+        window.enters.clear();
+        window.making.clear();
+        window.calls.clear();
+        window.levels = vec![Level::new(0)];
         if let Value::Entity(entity) = shown
-            && let Some(view) = self.program.views.iter().find(|v| v.owner == Some(entity.ty) && v.name().is_empty())
+            && let Some(view) = self.program.views.iter().find(|v| v.owner == Some(entity.ty) && v.is_main)
         {
-            self.run_view(view.decl, Some(shown.clone()), Vec::new(), span, &mut level)?;
+            self.enter_view(span);
+            let result = self.enter(view.code, &mut [], shown, 0, span);
+            self.leave_view();
+            result?;
         }
         let window = &mut self.window;
+        let mut nodes = window.levels.pop().map_or(Vec::new(), |level| level.nodes);
         window.drafts.retain(|id, _| window.wires.contains_key(id));
-        Ok(if level.nodes.len() == 1 && level.nodes[0].kind.holds_widgets() {
-            level.nodes.remove(0)
-        } else {
-            Node { children: level.nodes, ..empty_node(0, Kind::Column) }
-        })
+        Ok(if nodes.len() == 1 && nodes[0].kind.holds_widgets() { nodes.remove(0) } else { Node { children: nodes, ..empty_node(0, Kind::Column) } })
     }
 
-    fn run_view(&mut self, view: &'a View, this: Option<Value<'a>>, args: Vec<Value<'a>>, span: Span, level: &mut Level) -> Eval<'a, ()> {
-        self.guard_stack(span)?;
-        let mut env = Env { vars: Vec::new(), this, kinds: None };
-        for (param, value) in view.params.iter().zip(args) {
-            bind(&mut env, &param.name.text, value);
-        }
-        let outer_bound = std::mem::take(&mut self.window.bound);
-        let calls = mix(&(level.calls, span));
-        let outer_calls = std::mem::replace(&mut level.calls, calls);
-        let result = self.view_block(&view.body, &mut env, level);
-        level.calls = outer_calls;
-        self.window.bound = outer_bound;
-        match result {
-            Err(Stop::Return(_)) => Ok(()),
-            result => result,
+    /// Code of the program uses another view here, or the window its main one.
+    pub(super) fn enter_view(&mut self, span: Span) {
+        let bound = std::mem::take(&mut self.window.bound);
+        if let Some(level) = self.window.levels.last_mut() {
+            let calls = mix(&(level.calls, span));
+            let outer = std::mem::replace(&mut level.calls, calls);
+            self.window.calls.push((outer, bound));
         }
     }
 
-    fn view_block(&mut self, block: &'a Block, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
-        let size = env.vars.len();
-        let result = block.stmts.iter().try_for_each(|stmt| self.view_stmt(stmt, env, level));
-        env.vars.truncate(size);
-        result
-    }
-
-    fn view_stmt(&mut self, stmt: &'a Stmt, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
-        match &stmt.kind {
-            StmtKind::For { variable, pattern, items, body } => self.view_loop(*variable, pattern, items, body, env, level),
-            StmtKind::Widget { widget, children } => match &widget.kind {
-                ExprKind::Call { function, args, .. } => self.widget(function, args, Some(children), env, level),
-                _ => self.widget(widget, &[], Some(children), env, level),
-            },
-            StmtKind::Expr(expr) => self.view_expr(expr, env, level),
-            _ => self.stmt(stmt, env).map(|_| ()),
+    pub(super) fn leave_view(&mut self) {
+        if let (Some((calls, bound)), Some(level)) = (self.window.calls.pop(), self.window.levels.last_mut()) {
+            level.calls = calls;
+            self.window.bound = bound;
         }
     }
 
-    fn view_expr(&mut self, expr: &'a Expr, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
-        match &expr.kind {
-            ExprKind::If { name, condition, then, otherwise } => {
-                let size = env.vars.len();
-                if self.holds(name, condition, env)? {
-                    let result = self.view_block(then, env, level);
-                    env.vars.truncate(size);
-                    result
-                } else if let Some(otherwise) = otherwise {
-                    self.view_expr(otherwise, env, level)
-                } else {
-                    Ok(())
-                }
-            }
-            ExprKind::Match { value, arms } => {
-                let value = self.expr(value, env)?;
-                for arm in arms {
-                    let size = env.vars.len();
-                    if self.arm_fits(arm, &value, env)? {
-                        let result = self.view_expr(&arm.body, env, level);
-                        env.vars.truncate(size);
-                        return result;
-                    }
-                    env.vars.truncate(size);
-                }
-                crash(expr.span, "no case matches; this is a bug in Invar")
-            }
-            ExprKind::Block(block) => self.view_block(block, env, level),
-            ExprKind::Name(_) => self.widget(expr, &[], None, env, level),
-            ExprKind::Call { function, args, .. } => {
-                if let Some(Global::View(view)) = self.program.globals.get(&function.span) {
-                    let view = &self.program.views[*view];
-                    let this = env.this.clone().filter(|_| view.owner.is_some());
-                    let values = self.header_args(args, &view.decl.params, env)?;
-                    return self.run_view(view.decl, this, values, expr.span, level);
-                }
-                self.widget(function, args, None, env, level)
-            }
-            _ => self.expr(expr, env).map(|_| ()),
+    /// Begins a widget, which the source names at `span`.
+    pub(super) fn begin_widget(&mut self, widget: usize, span: Span) -> Eval<'a, ()> {
+        if self.window.levels.len() > MAX_DEPTH + 1 {
+            return crash(span, "widgets are inside each other too deeply; does a view contain itself without end?");
         }
-    }
-
-    fn view_loop(
-        &mut self,
-        variable: bool,
-        pattern: &'a Pattern,
-        items: &'a Expr,
-        body: &'a Block,
-        env: &mut Env<'a>,
-        level: &mut Level,
-    ) -> Eval<'a, ()> {
-        let place = if variable { Some(self.place(items, env)?) } else { None };
-        let list = match &place {
-            Some(place) => self.read(place)?,
-            None => self.expr(items, env)?,
-        };
-        let list = match list {
-            Value::List(list) => Items::List(list),
-            Value::Range(range) => Items::Range(range),
-            Value::Set(set) => Items::List(parts(set.keys().cloned().collect())),
-            Value::Ordered(kind, items) => Items::List(parts(in_order(kind, &items))),
-            _ => return unsupported(items.span, "this loop"),
-        };
-        let mut next = 0;
-        while let Some(item) = list.get(next) {
-            let index = next;
-            next += 1;
-            let (size, bound) = (env.vars.len(), self.window.bound.len());
-            self.matches(pattern, &item, env)?;
-            if let Some(place) = &place {
-                let mut place = place.clone();
-                place.steps.push(Step::Index(Value::Int(index as i64), items.span));
-                bind_places(pattern, place, &mut self.window.bound);
-            }
-            let result = self.view_block(body, env, level);
-            env.vars.truncate(size);
-            self.window.bound.truncate(bound);
-            match result {
-                Ok(()) | Err(Stop::Continue) => {}
-                Err(Stop::Break) => break,
-                Err(stop) => return Err(stop),
-            }
-        }
+        self.window.making.push(Making { node: empty_node(0, widget_at(widget).kind), key: None, wire: None, enter: None });
         Ok(())
     }
 
-    /// Makes one widget. `name` is where the source names it.
-    fn widget(&mut self, name: &'a Expr, args: &'a [Arg], children: Option<&'a Block>, env: &mut Env<'a>, level: &mut Level) -> Eval<'a, ()> {
-        let info: &'static WidgetInfo = match &name.kind {
-            ExprKind::Name(text) => match find_widget(text) {
-                Some(info) => info,
-                None => return unsupported(name.span, &format!("`{text}`")),
-            },
-            _ => return unsupported(name.span, "this widget"),
-        };
-        if level.depth > MAX_DEPTH {
-            return crash(name.span, "widgets are inside each other too deeply; does a view contain itself without end?");
-        }
-        let mut node = empty_node(0, info.kind);
-        let (mut key, mut wire, mut enter) = (None, None, None);
-        for (i, arg) in args.iter().enumerate() {
-            let Some((param, wants)) = info.param(arg.label.as_ref().map(|l| l.text.as_str()), i) else { continue };
-            let span = arg.value.span;
-            match wants {
-                Wants::Bind => wire = Some(Wire::Field(self.place(&arg.value, env)?)),
-                Wants::Handler if param == "on_enter" => enter = Some((self.expr(&arg.value, env)?, span)),
-                Wants::Handler => wire = Some(Wire::Call(self.expr(&arg.value, env)?, span)),
-                Wants::Action => {
-                    wire = self.describe(&arg.value, env)?;
-                    node.enabled = wire.is_some();
+    fn making(&mut self) -> &mut Making<'a> {
+        self.window.making.last_mut().expect("a widget has begun")
+    }
+
+    /// Gives the widget a value for one of its parameters.
+    pub(super) fn set_widget(&mut self, param: &str, value: Value<'a>) {
+        let making = self.making();
+        let node = &mut making.node;
+        match (param, value) {
+            ("text", Value::Str(text)) => node.text = text.to_string(),
+            ("hint", Value::Str(text)) => node.hint = text.to_string(),
+            ("shortcut", Value::Str(text)) => node.shortcut = crate::ui::Shortcut::parse(&text).ok(),
+            ("selected", Value::Bool(on)) => node.on = on,
+            ("key", value) => making.key = Some(value),
+            (_, Value::Int(n)) => {
+                let size = n.clamp(0, MAX_SIZE) as f32;
+                match param {
+                    "width" => node.width = Some(size),
+                    "height" => node.height = Some(size),
+                    "grow" => node.grow = Some(size).filter(|g| *g > 0.0),
+                    _ => node.spacing = size,
                 }
-                _ => match (param, self.expr(&arg.value, env)?) {
-                    ("text", Value::Str(text)) => node.text = text.to_string(),
-                    ("hint", Value::Str(text)) => node.hint = text.to_string(),
-                    ("shortcut", Value::Str(text)) => node.shortcut = crate::ui::Shortcut::parse(&text).ok(),
-                    ("selected", Value::Bool(on)) => node.on = on,
-                    ("key", value) => key = Some(value),
-                    (_, Value::Int(n)) => {
-                        let size = n.clamp(0, MAX_SIZE) as f32;
-                        match param {
-                            "width" => node.width = Some(size),
-                            "height" => node.height = Some(size),
-                            "grow" => node.grow = Some(size).filter(|g| *g > 0.0),
-                            _ => node.spacing = size,
-                        }
-                    }
-                    _ => {}
-                },
             }
+            _ => {}
         }
-        node.id = level.id(name.span, key.as_ref());
-        if let Some(Wire::Field(place)) = &wire {
-            let value = self.read(place)?;
-            self.fill_field(&mut node, value);
-        }
-        if let Some(wire) = wire {
-            self.window.wires.insert(node.id, wire);
-        }
-        if let Some(enter) = enter {
-            self.window.enters.insert(node.id, enter);
-        }
-        if let Some(children) = children {
-            let mut inside = Level::new(node.id, level.depth + 1);
-            self.view_block(children, env, &mut inside)?;
-            node.children = inside.nodes;
-        }
-        level.nodes.push(node);
+    }
+
+    pub(super) fn set_handler(&mut self, function: Value<'a>, is_enter: bool, span: Span) {
+        let making = self.making();
+        if is_enter { making.enter = Some((function, span)) } else { making.wire = Some(Wire::Call(function, span)) }
+    }
+
+    pub(super) fn bind_widget(&mut self, place: Place<'a>) {
+        self.making().wire = Some(Wire::Field(place));
+    }
+
+    /// Notes what `action: books.issue(invoice)` calls, without running it. The widget is off if that is not allowed now.
+    pub(super) fn set_action(&mut self, id: usize, this: Value<'a>, mut values: Vec<Value<'a>>, span: Span) -> Eval<'a, ()> {
+        let when = self.program.functions[id].action.flatten();
+        let is_allowed = !matches!(&this, Value::Entity(e) if e.removed.get())
+            && match when {
+                Some(when) => self.enter(when, &mut values, &this, 0, span)?.is_true(),
+                None => true,
+            };
+        let making = self.making();
+        making.wire = is_allowed.then_some(Wire::Act(id, this, values, span));
+        making.node.enabled = is_allowed;
         Ok(())
+    }
+
+    /// For an action of something that is not there.
+    pub(super) fn set_no_action(&mut self) {
+        let making = self.making();
+        (making.wire, making.node.enabled) = (None, false);
+    }
+
+    /// All parameters are there. What is made until `end_widget` is inside it if it `holds` widgets.
+    pub(super) fn fill_widget(&mut self, holds: bool, span: Span) -> Eval<'a, ()> {
+        let Some(mut making) = self.window.making.pop() else { return Ok(()) };
+        if let Some(level) = self.window.levels.last_mut() {
+            making.node.id = level.id(span, making.key.as_ref());
+        }
+        if let Some(Wire::Field(place)) = &making.wire {
+            let value = self.read(&place.root, &place.steps)?;
+            self.fill_field(&mut making.node, value);
+        }
+        if let Some(wire) = making.wire.take() {
+            self.window.wires.insert(making.node.id, wire);
+        }
+        if let Some(enter) = making.enter.take() {
+            self.window.enters.insert(making.node.id, enter);
+        }
+        if holds {
+            self.window.levels.push(Level::new(making.node.id));
+        }
+        self.window.making.push(making);
+        Ok(())
+    }
+
+    pub(super) fn end_widget(&mut self, holds: bool) {
+        let Some(mut making) = self.window.making.pop() else { return };
+        if holds && let Some(inside) = self.window.levels.pop() {
+            making.node.children = inside.nodes;
+        }
+        if let Some(level) = self.window.levels.last_mut() {
+            level.nodes.push(making.node);
+        }
+    }
+
+    /// The code inside a widget left it early, so there is no such widget.
+    pub(super) fn drop_widget(&mut self) {
+        self.window.making.pop();
+        self.window.levels.pop();
+    }
+
+    /// Notes where a name of the element of `for var` is stored.
+    pub(super) fn bind_name(&mut self, name: &'a str, place: Place<'a>) {
+        self.window.bound.push((name, place));
+    }
+
+    pub(super) fn bound_place(&self, name: &str) -> Option<Place<'a>> {
+        self.window.bound.iter().rev().find(|(n, _)| *n == name).map(|(_, place)| place.clone())
+    }
+
+    /// Forgets the names of the innermost `for var`.
+    pub(super) fn unbind(&mut self, count: usize) {
+        let left = self.window.bound.len().saturating_sub(count);
+        self.window.bound.truncate(left);
     }
 
     fn fill_field(&mut self, node: &mut Node, value: Value<'a>) {
@@ -623,50 +591,6 @@ impl<'a> Machine<'a, '_> {
                 }
             }
         }
-    }
-
-    /// Works out what `action: books.issue(invoice)` calls, without running it. `None` if it is not allowed now.
-    fn describe(&mut self, call: &'a Expr, env: &mut Env<'a>) -> Eval<'a, Option<Wire<'a>>> {
-        let ExprKind::Call { function, args, .. } = &call.kind else { return unsupported(call.span, "this action") };
-        let (this, name, span) = match &function.kind {
-            ExprKind::Name(name) => (env.this.clone(), name, function.span),
-            ExprKind::Member { object, name, optional } => (self.receiver(object, *optional, env)?, &name.text, name.span),
-            _ => return unsupported(call.span, "this action"),
-        };
-        let Some(this) = this else { return Ok(None) };
-        let Some((id, promised)) = self.target(&this, name, span)? else { return unsupported(call.span, "this action") };
-        let values = self.call_args(id, Some(&this), promised, args, &None, env)?;
-        if matches!(&this, Value::Entity(e) if e.removed.get()) {
-            return Ok(None);
-        }
-        let info = &self.program.functions[id];
-        if let Some((Some(when), _)) = info.action {
-            let mut env = Env { vars: Vec::new(), this: Some(this.clone()), kinds: None };
-            for (param, value) in info.decl.params.iter().zip(&values) {
-                bind(&mut env, &param.name.text, value.clone());
-            }
-            if !self.expr(when, &mut env)?.is_true() {
-                return Ok(None);
-            }
-        }
-        Ok(Some(Wire::Act(id, this, values, call.span)))
-    }
-}
-
-/// Notes where each name of a pattern is stored.
-fn bind_places<'a>(pattern: &'a Pattern, place: Place<'a>, out: &mut Vec<(&'a str, Place<'a>)>) {
-    match &pattern.kind {
-        PatternKind::Name(name) => out.push((name, place)),
-        PatternKind::Typed { name, .. } => out.push((&name.text, place)),
-        PatternKind::Tuple(patterns) | PatternKind::Data { fields: patterns, .. } | PatternKind::Variant { fields: patterns, .. } => {
-            for (i, pattern) in patterns.iter().enumerate() {
-                let mut part = place.clone();
-                part.steps.push(Step::Field(i));
-                bind_places(pattern, part, out);
-            }
-        }
-        // The checker allows no names in a list that is changed in place.
-        PatternKind::Any | PatternKind::Literal(_) | PatternKind::Range { .. } | PatternKind::List { .. } => {}
     }
 }
 

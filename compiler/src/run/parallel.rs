@@ -9,13 +9,21 @@ use crate::tasks::{Halt, Lock, Outcome, Parcel, ReceiverEnd, STUCK, channel};
 /// The most values that can wait in a channel.
 const MAX_CAPACITY: i64 = 1_000_000;
 
-/// Waits for the tasks of a scope even if the interpreter itself crashes, because they use what it holds.
+/// Waits for the tasks of a scope even if the runtime itself crashes, because they use what it holds.
 pub(super) struct Guard<'a>(pub Arc<Scope<'a>>);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.0.cancel();
         self.0.wait_for_threads();
     }
+}
+
+/// A `scope` whose code is running.
+pub(super) struct OpenScope<'a> {
+    scope: Arc<Scope<'a>>,
+    guard: Guard<'a>,
+    /// What said when to stop outside it.
+    outer: Arc<Token>,
 }
 
 impl<'a, 'o> Machine<'a, 'o> {
@@ -37,14 +45,19 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    pub(super) fn scope(&mut self, name: &'a Name, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a> {
+    /// `scope s { ... }` begins. Gives what `end_scope` needs, and the scope itself.
+    pub(super) fn begin_scope(&mut self) -> (OpenScope<'a>, Value<'a>) {
         let scope = Scope::new(self.hub.clone(), self.token.clone(), true);
         let guard = Guard(scope.clone());
         let outer = std::mem::replace(&mut self.token, scope.token.clone());
-        let size = env.vars.len();
-        bind(env, &name.text, Value::Scope(scope.clone()));
-        let result = self.block(body, env);
-        env.vars.truncate(size);
+        let value = Value::Scope(scope.clone());
+        (OpenScope { scope, guard, outer }, value)
+    }
+
+    /// Waits for the tasks of a scope. `result` is how its own code ended, where `Break` stands for every way to leave it
+    /// early without an error.
+    pub(super) fn end_scope(&mut self, open: OpenScope<'a>, result: Eval<'a, ()>, span: Span) -> Eval<'a, ()> {
+        let OpenScope { scope, guard, outer } = open;
         self.token = outer;
         if result.is_err() {
             // The code left early, so nobody needs the tasks.
@@ -72,10 +85,9 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    pub(super) fn spawn(&mut self, scope: &Arc<Scope<'a>>, arg: &'a Expr, span: Span, env: &mut Env<'a>) -> Eval<'a> {
-        let function = self.expr(arg, env)?;
-        let Some(work) = Parcel::pack(&function) else {
-            return crash(arg.span, "this uses a value that belongs to one task; this is a bug in Invar");
+    pub(super) fn spawn(&mut self, scope: &Arc<Scope<'a>>, function: &Value<'a>, at: Span, span: Span) -> Eval<'a> {
+        let Some(work) = Parcel::pack(function) else {
+            return crash(at, "this uses a value that belongs to one task; this is a bug in Invar");
         };
         match self.start_work(scope, span, move |machine| machine.call_value(&work.unpack(), Vec::new(), span)) {
             Some(task) => Ok(Value::Task(Rc::new(Started { task, kept: Watched::default() }))),
@@ -83,19 +95,19 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    /// Does this in a parallel task, with an interpreter of its own. Gives `None` if the scope has ended.
+    /// Does this in a parallel task, with a machine of its own. Gives `None` if the scope has ended.
     /// Whoever calls this waits for the scope before it returns, whatever happens.
     pub(super) fn start_work(&mut self, scope: &Arc<Scope<'a>>, span: Span, work: impl FnOnce(&mut Self) -> Eval<'a> + Send) -> Option<Arc<crate::tasks::Task<'a>>> {
-        let (sources, program, args, out, hub, quiet) = (self.sources, self.program, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
+        let (loaded, args, out, hub, quiet) = (self.loaded, self.args.clone(), self.out.clone(), self.hub.clone(), self.quiet);
         let ids = self.next_id.clone();
         let run = move |token: &Arc<crate::tasks::Token>| {
             // Its windows would be nobody's, so the other end of the link is dropped at once.
             let (link, _) = crate::ui::connect(hub);
-            let mut machine = Machine::new(sources, program, args, out, link);
+            let mut machine = Machine::new(loaded, args, out, link);
             machine.token = token.clone();
             machine.next_id = ids;
             machine.is_task = true;
-            machine.max_stack = MAX_TASK_STACK;
+            machine.limit_stack(MAX_TASK_STACK);
             machine.quiet = quiet;
             let result = work(&mut machine);
             let lost = || Outcome::Crashed(Box::new(Diag::new(span, "the result belongs to one task; this is a bug in Invar")));
@@ -103,7 +115,7 @@ impl<'a, 'o> Machine<'a, 'o> {
                 Ok(value) => Parcel::pack(&value).map_or_else(lost, Outcome::Done),
                 Err(Stop::Fail(error) | Stop::Leave(error, _)) => Parcel::pack(&error).map_or_else(lost, |e| Outcome::Failed(e, span)),
                 Err(Stop::Crash(diag)) => Outcome::Crashed(diag),
-                Err(Stop::Cancel | Stop::Return(_) | Stop::Again(_) | Stop::Break | Stop::Continue) => Outcome::Cancelled,
+                Err(Stop::Cancel | Stop::Break) => Outcome::Cancelled,
             };
             // Saves the stores that the task opened.
             match machine.finish(None) {
@@ -140,7 +152,7 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
     }
 
-    fn receive(&mut self, end: &ReceiverEnd<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
+    pub(super) fn receive(&mut self, end: &ReceiverEnd<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
         match self.next_parcel(end) {
             Ok(parcel) => Ok(parcel.map(|p| p.unpack())),
             Err(halt) => self.halted(halt, span),
@@ -214,23 +226,6 @@ impl<'a, 'o> Machine<'a, 'o> {
         }
         let (sender, receiver) = channel(self.hub.clone(), capacity as usize);
         Ok(Value::Tuple(parts(vec![Value::Sender(sender), Value::Receiver(receiver)])))
-    }
-
-    /// `for x in receiver`
-    pub(super) fn for_received(&mut self, receiver: &Value<'a>, pattern: &'a Pattern, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
-        let Value::Receiver(end) = receiver else { return unsupported(span, "this loop") };
-        loop {
-            let Some(item) = self.receive(end, span)? else { return Ok(()) };
-            let size = env.vars.len();
-            self.matches(pattern, &item, env)?;
-            let result = self.block(body, env);
-            env.vars.truncate(size);
-            match result {
-                Ok(_) | Err(Stop::Continue) => {}
-                Err(Stop::Break) => return Ok(()),
-                Err(stop) => return Err(stop),
-            }
-        }
     }
 
     pub fn walk(&mut self, folder: &str) -> Eval<'a> {

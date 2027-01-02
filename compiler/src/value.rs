@@ -1,11 +1,12 @@
 //! Values of a running program.
 
-use crate::ast::{Body, Name};
-use crate::check::{BAG, BIT_SET, BI_MAP, DEQUE, GRID, MULTI_MAP, HASH_MAP, HASH_SET, PRIORITY_QUEUE, SORTED_MAP, collection_name, Captures, FunctionInfo, Program, TypeKindInfo};
+use crate::check::{BAG, BIT_SET, BI_MAP, DEQUE, GRID, MULTI_MAP, HASH_MAP, HASH_SET, PRIORITY_QUEUE, SORTED_MAP, collection_name, TypeKindInfo};
 use crate::decimal::Decimal;
+use crate::image::{CodeId, Image, LibraryFunction};
 use crate::tasks::{Lock, ReceiverEnd, Scope, SenderEnd, Task};
 use crate::types::{SIZED, Ty};
 use crate::watch::Watched;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -16,14 +17,17 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 pub(crate) type Slot<'a> = Rc<Watched<Value<'a>>>;
 
+/// Compiled code reads and writes these in memory. It begins with the number of the variant, and what the variant holds
+/// follows as in C. Those up to `Pointer` can be copied and forgotten like any bytes.
 #[derive(Clone)]
+#[repr(u8)]
 pub(crate) enum Value<'a> {
     Void,
     None,
     Bool(bool),
     Int(i64),
-    Sized(&'static str, i128),
     Float(f64),
+    Sized(&'static str, i128),
     Decimal(Decimal),
     /// Days since 1970-01-01.
     Date(i64),
@@ -31,9 +35,12 @@ pub(crate) enum Value<'a> {
     Duration(i64),
     /// In microseconds since 1970 began in UTC.
     Instant(i64),
+    Char(char),
+    Id(usize, u64),
+    /// Never zero.
+    Pointer(usize),
     Str(Arc<str>),
     Bytes(Arc<[u8]>),
-    Char(char),
     List(Arc<Parts<'a>>),
     Range(Arc<Range>),
     Map(Arc<Table<'a>>),
@@ -50,10 +57,7 @@ pub(crate) enum Value<'a> {
     Enum(usize, usize, Arc<Parts<'a>>),
     Distinct(usize, Arc<Value<'a>>),
     Entity(Rc<Entity<'a>>),
-    Id(usize, u64),
     Func(Rc<Func<'a>>),
-    /// Never zero.
-    Pointer(usize),
     Scope(Arc<Scope<'a>>),
     Task(Rc<Started<'a>>),
     Pipeline(Rc<crate::run::Pipeline<'a>>),
@@ -64,7 +68,28 @@ pub(crate) enum Value<'a> {
     Shared(crate::run::Shared<'a>),
     Atomic(Arc<AtomicI64>),
     File(Rc<crate::files::OpenFile>),
+    /// A variable that a closure shares with the code around it. Only compiled code sees this one and the next.
+    Cell(Slot<'a>),
+    /// Something that is about to be assigned.
+    Place(Rc<crate::run::Place<'a>>),
 }
+
+/// How compiled code recognizes some of them.
+pub(crate) mod tag {
+    pub const VOID: u8 = 0;
+    pub const NONE: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const INT: u8 = 3;
+    pub const FLOAT: u8 = 4;
+    /// The last one that owns nothing.
+    pub const POINTER: u8 = 12;
+    pub const DATA: u8 = 24;
+    pub const ENUM: u8 = 25;
+}
+/// Where the value of a `Bool` is, that of other simple values, and the variant of an `Enum`, after its type.
+pub(crate) const BOOL_AT: i32 = 1;
+pub(crate) const HELD_AT: i32 = 8;
+pub(crate) const VARIANT_AT: i32 = 16;
 
 /// The numbers `first`, `first + step` and so on. The wide type holds every range of `Int` and its count.
 #[derive(PartialEq)]
@@ -92,21 +117,6 @@ impl Range {
     }
     pub fn reverse(&self) -> Self {
         Range { first: self.first + (self.count - 1).max(0) * self.step, count: self.count, step: -self.step }
-    }
-}
-
-/// What a loop goes over.
-pub(crate) enum Items<'a> {
-    List(Arc<Parts<'a>>),
-    Range(Arc<Range>),
-}
-
-impl<'a> Items<'a> {
-    pub fn get(&self, i: usize) -> Option<Value<'a>> {
-        match self {
-            Items::List(list) => list.get(i).cloned(),
-            Items::Range(range) => ((i as i128) < range.count).then(|| Value::Int(range.at(i as i128))),
-        }
     }
 }
 
@@ -412,6 +422,103 @@ impl<'a> Plain<'a> {
     }
 }
 
+/// A value as a file holds it. Only what can never change has this form.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Frozen {
+    Void,
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Sized(Ty, i128),
+    Decimal(Decimal),
+    Date(i64),
+    Duration(i64),
+    Instant(i64),
+    Char(char),
+    Str(Arc<str>),
+    Bytes(Arc<[u8]>),
+    Range(i128, i128, i128),
+    List(Vec<Frozen>),
+    Map(Vec<(Frozen, Frozen)>),
+    Set(Vec<Frozen>),
+    Ordered(usize, Vec<Frozen>),
+    Tuple(Vec<Frozen>),
+    Entry(Box<(Frozen, Frozen)>),
+    Data(usize, Vec<Frozen>),
+    Enum(usize, usize, Vec<Frozen>),
+    Distinct(usize, Box<Frozen>),
+}
+
+impl Frozen {
+    /// Values inside each other more deeply than this are left out, because reading them would need much stack.
+    const MAX_DEPTH: usize = 500;
+
+    /// `None` if it holds something that has no such form.
+    pub fn new(value: &Value, depth: usize) -> Option<Frozen> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let one = |v: &Value| Frozen::new(v, depth + 1);
+        let all = |items: &[Value]| items.iter().map(one).collect::<Option<Vec<_>>>();
+        Some(match value {
+            Value::Void => Frozen::Void,
+            Value::None => Frozen::None,
+            Value::Bool(b) => Frozen::Bool(*b),
+            Value::Int(n) => Frozen::Int(*n),
+            Value::Float(n) => Frozen::Float(*n),
+            Value::Sized(name, n) => Frozen::Sized(Ty::Sized(name), *n),
+            Value::Decimal(n) => Frozen::Decimal(*n),
+            Value::Date(n) => Frozen::Date(*n),
+            Value::Duration(n) => Frozen::Duration(*n),
+            Value::Instant(n) => Frozen::Instant(*n),
+            Value::Char(c) => Frozen::Char(*c),
+            Value::Str(text) => Frozen::Str(text.clone()),
+            Value::Bytes(bytes) => Frozen::Bytes(bytes.clone()),
+            Value::Range(range) => Frozen::Range(range.first, range.count, range.step),
+            Value::List(items) => Frozen::List(all(items)?),
+            Value::Map(map) => Frozen::Map(map.entries().map(|(k, v)| Some((one(k)?, one(v)?))).collect::<Option<_>>()?),
+            Value::Set(items) => Frozen::Set(items.keys().map(one).collect::<Option<_>>()?),
+            Value::Ordered(kind, items) => Frozen::Ordered(*kind, all(items)?),
+            Value::Tuple(items) => Frozen::Tuple(all(items)?),
+            Value::Entry(entry) => Frozen::Entry(Box::new((one(&entry.0)?, one(&entry.1)?))),
+            Value::Data(id, items) => Frozen::Data(*id, all(items)?),
+            Value::Enum(id, variant, items) => Frozen::Enum(*id, *variant, all(items)?),
+            Value::Distinct(id, inner) => Frozen::Distinct(*id, Box::new(one(inner)?)),
+            _ => return None,
+        })
+    }
+
+    pub fn value<'a>(&self) -> Value<'a> {
+        let all = |items: &[Frozen]| parts(items.iter().map(Frozen::value).collect());
+        match self {
+            Frozen::Void => Value::Void,
+            Frozen::None => Value::None,
+            Frozen::Bool(b) => Value::Bool(*b),
+            Frozen::Int(n) => Value::Int(*n),
+            Frozen::Float(n) => Value::Float(*n),
+            Frozen::Sized(ty, n) => if let Ty::Sized(name) = ty { Value::Sized(name, *n) } else { Value::Void },
+            Frozen::Decimal(n) => Value::Decimal(*n),
+            Frozen::Date(n) => Value::Date(*n),
+            Frozen::Duration(n) => Value::Duration(*n),
+            Frozen::Instant(n) => Value::Instant(*n),
+            Frozen::Char(c) => Value::Char(*c),
+            Frozen::Str(text) => Value::Str(text.clone()),
+            Frozen::Bytes(bytes) => Value::Bytes(bytes.clone()),
+            Frozen::Range(first, count, step) => Value::Range(Arc::new(Range { first: *first, count: *count, step: *step })),
+            Frozen::List(items) => Value::List(all(items)),
+            Frozen::Map(entries) => Value::Map(Arc::new(Table::of(entries.iter().map(|(k, v)| (k.value(), v.value()))))),
+            Frozen::Set(items) => Value::set(items.iter().map(Frozen::value)),
+            Frozen::Ordered(kind, items) => Value::Ordered(*kind, all(items)),
+            Frozen::Tuple(items) => Value::Tuple(all(items)),
+            Frozen::Entry(entry) => Value::Entry(Arc::new((entry.0.value(), entry.1.value()))),
+            Frozen::Data(id, items) => Value::Data(*id, all(items)),
+            Frozen::Enum(id, variant, items) => Value::Enum(*id, *variant, all(items)),
+            Frozen::Distinct(id, inner) => Value::Distinct(*id, Arc::new(inner.value())),
+        }
+    }
+}
+
 impl PartialEq for Plain<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
@@ -467,7 +574,7 @@ fn is_simple(value: &Value) -> bool {
         Value::Sender(_) | Value::Receiver(_) | Value::Mutex(_) | Value::Actor(_) | Value::Shared(_) | Value::Atomic(_) => true,
         // Listed in full, so that a new kind of value is not forgotten here.
         Value::List(_) | Value::Map(_) | Value::Set(_) | Value::Ordered(..) | Value::Tuple(_) | Value::Entry(_) | Value::Data(..) | Value::Enum(..) | Value::Distinct(..) => false,
-        Value::Buffer(_) | Value::Sequence(..) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) => false,
+        Value::Buffer(_) | Value::Sequence(..) | Value::Entity(_) | Value::Func(_) | Value::Pointer(_) | Value::Scope(_) | Value::Task(_) | Value::Pipeline(_) | Value::File(_) | Value::Cell(_) | Value::Place(_) => false,
     }
 }
 
@@ -495,28 +602,20 @@ impl Entity<'_> {
 }
 
 pub(crate) enum Func<'a> {
-    /// `used` is what it uses from around it.
-    Closure { params: &'a [Name], body: &'a Body, used: Option<&'a Captures>, env: Env<'a> },
+    /// `held` is what it uses from around it: copies, or a `Cell` for what changes.
+    Closure { code: CodeId, held: Vec<Value<'a>>, kinds: Kinds },
     /// A declared function, and the value it belongs to.
     Declared(usize, Option<Value<'a>>),
     /// `f.then(g)`
     Joined(Value<'a>, Value<'a>),
     /// `f.partial(value)`
     Partial(Value<'a>, Value<'a>),
-    /// A library function, its group, the value it belongs to and its result type.
-    Library(&'static str, &'static crate::ast::Function, Value<'a>, Option<&'a Ty>),
+    /// A library function, the value it belongs to and its result type.
+    Library(&'a LibraryFunction, Value<'a>, Option<&'a Ty>),
 }
 
-/// The names visible at some point in the program.
-#[derive(Clone, Default)]
-pub(crate) struct Env<'a> {
-    pub vars: Vec<(&'a str, Slot<'a>)>,
-    pub this: Option<Value<'a>>,
-    pub kinds: Kinds<'a>,
-}
-
-/// What number types the type parameters around some code stand for, if there are any.
-pub(crate) type Kinds<'a> = Option<Arc<[(&'a str, &'a Ty)]>>;
+/// What number types the type parameters around some code stand for: a place in `Loaded::kinds`, or 0 if there are none.
+pub(crate) type Kinds = u32;
 
 /// A map that remembers the order in which keys were added.
 #[derive(Clone, Default)]
@@ -642,7 +741,7 @@ impl Hash for Value<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         use Value::*;
         match self {
-            Void | None | Float(_) | Range(_) | Sequence(..) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Shared(_) | Atomic(_) => {}
+            Void | None | Float(_) | Range(_) | Sequence(..) | Buffer(_) | File(_) | Func(_) | Scope(_) | Task(_) | Pipeline(_) | Sender(_) | Receiver(_) | Mutex(_) | Actor(_) | Shared(_) | Atomic(_) | Cell(_) | Place(_) => {}
             Bool(a) => a.hash(state),
             Int(a) | Date(a) | Duration(a) | Instant(a) => a.hash(state),
             Sized(_, a) => a.hash(state),
@@ -744,7 +843,7 @@ impl<'a> Value<'a> {
 }
 
 /// Writes a value as text. `quoted` puts quotes around strings, as inside a list.
-pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
+pub(crate) fn show(program: &Image, value: &Value, quoted: bool) -> String {
     let all = |items: &[Value]| items.iter().map(|v| show(program, v, true)).collect::<Vec<_>>().join(", ");
     match value {
         Value::Void => "nothing".into(),
@@ -774,6 +873,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Buffer(_) => "a buffer".into(),
         Value::Sequence(..) => "a sequence".into(),
         Value::File(_) => "a file".into(),
+        Value::Cell(_) | Value::Place(_) => "a variable".into(),
         Value::Atomic(_) => "an atomic".into(),
         Value::Pointer(address) => format!("Pointer({address:#x})"),
         Value::List(items) => format!("[{}]", all(items)),
@@ -808,10 +908,7 @@ pub(crate) fn show(program: &Program, value: &Value, quoted: bool) -> String {
         Value::Entity(entity) => format!("{} {}", program.types[entity.ty].name, entity.id),
         Value::Id(_, id) => id.to_string(),
         Value::Func(func) => match &**func {
-            Func::Declared(id, _) => {
-                let info: &FunctionInfo = &program.functions[*id];
-                format!("function {}", info.decl.name.text)
-            }
+            Func::Declared(id, _) => format!("function {}", program.functions[*id].name),
             _ => "function".into(),
         },
     }
@@ -916,6 +1013,43 @@ pub(crate) fn sized_range(name: &str) -> (i128, i128) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_code_knows_how_values_look() {
+        let first = |v: &Value| unsafe { *std::ptr::from_ref(v).cast::<u8>() };
+        let at = |v: &Value, at: i32| unsafe { std::ptr::from_ref(v).cast::<u8>().add(at as usize).cast::<u64>().read_unaligned() };
+        assert_eq!([first(&Value::Void), first(&Value::None), first(&Value::Bool(true)), first(&Value::Int(7))], [tag::VOID, tag::NONE, tag::BOOL, tag::INT]);
+        assert_eq!([first(&Value::Float(1.0)), first(&Value::Pointer(1)), first(&Value::text(""))], [tag::FLOAT, tag::POINTER, tag::POINTER + 1]);
+        assert_eq!([first(&Value::Data(5, Arc::default())), first(&Value::Enum(5, 6, Arc::default()))], [tag::DATA, tag::ENUM]);
+        assert_eq!([at(&Value::Int(7), HELD_AT), at(&Value::Float(1.5), HELD_AT), at(&Value::Data(5, Arc::default()), HELD_AT)], [7, 1.5f64.to_bits(), 5]);
+        assert_eq!([at(&Value::Enum(5, 6, Arc::default()), HELD_AT), at(&Value::Enum(5, 6, Arc::default()), VARIANT_AT)], [5, 6]);
+        assert_eq!(at(&Value::Bool(true), BOOL_AT) & 0xff, 1);
+    }
+
+    #[test]
+    fn frozen_values_come_back_the_same() {
+        // Where the compiler does this, there is much stack.
+        crate::with_stack(check_frozen, || {});
+    }
+
+    fn check_frozen() {
+        let pair = |k: i64, v: &str| (Value::Int(k), Value::text(v));
+        let all = vec![
+            Value::None, Value::Bool(true), Value::Int(i64::MIN), Value::Float(-0.5), Value::Sized("UInt64", u64::MAX.into()),
+            Value::Decimal(Decimal::parse("-1.25").unwrap()), Value::Date(5), Value::Char('ș'), Value::text("x\0y"), Value::Bytes(Arc::from([1u8, 2])),
+            Value::Range(Arc::new(Range::new(2, 9))), Value::Map(Arc::new(Table::of([pair(2, "b"), pair(1, "a")]))), Value::set([Value::Int(3)]),
+            stored_as(MULTI_MAP, vec![Value::Entry(Arc::new(pair(1, "a")))]), stored_as(DEQUE, vec![Value::Int(1)]), Value::Distinct(4, Arc::new(Value::Int(1))),
+            Value::Enum(3, 1, parts(vec![Value::Data(2, parts(vec![Value::Void]))])),
+        ];
+        let value = Value::Tuple(parts(all));
+        let bytes = postcard::to_stdvec(&Frozen::new(&value, 0).unwrap()).unwrap();
+        let back = postcard::from_bytes::<Frozen>(&bytes).unwrap().value();
+        assert!(back == value);
+        let (Value::Tuple(a), Value::Tuple(b)) = (&value, &back) else { panic!() };
+        assert!(a.iter().zip(b.iter()).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)));
+        let deep = (0..100_000).fold(Value::Int(0), |inner, _| Value::list(vec![inner]));
+        assert!(Frozen::new(&deep, 0).is_none());
+    }
 
     #[test]
     fn a_table_keeps_its_order_while_entries_go() {

@@ -1,0 +1,15 @@
+circle 1.5
+big 11.0
+square 2.0
+rect 2.0
+empty group
+circle 1.5 first of 2
+nothing .. 2 .. square 1.0 in g
+only nothing -
+nothing
+["zero", "small", "small", "medium", "medium", "other", "minus five", "other"]
+A a z! z
+none
+none
+three
+some 4

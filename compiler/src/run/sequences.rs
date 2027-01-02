@@ -16,9 +16,7 @@ impl<'a> Machine<'a, '_> {
     pub fn next_item(&mut self, from: &Value<'a>, span: Span) -> Eval<'a, Option<Value<'a>>> {
         self.guard_stack(span)?;
         let Value::Sequence(kind, state) = from else {
-            let Some(function) = library("Next", "next") else { return unsupported(span, "this loop") };
-            let id = self.implementation(function, from, span)?;
-            let found = self.call_declared(id, Some(from.clone()), Vec::new(), span)?;
+            let found = self.call_law(self.program.laws.next, from.clone(), Vec::new(), span)?;
             return Ok(Some(found).filter(|v| !v.is_none()));
         };
         let part = |i: usize| state.items.borrow()[i].clone();
@@ -164,20 +162,29 @@ impl<'a> Machine<'a, '_> {
         })
     }
 
-    pub(super) fn for_sequence(&mut self, from: &Value<'a>, pattern: &'a Pattern, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
-        while let Some(item) = self.next_item(from, span)? {
-            self.go_on()?;
-            let size = env.vars.len();
-            self.matches(pattern, &item, env)?;
-            let result = self.block(body, env);
-            env.vars.truncate(size);
-            match result {
-                Ok(_) | Err(Stop::Continue) => {}
-                Err(Stop::Break) => break,
-                Err(stop) => return Err(stop),
-            }
+    /// What a loop over a value takes its elements from: a list, a range, a receiver, or an `Iterate`.
+    pub(super) fn looped(value: Value<'a>) -> Value<'a> {
+        match value {
+            // Changes to it during the loop do not matter to the loop.
+            Value::Buffer(buffer) => Value::List(buffer.items.borrow().clone()),
+            Value::Set(set) => Value::list(set.keys().cloned().collect()),
+            Value::Ordered(kind, items) => Value::list(in_order(kind, &items)),
+            value => value,
         }
-        Ok(())
+    }
+
+    /// The element of a loop that has had `at` of them.
+    pub(super) fn next_of(&mut self, from: &Value<'a>, at: usize, span: Span) -> Eval<'a, Option<Value<'a>>> {
+        let found = match from {
+            Value::List(items) => items.get(at).cloned(),
+            Value::Range(range) => ((at as i128) < range.count).then(|| Value::Int(range.at(at as i128))),
+            Value::Receiver(end) => return self.receive(end, span),
+            from => self.next_item(from, span)?,
+        };
+        if found.is_some() {
+            self.go_on()?;
+        }
+        Ok(found)
     }
 
     pub fn sequence_method(&mut self, this: &Value<'a>, name: &str, first: Value<'a>, second: Value<'a>, span: Span) -> Eval<'a> {

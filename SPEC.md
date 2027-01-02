@@ -1,7 +1,7 @@
 # Invar: draft specification 0.3
 
 Invar is short for "invariant": a condition that always holds. Source files end in `.invar`.
-The name is a working name until a trademark check is done. So far a parser, most of the type checker and an interpreter exist.
+The name is a working name until a trademark check is done. So far a parser, most of the type checker and a compiler to machine code exist.
 
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
@@ -247,7 +247,7 @@ Percent chosen = try Percent(input)
 
 | Type | Order | Use for |
 |---|---|---|
-| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory, once programs are compiled |
+| `HashMap<K, V>`, `HashSet<T>` | None promised | Speed and less memory, in a later version; so far they work like `Map` and `Set` |
 | `SortedMap<K, V>`, `SortedSet<T>` | By key, which needs `Ord` | `first`, `last`, `range(from, to)`, `floor(key)`, `ceiling(key)` |
 | `Deque<T>` | By position | `add_first`, `add_last`, `without_first()`, `without_last()` |
 | `PriorityQueue<T>` | Smallest first | `add(item)`, `first` and `without_first()` |
@@ -513,7 +513,7 @@ store Books version 3 {
 - `data` and enums get equality, hashing and debug output when all their parts support them.
 - Generic code is compiled once per memory layout. All references share one copy; `Int`, `Float` and `Decimal` have their
   own. Large `data` values may be stored as references, which a program cannot observe because they are immutable.
-  Release builds may specialize further.
+  Release builds may specialize further. So far, all generic code shares one copy.
 
 ### Functions that a trait writes
 ```
@@ -996,11 +996,14 @@ A single file outside a package needs no declaration.
 ## 12. Shipping
 - `invar build app.invar` checks the program and makes one executable, `app` or `app.exe`, for the system it runs on.
   `-o` chooses another name. It replaces only a file that it made before.
-- The executable needs neither Invar nor the source files. It contains the interpreter and the source, so anyone who
-  has it can read the source. Compiling to machine code comes later.
-- It also contains `app.versions`, so it upgrades the files of its users.
-- All its arguments belong to the program. If the program fails, it names the file and line, but not the folders of
-  whoever built it.
+- The executable needs neither Invar nor the source files. It contains the program as machine code and
+  Invar's runtime, but not the source. Names of types, fields and functions are in it, because messages and saved files
+  use them.
+- There is no interpreter. `invar run` and `invar test` compile the program too, and run that code at once. They make the
+  same code as `invar build`.
+- It also contains the steps between the versions in `app.versions`, so it upgrades the files of its users.
+- All its arguments belong to the program. If the program fails, it names the file and line, but shows neither
+  the code there nor the folders of whoever built it.
 - On Windows, a program with a window opens no console, and shows a failure in a dialog. The executable is not signed:
   sign it after building.
 - macOS is not supported yet, because every change to an executable there needs a new signature.

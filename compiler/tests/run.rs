@@ -521,7 +521,10 @@ fn calls_at_the_end_need_no_stack() {
     ] {
         prints(&[(&code.replace("MANY", many), expected)]);
     }
-    stops(&[(&"Int sum(Int n) => if n == 0 { 0 } else { n + sum(n - 1) }\nprint(\"{sum(MANY)}\")".replace("MANY", many), "call each other too deeply")]);
+    // Others do. Compiled code needs little of it, so many calls fit, but not any number.
+    let sum = "Int sum(Int n) => if n == 0 { 0 } else { n + sum(n - 1) }\nprint(\"{sum(MANY)}\")";
+    prints(&[(&sum.replace("MANY", "50000"), "1250025000")]);
+    stops(&[(&sum.replace("MANY", "100000000"), "call each other too deeply")]);
     prints(&[
         // Each round has values of its own.
         ("(() => Int)[] all(Int n, (() => Int)[] out) => if n == 0 { out } else { all(n - 1, out + [() => n]) }\nprint(\"{all(3, []).map(f => f())}\")", "[3, 2, 1]"),

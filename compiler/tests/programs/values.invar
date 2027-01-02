@@ -1,0 +1,35 @@
+data Inner(Int v, String? note = none) { rule "positive": v > 0 }
+data Outer(Inner inner, Int[] list = [1, 2], (Int, Bool) pair = (1, true))
+Outer! o = Outer(Inner(5))
+Outer! p = try o with { inner.v: 6, inner.note: "hi", list: [] }
+print("{o} {p} {o == p} {o != p}")
+Int bad = -4
+Outer r = o with { inner.v: bad } catch e { print("{e}")
+    o }
+print("{r.inner.v} {r.inner.note?.length} {p.inner.note?.length ?? 9}")
+memo Int slow(Int n) => if n < 2 { n } else { slow(n - 1) + slow(n - 2) }
+print("{slow(80)} {slow(10)}")
+enum Color { Red, Green }
+Map<Color, Int> m = [.Red: 1, .Green: 2]
+m[.Red] = 5
+m = m.remove(.Green)
+print("{m} {m[.Green]} {m[.Red] ?? 0}")
+type Meters = distinct Float
+Meters! x = Meters(2.5)
+print("{x} {x.value * 2.0}")
+UInt8 small = 250
+small += 5
+print("{small} {small.to_float()} {UInt8.max} {UInt8.parse("300")} {Int.parse("12") ?? 0}")
+Float f = 1.0 / 3.0
+print("{f} {-f} {1.0 / 0.0} {0.0 == -0.0} {2.0 < 1.0} {100.0} {1000000000000000000000.0}")
+Date d = Date(2024, 2, 29)
+print("{d.plus_days(1)} {d.year} {d < Date(2025, 1, 1)} {Duration.minutes(3) + Duration.seconds(1)}")
+Int[]? none_list = none
+print("{none_list?.length} {none_list?.first?.to_float()}")
+String s = "abc"
+print("{s.uppercase().replace("B", "-")} {s.length} {s.contains("b")} {"a,b,c".split(",").reverse().join("+")}")
+Int[] l = [5, 3, 9, 1]
+print("{l.sort()} {l.sort_by(n => -n)} {l[1..<3]} {l[..=1]} {l[2..]} {l.sum()} {l.max()} {l.filter(n => n > 2).map(n => n * n)}")
+print("{l.iterate().map(n => n + 1).filter(n => n % 2 == 0).take(2).to_list()} {l.group_by(n => n % 2)}")
+var! then_text = ((Int n) => n + 1).then(n => "<{n}>")
+print("{then_text(4)}")

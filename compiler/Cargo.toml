@@ -8,13 +8,19 @@ publish = false
 
 [dependencies]
 corosensei = "0.3.4"
+cranelift-codegen = "0.139.1"
+cranelift-frontend = "0.139.1"
 # Without `clipboard`, copied text stays in the window. Without `system_fonts`, only Latin and Cyrillic can be shown.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
 libffi = "5.3.0"
 libloading = "0.9.1"
+memmap2 = "0.9"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 sha2 = "0.11.0"
+target-lexicon = "0.13"
 
 # A library that the tests call as if it were written in C.
 [[example]]
@@ -25,6 +31,12 @@ crate-type = ["cdylib"]
 [profile.dev]
 debug = "line-tables-only"
 
-# `invar build` copies the compiler into each program, so its size matters.
+# `invar build` copies this program, which has the runtime in it, into each one that it makes, so its size matters.
 [profile.release]
 strip = true
+
+# These make the machine code, also in the tests, and take ten times as long without optimization.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2

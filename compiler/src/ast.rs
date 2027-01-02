@@ -1,20 +1,21 @@
 //! The syntax tree. It records what was written; the type checker decides what it means.
 
 use crate::diag::Span;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Name {
     pub text: String,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct File {
     pub items: Vec<Item>,
 }
 
 /// Who can use an item. Later ones include the earlier ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Visibility {
     /// Only its own file. This is the default.
     Private,
@@ -35,14 +36,14 @@ impl Visibility {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub visibility: Visibility,
     pub kind: ItemKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ItemKind {
     Import(Vec<Name>),
     Const { ty: Type, name: Name, value: Expr },
@@ -63,7 +64,7 @@ pub enum ItemKind {
     Stmt(Stmt),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TypeDecl {
     pub name: Name,
     pub generics: Vec<Generic>,
@@ -74,14 +75,14 @@ pub struct TypeDecl {
     pub foreign: Option<Vec<Name>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Variant {
     pub name: Name,
     pub fields: Vec<Param>,
 }
 
 /// A parameter, or a field in a header.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Param {
     pub ty: Type,
     /// Written with `!`. Only entity headers allow it.
@@ -94,7 +95,7 @@ pub struct Param {
     pub room: Option<(u32, Span)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Passing {
     #[default]
     Plain,
@@ -106,13 +107,13 @@ pub enum Passing {
     Keep,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Member {
     pub kind: MemberKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MemberKind {
     Field { ty: Type, constant: bool, name: Name, value: Option<Expr> },
     Computed { ty: Type, name: Name, value: Expr },
@@ -130,14 +131,14 @@ pub enum MemberKind {
     Upgrade { version: Version, changes: Vec<Change> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Version {
     pub number: u32,
     pub span: Span,
 }
 
 /// One line of an upgrade step.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     /// `Customer`, `Customer.mail`, `Shape.Circle.size` or `Page<Int>.total`. The types in `< >` are part of the name.
     pub path: Vec<Name>,
@@ -145,14 +146,14 @@ pub struct Change {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ChangeKind {
     Rename(Name),
     Drop,
     Set(Expr),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Function {
     pub pure: bool,
     /// For `memo`: how many results are remembered.
@@ -172,7 +173,7 @@ pub struct Function {
 }
 
 /// `out Database? db`, or `out String text[size]`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Out {
     pub ty: Type,
     pub name: Name,
@@ -187,7 +188,7 @@ pub struct Out {
 /// A piece of plain text and its place.
 pub type Text = Name;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ResultType {
     /// Written `func`.
     Inferred,
@@ -195,26 +196,26 @@ pub enum ResultType {
     Type(Type),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generic {
     pub name: Name,
     pub bounds: Vec<Type>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Body {
     Block(Block),
     Expr(Box<Expr>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub name: Option<Name>,
     pub params: Vec<Param>,
     pub body: Block,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Type {
     pub kind: TypeKind,
     pub span: Span,
@@ -240,7 +241,7 @@ pub fn named_text(name: &str, args: &[Type]) -> String {
     if args.is_empty() { name.into() } else { format!("{name}<{}>", args.iter().map(Type::text).collect::<Vec<_>>().join(", ")) }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TypeKind {
     Named { path: Vec<Name>, args: Vec<Type> },
     List(Box<Type>),
@@ -253,19 +254,19 @@ pub enum TypeKind {
     Function { pure: bool, sendable: bool, params: Vec<Type>, result: Box<ResultType>, fails: Vec<Type> },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StmtKind {
     /// `ty` is `None` for `var`. `names` has several entries for `var! (a, b) = ...`.
     Declare { ty: Option<Type>, constant: bool, names: Vec<Name>, value: Option<Expr> },
@@ -285,7 +286,7 @@ pub enum StmtKind {
     Expr(Expr),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssignOp {
     Set,
     Add,
@@ -294,13 +295,13 @@ pub enum AssignOp {
     Div,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExprKind {
     Int(String),
     Float(String),
@@ -400,32 +401,32 @@ impl Expr {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StrPart {
     Text(String),
     Expr(Expr),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Arg {
     pub label: Option<Name>,
     pub value: Expr,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Arm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Expr,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PatternKind {
     Any,
     Name(String),
@@ -445,19 +446,19 @@ pub enum PatternKind {
 }
 
 /// `..` in a list pattern, and the name for the elements it stands for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rest {
     pub name: Option<Name>,
     pub span: Span,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnaryOp {
     Not,
     Negate,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinaryOp {
     Add,
     Sub,

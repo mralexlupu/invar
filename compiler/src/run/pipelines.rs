@@ -125,6 +125,17 @@ impl<'a> Belt<'a> {
     }
 }
 
+/// A pipeline whose stages are at work.
+pub(super) struct Running<'a> {
+    scope: Arc<Scope<'a>>,
+    guard: Guard<'a>,
+    /// What said when to stop outside it.
+    outer: Arc<Token>,
+    /// Where the results of the last stage are.
+    feed: Arc<Feed<'a>>,
+    span: Span,
+}
+
 impl<'a> Pipeline<'a> {
     pub fn from(source: Value<'a>) -> Value<'a> {
         Value::Pipeline(Rc::new(Pipeline { source, steps: Vec::new() }))
@@ -222,10 +233,10 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// `parallel for`. The errors of its body leave the function around it.
-    pub(super) fn parallel_for(&mut self, items: &'a Expr, at_once: Option<&'a Expr>, work: &'a Expr, env: &mut Env<'a>) -> Eval<'a, ()> {
-        let source = match self.expr(items, env)? {
+    pub(super) fn parallel_for(&mut self, items: Value<'a>, at_once: Option<&Value<'a>>, work: Value<'a>, span: Span, at_once_span: Span) -> Eval<'a, ()> {
+        let source = match items {
             Value::Range(range) => {
-                let Ok(count) = usize::try_from(range.count) else { return crash(items.span, "this range is too long") };
+                let Ok(count) = usize::try_from(range.count) else { return crash(span, "this range is too long") };
                 Value::list((0..count).map(|i| Value::Int(range.at(i as i128))).collect())
             }
             Value::Set(set) => Value::list(set.keys().cloned().collect()),
@@ -233,37 +244,13 @@ impl<'a> Machine<'a, '_> {
             source => source,
         };
         let at_once = match at_once {
-            Some(at_once) => {
-                let count = self.expr(at_once, env)?;
-                self.cores_or(&count, at_once.span)?
-            }
+            Some(count) => self.cores_or(count, at_once_span)?,
             None => self.hub.cores(),
         };
-        let function = self.expr(work, env)?;
-        match self.in_parallel(source, StepKind::Do, function, at_once, items.span) {
+        match self.in_parallel(source, StepKind::Do, work, at_once, span) {
             Ok(_) => Ok(()),
-            Err(Stop::Fail(error)) => Err(Stop::Leave(error, items.span)),
-            Err(stop) => Err(stop),
-        }
-    }
-
-    /// `for x in pipeline`
-    pub(super) fn for_pipeline(&mut self, pipeline: &Pipeline<'a>, pattern: &'a Pattern, body: &'a Block, span: Span, env: &mut Env<'a>) -> Eval<'a, ()> {
-        let result = self.run_pipeline(pipeline, true, 1, span, &mut |machine, item| {
-            let size = env.vars.len();
-            machine.matches(pattern, &item, env)?;
-            let result = machine.block(body, env);
-            env.vars.truncate(size);
-            match result {
-                Ok(_) | Err(Stop::Continue) => Ok(()),
-                Err(stop) => Err(stop),
-            }
-        });
-        match result {
-            Err(Stop::Break) => Ok(()),
-            // The `try` before the pipeline covers every step of the loop.
             Err(Stop::Fail(error)) => Err(Stop::Leave(error, span)),
-            result => result,
+            Err(stop) => Err(stop),
         }
     }
 
@@ -276,6 +263,20 @@ impl<'a> Machine<'a, '_> {
         span: Span,
         take: &mut dyn FnMut(&mut Self, Value<'a>) -> Eval<'a, ()>,
     ) -> Eval<'a, ()> {
+        let (running, started) = self.begin_pipeline(pipeline, is_ordered, chunk, span)?;
+        let result = started.and_then(|()| {
+            while let Some((_, items)) = self.next_items(&running.feed, span)? {
+                for item in items {
+                    take(self, item)?;
+                }
+            }
+            Ok(())
+        });
+        self.end_pipeline(running, result)
+    }
+
+    /// Starts all stages. Even if that fails, `end_pipeline` has to follow.
+    pub(super) fn begin_pipeline(&mut self, pipeline: &Pipeline<'a>, is_ordered: bool, chunk: usize, span: Span) -> Eval<'a, (Running<'a>, Eval<'a, ()>)> {
         let lost = "this uses a value that belongs to one task; this is a bug in Invar";
         let mut most = usize::MAX;
         let mut feed = Arc::new(match &pipeline.source {
@@ -290,7 +291,7 @@ impl<'a> Machine<'a, '_> {
         let scope = Scope::new(self.hub.clone(), self.token.clone(), true);
         let guard = Guard(scope.clone());
         let outer = std::mem::replace(&mut self.token, scope.token.clone());
-        let result = (|| {
+        let started = (|| {
             for (i, step) in pipeline.steps.iter().enumerate() {
                 // More workers than items in a list would have nothing to do.
                 let makers = if i == 0 { step.at_once.min(most) } else { step.at_once };
@@ -322,13 +323,19 @@ impl<'a> Machine<'a, '_> {
                 }
                 feed = to;
             }
-            while let Some((_, items)) = self.next_items(&feed, span)? {
-                for item in items {
-                    take(self, item)?;
-                }
-            }
             Ok(())
         })();
+        Ok((Running { scope, guard, outer, feed, span }, started))
+    }
+
+    /// The next result of a pipeline that hands out items one by one.
+    pub(super) fn next_result(&mut self, running: &Running<'a>) -> Eval<'a, Option<Value<'a>>> {
+        Ok(self.next_items(&running.feed, running.span)?.and_then(|(_, items)| items.into_iter().next()))
+    }
+
+    /// Ends all stages. `result` is how the code that used the results ended.
+    pub(super) fn end_pipeline(&mut self, running: Running<'a>, result: Eval<'a, ()>) -> Eval<'a, ()> {
+        let Running { scope, guard, outer, span, feed: _feed } = running;
         self.token = outer;
         if result.is_err() {
             scope.cancel();
@@ -459,14 +466,14 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// `parallel (a, b)`: runs each as a task, and gives all results.
-    pub(super) fn parallel(&mut self, works: &'a [Expr], span: Span, env: &mut Env<'a>) -> Eval<'a> {
+    pub(super) fn parallel(&mut self, works: &[(Value<'a>, Span)], span: Span) -> Eval<'a> {
         let scope = Scope::new(self.hub.clone(), self.token.clone(), true);
         let guard = Guard(scope.clone());
         let outer = std::mem::replace(&mut self.token, scope.token.clone());
         let result = (|| {
             let mut tasks = Vec::new();
-            for work in works {
-                tasks.push(self.spawn(&scope, work, span, env)?);
+            for (work, at) in works {
+                tasks.push(self.spawn(&scope, work, *at, span)?);
             }
             let mut results = Vec::new();
             for task in &tasks {

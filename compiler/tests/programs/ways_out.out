@@ -1,0 +1,49 @@
+inner defer 1
+end of 1
+outer 0
+= 0
+end of 1
+inner defer 2
+end of 2
+outer 1
+= -1
+body 1
+end of 1
+end of 2
+inner defer 3
+end of 3
+outer 2
+= 30
+body 1
+end of 1
+body 2
+end of 2
+end of 3
+inner defer 4
+end of 4
+outer 3
+caught at 4
+= -100
+body 1
+end of 1
+body 2
+end of 2
+body 3
+end of 3
+end of 4
+outer 4
+= -4
+body 1
+end of 1
+body 2
+end of 2
+body 3
+end of 3
+body 4
+end of 4
+outer 5
+= -5
+defer sees start middle!
+start middle
+defer sees start middle end!
+start middle end
