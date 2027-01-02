@@ -9,7 +9,8 @@ use crate::check::{COLLECTIONS, GRID, Global, HASH_MAP, HASH_SET, MODULES, MULTI
 use crate::run::Helper;
 use crate::run::operator;
 use crate::types::SIZED;
-use crate::value::tag;
+use crate::decimal::Decimal;
+use crate::value::{HELD_AT, SIZED_AT, tag};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind, Value as Ssa, types};
 
@@ -58,7 +59,7 @@ impl<'a> Gen<'_, '_, 'a> {
 
     fn nothing(&mut self, kind: Kind) -> Ssa {
         match kind {
-            Kind::Int => self.int(0),
+            Kind::Int | Kind::Sized(_) => self.int(0),
             Kind::Bool => self.b.ins().iconst(types::I8, 0),
             Kind::Float => self.b.ins().f64const(0.0),
         }
@@ -209,7 +210,7 @@ impl<'a> Gen<'_, '_, 'a> {
             ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Unsafe(_) => {
                 let kind = self.kind(expr);
                 let result = kind.map(|kind| {
-                    let variable = self.b.declare_var(kind_register(kind));
+                    let variable = self.b.declare_var(kind.register());
                     (kind, variable)
                 });
                 self.branches(expr, Some(to), &mut |gen_, part, block| {
@@ -306,12 +307,28 @@ impl<'a> Gen<'_, '_, 'a> {
         match self.note(span) {
             Some(Ty::Int) if let Some(n) = whole().and_then(|n| i64::try_from(n).ok()) => Op::In(Kind::Int, self.int(n)),
             Some(Ty::Float) if let Ok(n) = text.parse::<f64>() => Op::In(Kind::Float, self.b.ins().f64const(if negative { -n } else { n })),
-            Some(ty) => self.any_number(text, negative, ty, span, to),
+            Some(ty) => match (Kind::of(ty), whole().and_then(|n| i64::try_from(n).ok())) {
+                (Some(kind @ Kind::Sized(i)), Some(n)) if (SIZED[i as usize].1..=SIZED[i as usize].2).contains(&n.into()) => Op::In(kind, self.int(n)),
+                _ => self.any_number(text, negative, ty, span, to),
+            },
             None => self.any_number(text, negative, &Ty::Int, span, to),
         }
     }
 
     fn any_number(&mut self, text: &str, negative: bool, ty: &Ty, span: Span, to: Spot) -> Op {
+        if *ty == Ty::Decimal
+            && let Some(number) = Decimal::parse(text)
+            && let Some(number) = if negative { number.negate() } else { Some(number) }
+        {
+            let all = &mut self.unit.image.decimals;
+            let place = all.iter().position(|n| *n == number).unwrap_or_else(|| {
+                all.push(number);
+                all.len() - 1
+            });
+            let args = [self.num(place), self.address(to)];
+            self.help(Helper::decimal, &args);
+            return Op::There;
+        }
         let (text, ty) = (self.unit.text(text), self.unit.ty(ty));
         let kinds = self.b.use_var(self.kinds);
         let args = [self.num(text), self.int(negative.into()), self.num(ty), self.span(span), kinds, self.address(to)];
@@ -524,10 +541,10 @@ impl<'a> Gen<'_, '_, 'a> {
                 let value = self.eval_kind(value, Kind::Float);
                 Op::In(Kind::Float, self.b.ins().fneg(value))
             }
-            Some(Kind::Int) => {
-                let value = self.eval_kind(value, Kind::Int);
+            Some(kind @ (Kind::Int | Kind::Sized(_))) => {
+                let value = self.eval_kind(value, kind);
                 let zero = self.int(0);
-                self.whole_numbers(BinaryOp::Sub, zero, value, span, to)
+                self.whole_numbers(BinaryOp::Sub, kind, zero, value, span, to)
             }
             _ => {
                 let depth = self.depth;
@@ -563,9 +580,9 @@ impl<'a> Gen<'_, '_, 'a> {
                 Op::In(Kind::Bool, holds)
             }
             _ => match (self.kind(left), self.kind(right)) {
-                (Some(Kind::Int), Some(Kind::Int)) => {
-                    let (a, b) = (self.eval_kind(left, Kind::Int), self.eval_kind(right, Kind::Int));
-                    self.whole_numbers(op, a, b, span, to)
+                (Some(kind @ (Kind::Int | Kind::Sized(_))), Some(other)) if kind == other => {
+                    let (a, b) = (self.eval_kind(left, kind), self.eval_kind(right, kind));
+                    self.whole_numbers(op, kind, a, b, span, to)
                 }
                 (Some(Kind::Float), Some(Kind::Float)) if matches!(op, Add | Sub | Mul | Div) => {
                     let (a, b) = (self.eval_kind(left, Kind::Float), self.eval_kind(right, Kind::Float));
@@ -592,10 +609,13 @@ impl<'a> Gen<'_, '_, 'a> {
         }
     }
 
-    /// Calculates with two `Int`s. What does not fit, and a division by zero, goes to the runtime, which says so.
-    pub fn whole_numbers(&mut self, op: BinaryOp, a: Ssa, b: Ssa, span: Span, to: Spot) -> Op {
+    /// Calculates with two `Int`s, or two sized numbers of the same type. What does not fit, and a division by zero, goes to the runtime, which says so.
+    pub fn whole_numbers(&mut self, op: BinaryOp, kind: Kind, a: Ssa, b: Ssa, span: Span, to: Spot) -> Op {
         use BinaryOp::*;
+        let bounds = if let Kind::Sized(i) = kind { Some((i, SIZED[i as usize].1 as i64, SIZED[i as usize].2 as i64)) } else { None };
         let (value, is_odd) = match op {
+            // The runtime knows where each type starts again.
+            AddWrap | SubWrap | MulWrap if bounds.is_some() => (a, self.b.ins().iconst(types::I8, 1)),
             AddWrap => return Op::In(Kind::Int, self.b.ins().iadd(a, b)),
             SubWrap => return Op::In(Kind::Int, self.b.ins().isub(a, b)),
             MulWrap => return Op::In(Kind::Int, self.b.ins().imul(a, b)),
@@ -608,14 +628,29 @@ impl<'a> Gen<'_, '_, 'a> {
                 (b, self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, next, 2))
             }
         };
+        let is_odd = match bounds {
+            Some((_, low, high)) if matches!(op, Add | Sub | Mul) => {
+                let (low, high) = (self.int(low), self.int(high));
+                let is_low = self.b.ins().icmp(IntCC::SignedLessThan, value, low);
+                let is_high = self.b.ins().icmp(IntCC::SignedGreaterThan, value, high);
+                let is_outside = self.b.ins().bor(is_low, is_high);
+                self.b.ins().bor(is_odd, is_outside)
+            }
+            _ => is_odd,
+        };
         let result = self.b.declare_var(types::I64);
         let (odd, normal, next) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(odd);
         self.b.ins().brif(is_odd, odd, &[], normal, &[]);
         self.b.switch_to_block(odd);
-        let args = [self.int(operator(Some(op))), a, b, self.span(span), self.address(to)];
-        self.attempt(Helper::calculate_ints, &args);
-        let found = self.load(types::I64, to, crate::value::HELD_AT);
+        let (number, span, at) = (self.int(operator(Some(op))), self.span(span), self.address(to));
+        if let Some((i, ..)) = bounds {
+            let i = self.int(i.into());
+            self.attempt(Helper::calculate_sized, &[number, i, a, b, span, at]);
+        } else {
+            self.attempt(Helper::calculate_ints, &[number, a, b, span, at]);
+        }
+        let found = self.load(types::I64, to, if bounds.is_some() { SIZED_AT } else { HELD_AT });
         self.b.def_var(result, found);
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(normal);
@@ -627,7 +662,7 @@ impl<'a> Gen<'_, '_, 'a> {
         self.b.def_var(result, value);
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
-        Op::In(Kind::Int, self.b.use_var(result))
+        Op::In(kind, self.b.use_var(result))
     }
 
     /// Compares two values. Also gives where they are, for messages. Their places are still there afterwards.
@@ -1586,6 +1621,7 @@ impl<'a> Gen<'_, '_, 'a> {
             Ty::Int => return Op::In(Kind::Int, zero),
             Ty::Bool => return Op::In(Kind::Bool, self.b.ins().iconst(types::I8, 0)),
             Ty::Float => return Op::In(Kind::Float, self.b.ins().f64const(0.0)),
+            Ty::Sized(_) if let Some(kind) = Kind::of(ty) => return Op::In(kind, zero),
             Ty::Sized(_) | Ty::Decimal => return self.any_number("0", false, ty, Span::default(), to),
             Ty::Str => return self.text(&[], to),
             Ty::Optional(_) | Ty::None => self.set_tag(to, tag::NONE),
@@ -1605,14 +1641,6 @@ impl<'a> Gen<'_, '_, 'a> {
             _ => unreachable!("the checker asks for a value of other types"),
         }
         Op::There
-    }
-}
-
-fn kind_register(kind: Kind) -> types::Type {
-    match kind {
-        Kind::Int => types::I64,
-        Kind::Bool => types::I8,
-        Kind::Float => types::F64,
     }
 }
 

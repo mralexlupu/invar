@@ -1,0 +1,36 @@
+Int8 low = Int8.min
+Int8 high = Int8.max
+print("{low} {high} {low +% high} {high +% 1} {low -% 1} {high *% 2} {low % -1}")
+UInt32 big = UInt32.max
+print("{big} {big / 2} {big +% 1} {big % 1000} {big == 4294967295} {big > 5}")
+Int64 wide = Int64.max
+print("{wide} {wide - 1} {wide +% 1} {wide / -1}")
+UInt64 widest = UInt64.max
+print("{widest} {widest / 2} {widest - 1} {widest +% 2} {widest > 5}")
+Int16[] all = [3, -4, 5]
+var sum = all[0]
+for x in all { sum += x * 2
+    sum -= 1 }
+print("{sum} {all.sum()} {all.map(y => y * -1)} {-sum}")
+Int16? some = all.first
+some = none
+String! named = match all[1] { -4 => "four"
+    0..=9 => "small"
+    _ => "other" }
+print("{some} {named}")
+UInt8 twice(UInt8 n) => if n > 100 { n } else { twice(n * 2) }
+print("{twice(7)} {[1, 2].map(n => n * 2)}")
+var! shared = [() => 0]
+UInt16 count = 0
+var! next = () => { count += 1
+    return count }
+print("{next()} {next()} {count} {shared.length}")
+const UInt8 LIMIT = 200
+UInt8 near = LIMIT + 55
+print("{near} {near.to_float()} {max(near, 3)}")
+Decimal d = 1.50
+d += 2.25
+d = d * -2.0 - 0.5
+print("{d} {d < -7.99} {d == -8.0} {-d} {d.round(0)} {0.1 + 0.2 == 0.3}")
+Decimal tenth = 0.1
+print("{tenth + 0.2} {tenth + 0.2 == 0.3} {tenth * 1000000000000.0}")

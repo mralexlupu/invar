@@ -52,6 +52,8 @@ pub(crate) struct Image {
     pub texts: Vec<Arc<str>>,
     /// Embedded files, and whether each is used as text.
     pub embedded: Vec<(Arc<[u8]>, bool)>,
+    /// The numbers of this type in the source.
+    pub decimals: Vec<crate::decimal::Decimal>,
     pub names: Vec<String>,
     /// Text with holes, which are `None`.
     pub templates: Vec<Vec<Option<String>>>,

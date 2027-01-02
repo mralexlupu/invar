@@ -81,6 +81,7 @@ pub(crate) mod tag {
     pub const BOOL: u8 = 2;
     pub const INT: u8 = 3;
     pub const FLOAT: u8 = 4;
+    pub const SIZED: u8 = 5;
     /// The last one that owns nothing.
     pub const POINTER: u8 = 12;
     pub const DATA: u8 = 24;
@@ -89,6 +90,8 @@ pub(crate) mod tag {
 /// Where the value of a `Bool` is, that of other simple values, and the variant of an `Enum`, after its type.
 pub(crate) const BOOL_AT: i32 = 1;
 pub(crate) const HELD_AT: i32 = 8;
+/// Where the number of a `Sized` is.
+pub(crate) const SIZED_AT: i32 = if cfg!(target_endian = "little") { 32 } else { 40 };
 pub(crate) const VARIANT_AT: i32 = 16;
 
 /// The numbers `first`, `first + step` and so on. The wide type holds every range of `Int` and its count.
@@ -1024,6 +1027,7 @@ mod tests {
         assert_eq!([at(&Value::Int(7), HELD_AT), at(&Value::Float(1.5), HELD_AT), at(&Value::Data(5, Arc::default()), HELD_AT)], [7, 1.5f64.to_bits(), 5]);
         assert_eq!([at(&Value::Enum(5, 6, Arc::default()), HELD_AT), at(&Value::Enum(5, 6, Arc::default()), VARIANT_AT)], [5, 6]);
         assert_eq!(at(&Value::Bool(true), BOOL_AT) & 0xff, 1);
+        assert_eq!((first(&Value::Sized("Int8", -3)), at(&Value::Sized("Int8", -3), SIZED_AT) as i64), (tag::SIZED, -3));
     }
 
     #[test]

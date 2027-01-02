@@ -167,6 +167,9 @@ helpers! {
         let value = value.map_or_else(|| crash(span, "this number does not fit in its type"), Ok);
         give(m, value, to)
     }
+    fn decimal(m, place: usize, to: *mut V) { put(to, Value::Decimal(m.program.decimals[place])) }
+    /// A sized number out of a register.
+    fn sized(m, ty: usize, value: i64, to: *mut V) { put(to, Value::Sized(SIZED[ty].0, value.into())) }
     fn letter(m, c: u32, to: *mut V) { put(to, Value::Char(char::from_u32(c).unwrap_or_default())) }
     fn literal(m, text: usize, to: *mut V) { put(to, Value::Str(m.program.texts[text].clone())) }
     fn embedded(m, file: usize, to: *mut V) {
@@ -315,6 +318,11 @@ helpers! {
         let result = arithmetic(op.unwrap_or(BinaryOp::Add), Value::Int(a), &Value::Int(b), span);
         give(m, result, to)
     }
+    fn calculate_sized(m, op: Option<BinaryOp>, ty: usize, a: i64, b: i64, span: Span, to: *mut V) {
+        let name = SIZED[ty].0;
+        let result = arithmetic(op.unwrap_or(BinaryOp::Add), Value::Sized(name, a.into()), &Value::Sized(name, b.into()), span);
+        give(m, result, to)
+    }
     fn negate(m, from: *const V, span: Span, to: *mut V) {
         let result = match &*from {
             Value::Float(n) => Ok(Value::Float(-n)),
@@ -413,6 +421,10 @@ helpers! {
     }
     /// As `assign`, for a whole variable.
     fn assign_variable(m, at: *mut V, op: Option<BinaryOp>, from: *mut V, span: Span) {
+        if let (Some(op), Value::Decimal(_) | Value::Int(_) | Value::Float(_) | Value::Sized(..)) = (op, &*at) {
+            let result = arithmetic(op, (*at).clone(), &*from, span);
+            return give(m, result, at);
+        }
         let root = if let Value::Cell(slot) = &*at { Root::Slot(slot.clone()) } else { Root::Local(at) };
         let result = m.assign(&root, &[], op, take(from), span);
         keep(m, result)

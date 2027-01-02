@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::run::{HELPERS_AT, Helper, LIMIT_AT, STOPS_AT, pack_span};
-use crate::value::{BOOL_AT, HELD_AT, tag};
+use crate::types::SIZED;
+use crate::value::{BOOL_AT, HELD_AT, SIZED_AT, tag};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block as Label, ExtFuncData, FuncRef, Function as Code, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName, UserFuncName, Value as Ssa, types};
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -35,6 +36,8 @@ pub(super) enum Kind {
     Int,
     Bool,
     Float,
+    /// By its place in `SIZED`. `UInt64` is not among them, because its numbers need not fit in an `Int`.
+    Sized(u8),
 }
 
 impl Kind {
@@ -43,12 +46,13 @@ impl Kind {
             Ty::Int => Some(Kind::Int),
             Ty::Bool => Some(Kind::Bool),
             Ty::Float => Some(Kind::Float),
+            Ty::Sized(name) => SIZED.iter().position(|(n, _, high)| n == name && *high <= i64::MAX.into()).map(|i| Kind::Sized(i as u8)),
             _ => None,
         }
     }
-    fn register(self) -> types::Type {
+    pub fn register(self) -> types::Type {
         match self {
-            Kind::Int => types::I64,
+            Kind::Int | Kind::Sized(_) => types::I64,
             Kind::Bool => types::I8,
             Kind::Float => types::F64,
         }
@@ -638,11 +642,16 @@ impl<'a> Gen<'_, '_, 'a> {
         match op {
             Op::There => {}
             Op::Void => self.set_tag(to, tag::VOID),
+            Op::In(Kind::Sized(i), value) => {
+                let args = [self.int(i.into()), value, self.address(to)];
+                self.help(Helper::sized, &args);
+            }
             Op::In(kind, value) => {
                 let (tag, at) = match kind {
                     Kind::Int => (tag::INT, HELD_AT),
                     Kind::Bool => (tag::BOOL, BOOL_AT),
                     Kind::Float => (tag::FLOAT, HELD_AT),
+                    Kind::Sized(_) => unreachable!("done above"),
                 };
                 self.set_tag(to, tag);
                 self.save(value, to, at);
@@ -656,6 +665,8 @@ impl<'a> Gen<'_, '_, 'a> {
             Kind::Int => (tag::INT, HELD_AT),
             Kind::Bool => (tag::BOOL, BOOL_AT),
             Kind::Float => (tag::FLOAT, HELD_AT),
+            // The lower half of it, which holds all of these numbers.
+            Kind::Sized(_) => (tag::SIZED, SIZED_AT),
         };
         let found = self.tag(from);
         let is_other = self.b.ins().icmp_imm_u(IntCC::NotEqual, found, i64::from(wanted));

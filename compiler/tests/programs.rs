@@ -1,5 +1,5 @@
 //! Programs that take unusual ways through the code generator. What they print comes from the interpreter that Invar had
-//! before, so compiled code does the same.
+//! before, so compiled code does the same. That of `sized_numbers` is checked by hand.
 
 use invar::ui::NoWindows;
 
