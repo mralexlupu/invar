@@ -294,7 +294,7 @@ impl<'a> Gen<'_, '_, 'a> {
                     _ => self.b.ins().fdiv(a, b),
                 },
             ),
-            _ => self.whole_numbers(op, a, b, span, to),
+            _ => self.whole_numbers(op, kind, a, b, span, to),
         }
     }
 

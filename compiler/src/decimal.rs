@@ -17,6 +17,14 @@ impl Decimal {
         if digits == 0 {
             return Some(Decimal::default());
         }
+        if let Ok(mut small) = i64::try_from(digits) {
+            // The same as below, but much faster, and true of most numbers.
+            while decimals > 0 && small % 10 == 0 {
+                small /= 10;
+                decimals -= 1;
+            }
+            digits = small.into();
+        }
         while decimals > 0 && digits % 10 == 0 {
             digits /= 10;
             decimals -= 1;
@@ -50,6 +58,9 @@ impl Decimal {
 
     /// The exact sum, or `None` if it has too many digits. The same goes for the next two.
     pub fn add(self, other: Self) -> Option<Self> {
+        if self.decimals == other.decimals {
+            return Self::new(self.digits.checked_add(other.digits)?, self.decimals);
+        }
         let decimals = self.decimals.max(other.decimals);
         let widen = |n: Self| n.digits.checked_mul(10i128.pow(decimals - n.decimals));
         Self::new(widen(self)?.checked_add(widen(other)?)?, decimals)
@@ -122,6 +133,14 @@ impl std::fmt::Display for Decimal {
 
 impl Ord for Decimal {
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.decimals == other.decimals {
+            return self.digits.cmp(&other.digits);
+        }
+        let decimals = self.decimals.max(other.decimals);
+        let widen = |n: &Self| n.digits.checked_mul(10i128.pow(decimals - n.decimals));
+        if let (Some(a), Some(b)) = (widen(self), widen(other)) {
+            return a.cmp(&b);
+        }
         // The whole part rounded down, and the rest with the most decimals. Neither can overflow.
         let split = |n: &Self| {
             let one = 10i128.pow(n.decimals);
@@ -193,6 +212,26 @@ mod tests {
             for (j, b) in sorted.iter().enumerate() {
                 assert_eq!(a.cmp(b), i.cmp(&j), "{a} {b}");
             }
+        }
+    }
+
+    /// Numbers that fit in 64 bits take shorter ways, which have to give the same as the long ones.
+    #[test]
+    fn small_numbers_calculate_like_large_ones() {
+        let mut random: u64 = 7;
+        let mut next = |below: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) % below
+        };
+        for _ in 0..20_000 {
+            let mut number = || (i128::from(next(100_000)) - 50_000, next(5) as u32);
+            let ((a, i), (b, j)) = (number(), number());
+            let (x, y) = (Decimal::new(a, i).unwrap(), Decimal::new(b, j).unwrap());
+            // Both as whole numbers of ten-thousandths.
+            let (a, b) = (a * 10i128.pow(4 - i), b * 10i128.pow(4 - j));
+            assert_eq!(x.cmp(&y), a.cmp(&b), "{x} {y}");
+            assert_eq!((x.add(y), x.subtract(y), x.multiply(y)), (Decimal::new(a + b, 4), Decimal::new(a - b, 4), Decimal::new(a * b, 8)), "{x} {y}");
+            assert!(x.decimals == 0 || x.digits % 10 != 0);
         }
     }
 }
