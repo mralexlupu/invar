@@ -231,7 +231,7 @@ impl<'a, 'o> Machine<'a, 'o> {
     }
 
     /// Says on which stack the program runs from now on.
-    fn limit_stack(&mut self, most: usize) {
+    pub fn limit_stack(&mut self, most: usize) {
         self.stack_limit = stack_address().saturating_sub(most);
     }
 

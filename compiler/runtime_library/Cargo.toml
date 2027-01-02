@@ -1,0 +1,10 @@
+[package]
+name = "sorrel_runtime_library"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Puts the runtime for Sorrel libraries into the Sorrel compiler"
+publish = false
+
+[lib]
+proc-macro = true

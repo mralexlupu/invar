@@ -8,6 +8,7 @@ pub mod check;
 mod compile;
 mod decimal;
 pub mod diag;
+mod export;
 mod files;
 mod foreign;
 mod image;
@@ -41,6 +42,8 @@ use ui::{Frontend, NoWindows};
 const STACK_SIZE: usize = 256 * 1024 * 1024;
 /// There can be many tasks, so each gets less.
 const TASK_STACK: usize = 64 * 1024 * 1024;
+/// How much of `TASK_STACK` a call into a library may use. The rest is for the runtime.
+const MAX_LIBRARY_STACK: usize = 40 * 1024 * 1024;
 
 /// Runs `work` on such a thread, and `meanwhile` on this one.
 fn with_stack<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: impl FnOnce()) -> T {
@@ -121,8 +124,9 @@ fn compute(loaded: &native::Loaded) -> (Vec<Diag>, Vec<Option<value::Frozen>>) {
     (errors, values)
 }
 
-/// Checks a program and compiles it, on a thread with enough stack.
-fn prepared(sources: &Sources) -> Result<native::Loaded, Report> {
+/// Checks a program and compiles it, on a thread with enough stack. `also` can look at the program, refuse it, and add to
+/// the image.
+fn prepared(sources: &Sources, also: impl FnOnce(&check::Program, &mut image::Image) -> Result<(), Vec<Diag>> + Send) -> Result<native::Loaded, Report> {
     let one = |problem: Diag| Report { errors: vec![problem], skipped: Vec::new() };
     let image = with_stack(
         || {
@@ -130,7 +134,9 @@ fn prepared(sources: &Sources) -> Result<native::Loaded, Report> {
             if !report.errors.is_empty() || !report.skipped.is_empty() {
                 return Err(report);
             }
-            compile::compile(sources, &program).map_err(one)
+            let mut image = compile::compile(sources, &program).map_err(one)?;
+            also(&program, &mut image).map_err(|errors| Report { errors, skipped: Vec::new() })?;
+            Ok(image)
         },
         || {},
     )?;
@@ -157,7 +163,21 @@ pub fn compile(sources: &Sources) -> Result<Compiled, Report> {
     if !sources.errors.is_empty() {
         return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
     }
-    prepared(sources).map(Compiled)
+    prepared(sources, |_, _| Ok(())).map(Compiled)
+}
+
+/// Checks a program whose `pub ext` functions C will call, and compiles it. Also gives the text of a header for C.
+pub fn compile_library(sources: &Sources) -> Result<(Compiled, String), Report> {
+    if !sources.errors.is_empty() {
+        return Err(Report { errors: sources.errors.clone(), skipped: Vec::new() });
+    }
+    let mut header = String::new();
+    let compiled = prepared(sources, |program, image| {
+        image.exports = export::exports(sources, program)?;
+        header = export::header(sources, &program.types, &image.exports);
+        Ok(())
+    })?;
+    Ok((Compiled(compiled), header))
 }
 
 impl Compiled {
@@ -170,6 +190,15 @@ impl Compiled {
     }
     pub fn to_bytes(&self) -> Vec<u8> {
         with_stack(|| postcard::to_stdvec(&self.0.image).expect("everything in an image can be written"), || {})
+    }
+    /// The names of the functions that C can call.
+    pub fn exports(&self) -> Vec<&str> {
+        self.0.image.exports.iter().map(|e| e.name.as_str()).collect()
+    }
+    /// Code for the functions that C can call, and where each starts in it. It calls the runtime's `sorrel_call`, which
+    /// is this far from its first byte.
+    pub fn export_code(&self, runtime: i64) -> Result<(Vec<u8>, Vec<u32>), String> {
+        compile::compile_exports(&self.0.image, runtime)
     }
     /// Whether it opens a window.
     pub fn has_window(&self) -> bool {

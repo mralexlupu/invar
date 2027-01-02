@@ -1,5 +1,6 @@
 mod bundle;
 mod desktop;
+mod elf;
 
 use sorrel::{Compiled, Sources};
 use sorrel::check::Report;
@@ -13,7 +14,9 @@ const USAGE: &str = "Usage:
   sorrel run <file.sor> [arguments]...   compile a program and run it
   sorrel test <file.sor>...              compile the tests in files and run them
   sorrel release <file.sor>...           record the current versions of saved stores
-  sorrel build <file.sor> [-o <output>]  compile to a program that runs without Sorrel";
+  sorrel build <file.sor> [-o <output>]  compile to a program that runs without Sorrel
+  sorrel build --library <file.sor> [-o <output>]
+                                         compile to a shared library, and a header for C";
 
 fn main() -> ExitCode {
     if let Some(program) = bundle::own() {
@@ -26,11 +29,15 @@ fn main() -> ExitCode {
             "test" => for_each(files, test),
             "release" => for_each(files, release),
             "run" => for_each(&files[..1], |file, sources| run(file, sources, files)),
-            "build" => match files {
-                [file] => for_each(&files[..1], |_, sources| build(file, sources, None)),
-                [file, option, output] if option == "-o" => for_each(&files[..1], |_, sources| build(file, sources, Some(output))),
-                _ => usage(),
-            },
+            "build" => {
+                let (is_library, files) = if files[0] == "--library" { (true, &files[1..]) } else { (false, files) };
+                let build = if is_library { build_library } else { build };
+                match files {
+                    [file] => for_each(&files[..1], |_, sources| build(file, sources, None)),
+                    [file, option, output] if option == "-o" => for_each(&files[..1], |_, sources| build(file, sources, Some(output))),
+                    _ => usage(),
+                }
+            }
             _ => usage(),
         },
         _ => usage(),
@@ -202,6 +209,31 @@ fn build(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
     match bundle::build(&program, &output) {
         Ok(()) => {
             println!("{}", output.display());
+            0
+        }
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            1
+        }
+    }
+}
+
+fn build_library(file: &str, sources: &Sources, output: Option<&String>) -> u8 {
+    if !cfg!(target_os = "linux") {
+        eprintln!("error: `sorrel build --library` works only on Linux yet");
+        return 1;
+    }
+    let (program, header) = match sorrel::compile_library(sources) {
+        Ok(made) => made,
+        Err(report) => return refuse(file, sources, "be built", &report),
+    };
+    let output = output.map_or_else(|| {
+        let name = Path::new(file).file_stem().unwrap_or_default().to_string_lossy();
+        Path::new(file).with_file_name(format!("{}{name}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+    }, PathBuf::from);
+    match bundle::build_library(&program, &header, &output) {
+        Ok(header) => {
+            println!("{}\n{}", output.display(), header.display());
             0
         }
         Err(problem) => {

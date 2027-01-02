@@ -117,6 +117,7 @@ windows too.
 | `sorrel run app.sor` | Compiles the program and runs it |
 | `sorrel test app.sor` | Compiles the tests and runs them |
 | `sorrel build app.sor` | Makes an executable that runs without Sorrel |
+| `sorrel build --library app.sor` | Makes a shared library and a C header, so that other languages can call its `pub ext` functions |
 | `sorrel release app.sor` | Records the shape of saved stores, so that later versions can upgrade them |
 
 ## What works today
@@ -131,6 +132,7 @@ windows too.
 | Input methods | Built, but not tried with a real one yet |
 | Screen readers | Not supported yet |
 | C libraries | Functions that take numbers, text and handles can be called |
+| Libraries for other languages | `sorrel build --library` works on Linux, for functions that take numbers, text and handles |
 | Packages | Designed, not built |
 
 The specification also lists what is [decided but not built yet](SPEC.md#14-decided-not-built-yet).

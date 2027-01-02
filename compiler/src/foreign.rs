@@ -73,6 +73,17 @@ struct Callable {
     result: CType,
 }
 
+/// A type without what C does not see, if it is passed as a single number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CShape {
+    Void,
+    Sized(&'static str),
+    Float,
+    Bool,
+    Text,
+    Pointer,
+}
+
 /// Where a type is used, which decides what is possible.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Role {
@@ -93,6 +104,8 @@ pub(crate) enum Role {
     CallbackParam,
     /// What C gets from it.
     CallbackResult,
+    /// What C gets from a function of a library that is made from the program.
+    LibraryResult,
 }
 
 /// How C sees a type. Fails with advice if it has no such form.
@@ -105,6 +118,7 @@ pub(crate) fn c_type(types: &[TypeInfo], ty: &Ty, role: Role) -> Result<CType, S
         (_, Role::Changed | Role::Out | Role::Result | Role::CallbackParam) if found.holds_function() => "C cannot give a function; use `Pointer`",
         (Kind::Text, Role::In) => "text is already an address; remove `in`",
         (Kind::Text, Role::Changed) => "use `out String text[size]` for text that C fills in",
+        (Kind::Function(_), Role::LibraryResult) => "a library cannot give C a function",
         (Kind::Text | Kind::Struct(_), Role::CallbackResult) => "a function for C gives a number, a `Bool`, a `Pointer` or nothing",
         _ => return Ok(found),
     };
@@ -251,6 +265,33 @@ impl CType {
         }
     }
 
+    pub fn shape(&self) -> Option<CShape> {
+        Some(match &self.kind {
+            Kind::Void => CShape::Void,
+            Kind::Sized(name) => CShape::Sized(name),
+            Kind::Float => CShape::Float,
+            Kind::Bool => CShape::Bool,
+            Kind::Text => CShape::Text,
+            Kind::Pointer => CShape::Pointer,
+            Kind::Struct(_) | Kind::Function(_) => return None,
+        })
+    }
+
+    /// The bytes that C gets for a result with a `shape`, as a number. `copy` makes text that C can keep.
+    pub fn give_back(&self, value: &Value, copy: impl FnOnce(&str) -> usize) -> Result<u64, String> {
+        if matches!(self.kind, Kind::Void) {
+            return Ok(0);
+        }
+        if let Value::Str(text) = plain(value) {
+            no_zero(text)?;
+            return Ok(copy(text) as u64);
+        }
+        let mut supplies = Supplies { narrow: Vec::new(), wide: Vec::new(), callbacks: Vec::new(), current: Rc::default() };
+        let mut bytes = [0; 8];
+        self.give(value, false, false, &mut supplies, &mut bytes)?;
+        Ok(u64::from_ne_bytes(bytes))
+    }
+
     /// Whether `@utf16` on what uses this type says something about it. `data` has its own.
     pub fn has_text(&self) -> bool {
         match &self.kind {
@@ -363,7 +404,7 @@ impl CType {
     ///
     /// # Safety
     /// Text in it must be NULL or the address of text that ends in a zero, in UTF-16 if `wide`.
-    unsafe fn take<'a>(&self, bytes: &[u8], wide: bool) -> Result<Value<'a>, String> {
+    pub unsafe fn take<'a>(&self, bytes: &[u8], wide: bool) -> Result<Value<'a>, String> {
         fn some<const N: usize>(bytes: &[u8]) -> [u8; N] {
             bytes[..N].try_into().expect("this many bytes")
         }

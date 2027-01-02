@@ -335,6 +335,12 @@ pub(crate) struct FunctionInfo<'a> {
     pub node: usize,
 }
 
+impl FunctionInfo<'_> {
+    pub fn is_in_first_file(&self) -> bool {
+        self.module == 0
+    }
+}
+
 /// Where a C function comes from.
 #[derive(Clone, Copy)]
 pub(crate) struct Foreign<'a> {

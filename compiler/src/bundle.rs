@@ -3,11 +3,15 @@
 //!
 //! The end of the file is: the compiled program, their length, their checksum, and a mark. Signing a Windows program adds
 //! more after it, so the mark is searched for and not expected at the very end.
+//!
+//! `sorrel build --library` does the same with the runtime as a shared library, which is in this program too. `elf.rs` also
+//! tells the system which functions are new.
 
+use crate::elf::Addition;
 use sorrel::Compiled;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MARK: &[u8; 17] = b"\x00sorrel program\x01\n";
 /// Length, checksum and mark.
@@ -22,8 +26,14 @@ fn checksum(bytes: &[u8]) -> u64 {
 /// What is added to a copy of this program.
 fn pack(program: &Compiled) -> Vec<u8> {
     let mut out = program.to_bytes();
-    let trailer = [(out.len() as u64).to_le_bytes(), checksum(&out).to_le_bytes()].concat();
+    let trailer = trailer(&out);
     out.extend(trailer);
+    out
+}
+
+/// What follows the bytes of a program.
+fn trailer(program: &[u8]) -> Vec<u8> {
+    let mut out = [(program.len() as u64).to_le_bytes(), checksum(program).to_le_bytes()].concat();
     out.extend(MARK);
     out
 }
@@ -95,8 +105,43 @@ fn prepare(program: &mut Vec<u8>, has_window: bool) {
 
 /// Writes an executable. It replaces only files that `build` made.
 pub fn build(program: &Compiled, output: &Path) -> Result<(), String> {
+    check_place(output)?;
+    let this = std::env::current_exe().map_err(|e| format!("cannot find sorrel itself: {e}"))?;
+    let mut bytes = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
+    prepare(&mut bytes, program.has_window());
+    bytes.extend(pack(program));
+    let permissions = std::fs::metadata(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?.permissions();
+    // So that it can be started.
+    replace(output, &bytes, Some(permissions))
+}
+
+/// How a header that `build_library` made starts.
+const HEADER: &str = "/* Made by `sorrel build --library`. Changes to this file will be lost. */\n";
+
+/// Writes a shared library, and a header for C next to it, whose path this gives. It replaces only files that it made.
+pub fn build_library(program: &Compiled, header: &str, output: &Path) -> Result<PathBuf, String> {
+    let name = output.file_stem().ok_or_else(|| format!("{} is not a file name", output.display()))?.to_string_lossy().into_owned();
+    let header_path = output.with_file_name(format!("{}.h", name.strip_prefix("lib").filter(|n| !n.is_empty()).unwrap_or(&name)));
+    if header_path == output {
+        return Err(format!("{} is the name of the header that comes with the library; choose another name with `-o`", output.display()));
+    }
+    check_place(output)?;
+    if header_path.exists() && !std::fs::read(&header_path).is_ok_and(|text| text.starts_with(HEADER.as_bytes())) {
+        return Err(format!("{} exists and was not made by `sorrel build`; remove it, or choose another name with `-o`", header_path.display()));
+    }
+    const RUNTIME: &[u8] = sorrel_runtime_library::runtime_library!();
+    let bytes = program.to_bytes();
+    let trailer = trailer(&bytes);
+    let addition = Addition { names: program.exports(), kept: &["sorrel_free"], runtime: "sorrel_call", place: ".sorrel", program: bytes, trailer };
+    let library = crate::elf::add(RUNTIME.to_vec(), &addition, |runtime| program.export_code(runtime))?;
+    replace(output, &library, None)?;
+    replace(&header_path, format!("{HEADER}{header}").as_bytes(), None)?;
+    Ok(header_path)
+}
+
+/// Refuses to replace what `build` did not make.
+fn check_place(output: &Path) -> Result<(), String> {
     let shown = output.display();
-    let explain = |e: std::io::Error| format!("cannot write {shown}: {e}");
     if output.is_dir() {
         return Err(format!("{shown} is a folder; choose another name with `-o`"));
     }
@@ -106,21 +151,24 @@ pub fn build(program: &Compiled, output: &Path) -> Result<(), String> {
             return Err(format!("{shown} exists and was not made by `sorrel build`; remove it, or choose another name with `-o`"));
         }
     }
-    let this = std::env::current_exe().map_err(|e| format!("cannot find sorrel itself: {e}"))?;
-    let mut bytes = std::fs::read(&this).map_err(|e| format!("cannot read {}: {e}", this.display()))?;
-    prepare(&mut bytes, program.has_window());
-    bytes.extend(pack(program));
+    Ok(())
+}
 
+/// Writes a file in one step, so that a failure leaves the old one as it was.
+fn replace(output: &Path, bytes: &[u8], permissions: Option<std::fs::Permissions>) -> Result<(), String> {
+    let shown = output.display();
+    let explain = |e: std::io::Error| format!("cannot write {shown}: {e}");
     let mut name = output.file_name().ok_or_else(|| format!("{shown} is not a file name"))?.to_os_string();
     name.push(format!(".{}.new", std::process::id()));
     let next = output.with_file_name(name);
     let write = || {
         let mut file = File::create_new(&next)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // So that it can be started.
-        std::fs::set_permissions(&next, std::fs::metadata(&this)?.permissions())?;
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&next, permissions)?;
+        }
         std::fs::rename(&next, output)
     };
     write().map_err(|e| {

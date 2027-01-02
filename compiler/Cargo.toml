@@ -20,7 +20,13 @@ rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 sha2 = "0.11.0"
+sorrel_runtime_library = { path = "runtime_library" }
 target-lexicon = "0.13"
+
+# The shared library is the runtime that `sorrel build --library` adds a program to. `runtime_library` puts it into
+# the command.
+[lib]
+crate-type = ["rlib", "cdylib"]
 
 # A library that the tests call as if it were written in C.
 [[example]]

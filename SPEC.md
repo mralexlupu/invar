@@ -6,6 +6,7 @@ The name is a working name until a trademark check is done. So far a parser, mos
 **Purpose:** describe your business, and get a safe desktop app.
 **Promise:** if it compiles, it has no null crashes and no data races, and you can learn it in a weekend.
 **First target:** desktop apps on Windows, macOS and Linux, shipped as one native executable.
+**Also:** libraries that other languages can call.
 **Not a target:** kernels, hard real-time, embedded devices.
 
 **Rules for the design itself**
@@ -1008,6 +1009,34 @@ A single file outside a package needs no declaration.
   sign it after building.
 - macOS is not supported yet, because every change to an executable there needs a new signature.
 - On Linux it needs a system with the same or newer basic libraries, so build on the oldest one you support.
+
+### Libraries
+```
+// prices.sor
+pub ext Int64 with_tax(Int64 cents, Int64 percent) => cents + cents * percent / 100
+pub ext String greet(String name) => "Hello {name}"
+```
+```
+// main.c, built with: cc main.c -L. -lprices
+#include "prices.h"
+
+char *text = greet("Ana");
+puts(text);
+sorrel_free(text);
+```
+- `sorrel build --library prices.sor` makes a shared library, `libprices.so`, and a header for C, `prices.h`. Every language that
+  can call C can use it. `-o` chooses another name for both. It needs neither Sorrel nor a C compiler or linker.
+- C can call the `pub ext` functions of the first file, by the same names. The types are those of section 11, except for `data`
+  and functions. What C cannot call is a compile error: a function with type parameters, or one that can fail. So catch
+  errors, and give back something that says what went wrong, such as `none`.
+- Text that a function gives belongs to the caller, who frees it with `sorrel_free`. Text that C passes is copied.
+- The file has no statements outside functions, because nothing would start them, and a library cannot open windows.
+- Every call starts from nothing, as if the program had just started, and its stores are saved before it returns. So calls can
+  come from any thread, also several at the same time, and nothing is kept between them, except in files. A function that C
+  keeps (`keep`) cannot be called after that either.
+- After a panic there is no result to give, so it writes the message and ends the whole process.
+- Two libraries made by Sorrel can be used in one process. Each has a runtime of its own.
+- It works on Linux so far.
 
 ## 13. Decided against
 - **Inheritance:** real things have several roles at once; relationships model that better.

@@ -3110,8 +3110,13 @@ dependencies = [
  "rusqlite",
  "serde",
  "sha2",
+ "sorrel_runtime_library",
  "target-lexicon",
 ]
+
+[[package]]
+name = "sorrel_runtime_library"
+version = "0.1.0"
 
 [[package]]
 name = "sqlite-wasm-rs"

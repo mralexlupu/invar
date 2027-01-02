@@ -6,10 +6,13 @@
 //! file. Together with what the runtime has to know about types it is an `Image`.
 
 mod body;
+mod exports;
 mod expr;
 mod loops;
 mod patterns;
 mod views;
+
+pub(crate) use exports::compile as compile_exports;
 
 use crate::ast::*;
 use crate::check::{Program, Target, TypeKindInfo, library};
@@ -25,6 +28,9 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{MachReloc, RelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// Where pieces of code start.
+const ALIGN: usize = 16;
 
 /// Compiles a program without mistakes. Fails on a system that there is no code generator for, and if a function is
 /// larger than the code generator allows.
@@ -522,7 +528,6 @@ impl<'a> Unit<'a> {
 
     /// Puts all pieces behind each other, and the distances between them into the calls.
     fn link(mut self) -> Result<Image, Diag> {
-        const ALIGN: usize = 16;
         let pieces: Vec<Piece> = self.pieces.into_iter().map(|p| p.expect("every piece is made")).collect();
         let mut code = Vec::new();
         for piece in &pieces {
@@ -530,32 +535,38 @@ impl<'a> Unit<'a> {
             self.image.offsets.push(code.len() as u32);
             code.extend(&piece.bytes);
         }
-        let too_large = || Diag::new(Span::default(), "this program is too large for the code generator");
         for (piece, start) in pieces.iter().zip(&self.image.offsets) {
             for call in &piece.calls {
                 let target = self.image.offsets[call.target as usize];
                 let at = (*start + call.at) as usize;
                 let distance = i64::from(target) + call.extra - at as i64;
-                match call.kind {
-                    Reloc::X86CallPCRel4 | Reloc::X86PCRel4 | Reloc::X86CallPLTRel4 => {
-                        let distance = i32::try_from(distance).map_err(|_| too_large())?;
-                        code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
-                    }
-                    Reloc::Arm64Call => {
-                        if distance.unsigned_abs() >= 1 << 27 {
-                            return Err(too_large());
-                        }
-                        let old = u32::from_le_bytes(code[at..at + 4].try_into().expect("four bytes"));
-                        let new = old & !0x03ff_ffff | (distance >> 2) as u32 & 0x03ff_ffff;
-                        code[at..at + 4].copy_from_slice(&new.to_le_bytes());
-                    }
-                    kind => return Err(Diag::new(Span::default(), format!("the code generator asks for something unknown: {kind}"))),
-                }
+                set_distance(&mut code, at, call.kind, distance).map_err(|problem| Diag::new(Span::default(), problem))?;
             }
         }
         self.image.code = code;
         Ok(self.image)
     }
+}
+
+/// Writes how far something is into the instruction that refers to it.
+fn set_distance(code: &mut [u8], at: usize, kind: Reloc, distance: i64) -> Result<(), String> {
+    const TOO_LARGE: &str = "this program is too large for the code generator";
+    match kind {
+        Reloc::X86CallPCRel4 | Reloc::X86PCRel4 | Reloc::X86CallPLTRel4 => {
+            let distance = i32::try_from(distance).map_err(|_| TOO_LARGE)?;
+            code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+        }
+        Reloc::Arm64Call => {
+            if distance.unsigned_abs() >= 1 << 27 {
+                return Err(TOO_LARGE.into());
+            }
+            let old = u32::from_le_bytes(code[at..at + 4].try_into().expect("four bytes"));
+            let new = old & !0x03ff_ffff | (distance >> 2) as u32 & 0x03ff_ffff;
+            code[at..at + 4].copy_from_slice(&new.to_le_bytes());
+        }
+        kind => return Err(format!("the code generator asks for something unknown: {kind}")),
+    }
+    Ok(())
 }
 
 /// The entries of a map, always in the same order.

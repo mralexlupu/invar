@@ -39,6 +39,8 @@ pub(crate) struct Image {
     /// Where entities are made that belong in a table.
     pub for_tables: BTreeSet<Span>,
     pub has_window: bool,
+    /// What C can call, if this is a library.
+    pub exports: Vec<crate::export::Export>,
     /// The statements of the first file.
     pub entry: CodeId,
     pub tests: Vec<Test>,
